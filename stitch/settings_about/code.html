@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script id="tailwind-config">
+        tailwind.config = {
+            darkMode: "class",
+            theme: {
+                extend: {
+                    colors: {
+                        "primary": "#110df2",
+                        "background-light": "#f6f5f8",
+                        "background-dark": "#101022",
+                    },
+                    fontFamily: {
+                        "display": ["Inter"]
+                    },
+                    borderRadius: {
+                        "DEFAULT": "0.25rem",
+                        "lg": "0.5rem",
+                        "xl": "0.75rem",
+                        "full": "9999px"
+                    },
+                },
+            },
+        }
+    </script>
+<style>
+        body {
+            font-family: 'Inter', sans-serif;
+        }
+        .material-symbols-outlined {
+            font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 24;
+        }
+    </style>
+</head>
+<body class="bg-background-light dark:bg-background-dark text-slate-900 dark:text-slate-100 min-h-screen flex flex-col">
+<div class="relative flex h-full min-h-screen w-full flex-col overflow-x-hidden">
+<header class="flex items-center justify-between border-b border-slate-200 dark:border-primary/20 px-6 py-4 bg-background-light dark:bg-background-dark sticky top-0 z-10">
+<div class="flex items-center gap-4">
+<div class="text-primary">
+<span class="material-symbols-outlined text-3xl">videocam</span>
+</div>
+<h2 class="text-slate-900 dark:text-slate-100 text-lg font-bold leading-tight tracking-tight">Linux Screen Capture Tool</h2>
+</div>
+<div class="flex items-center gap-3">
+<button class="flex items-center justify-center rounded-lg h-10 w-10 bg-slate-200 dark:bg-primary/20 hover:bg-slate-300 dark:hover:bg-primary/30 transition-colors">
+<span class="material-symbols-outlined text-slate-700 dark:text-slate-100">help</span>
+</button>
+<button class="flex items-center justify-center rounded-lg h-10 w-10 bg-slate-200 dark:bg-primary/20 hover:bg-slate-300 dark:hover:bg-primary/30 transition-colors">
+<span class="material-symbols-outlined text-slate-700 dark:text-slate-100 text-[20px]">settings</span>
+</button>
+</div>
+</header>
+<div class="flex flex-1 overflow-hidden">
+<aside class="w-64 border-r border-slate-200 dark:border-primary/20 bg-background-light dark:bg-background-dark flex flex-col p-4 shrink-0">
+<div class="flex flex-col gap-1">
+<div class="flex items-center gap-3 px-3 py-2.5 rounded-lg cursor-pointer hover:bg-slate-200 dark:hover:bg-primary/10 group transition-all">
+<span class="material-symbols-outlined text-slate-500 dark:text-slate-400 group-hover:text-primary transition-colors">settings</span>
+<p class="text-sm font-medium">General</p>
+</div>
+<div class="flex items-center gap-3 px-3 py-2.5 rounded-lg cursor-pointer hover:bg-slate-200 dark:hover:bg-primary/10 group transition-all">
+<span class="material-symbols-outlined text-slate-500 dark:text-slate-400 group-hover:text-primary transition-colors">movie</span>
+<p class="text-sm font-medium">Video Quality</p>
+</div>
+<div class="flex items-center gap-3 px-3 py-2.5 rounded-lg cursor-pointer hover:bg-slate-200 dark:hover:bg-primary/10 group transition-all">
+<span class="material-symbols-outlined text-slate-500 dark:text-slate-400 group-hover:text-primary transition-colors">keyboard</span>
+<p class="text-sm font-medium">Shortcuts</p>
+</div>
+<div class="flex items-center gap-3 px-3 py-2.5 rounded-lg cursor-pointer hover:bg-slate-200 dark:hover:bg-primary/10 group transition-all">
+<span class="material-symbols-outlined text-slate-500 dark:text-slate-400 group-hover:text-primary transition-colors">hard_drive</span>
+<p class="text-sm font-medium">Storage</p>
+</div>
+<div class="flex items-center gap-3 px-3 py-2.5 rounded-lg cursor-pointer hover:bg-slate-200 dark:hover:bg-primary/10 group transition-all">
+<span class="material-symbols-outlined text-slate-500 dark:text-slate-400 group-hover:text-primary transition-colors">volume_up</span>
+<p class="text-sm font-medium">Audio</p>
+</div>
+<div class="flex items-center gap-3 px-3 py-2.5 rounded-lg bg-primary text-white shadow-lg shadow-primary/20">
+<span class="material-symbols-outlined fill-1">info</span>
+<p class="text-sm font-medium">About</p>
+</div>
+</div>
+<div class="mt-auto pt-4 border-t border-slate-200 dark:border-primary/20">
+<div class="flex items-center gap-3 px-3 py-2">
+<div class="h-8 w-8 rounded-full bg-primary/20 flex items-center justify-center overflow-hidden">
+<div class="w-full h-full bg-gradient-to-br from-primary to-blue-400" data-alt="Abstract blue gradient pattern for profile"></div>
+</div>
+<div class="flex flex-col">
+<span class="text-xs font-bold">ScreenCap Pro</span>
+<span class="text-[10px] text-slate-500 dark:text-slate-400">Desktop v2.4.0</span>
+</div>
+</div>
+</div>
+</aside>
+<main class="flex-1 overflow-y-auto bg-background-light dark:bg-background-dark p-8">
+<div class="max-w-2xl mx-auto flex flex-col items-center">
+<div class="mb-10 flex flex-col items-center text-center">
+<div class="mb-6 h-32 w-32 rounded-3xl bg-primary flex items-center justify-center shadow-2xl shadow-primary/40">
+<span class="material-symbols-outlined text-white text-7xl">videocam</span>
+</div>
+<h1 class="text-3xl font-extrabold tracking-tight mb-2">ScreenCap</h1>
+<p class="text-slate-600 dark:text-slate-400 text-lg mb-1">Professional Linux Screen Recording</p>
+<div class="flex items-center gap-2 px-3 py-1 bg-slate-200 dark:bg-primary/10 rounded-full mb-6">
+<span class="text-sm font-mono font-medium text-primary">v2.4.0</span>
+<span class="text-slate-400 text-xs">•</span>
+<span class="text-sm font-medium text-slate-600 dark:text-slate-400">GPL-3.0 License</span>
+</div>
+<button class="flex items-center gap-2 px-6 py-2.5 bg-primary text-white rounded-lg font-bold shadow-lg shadow-primary/25 hover:opacity-90 transition-all">
+<span class="material-symbols-outlined text-sm">update</span>
+                            Check for Updates
+                        </button>
+</div>
+<div class="w-full grid grid-cols-2 gap-4 mb-12">
+<a class="flex items-center gap-4 p-4 rounded-xl border border-slate-200 dark:border-primary/20 hover:bg-slate-100 dark:hover:bg-primary/5 transition-colors group" href="#">
+<div class="h-10 w-10 rounded-lg bg-slate-200 dark:bg-primary/20 flex items-center justify-center group-hover:bg-primary group-hover:text-white transition-all">
+<span class="material-symbols-outlined">description</span>
+</div>
+<div>
+<h3 class="font-bold text-sm">Documentation</h3>
+<p class="text-xs text-slate-500 dark:text-slate-400">Read the user manual</p>
+</div>
+</a>
+<a class="flex items-center gap-4 p-4 rounded-xl border border-slate-200 dark:border-primary/20 hover:bg-slate-100 dark:hover:bg-primary/5 transition-colors group" href="#">
+<div class="h-10 w-10 rounded-lg bg-slate-200 dark:bg-primary/20 flex items-center justify-center group-hover:bg-primary group-hover:text-white transition-all">
+<span class="material-symbols-outlined">code</span>
+</div>
+<div>
+<h3 class="font-bold text-sm">GitHub Repo</h3>
+<p class="text-xs text-slate-500 dark:text-slate-400">View source code</p>
+</div>
+</a>
+</div>
+<div class="w-full border-t border-slate-200 dark:border-primary/10 pt-10">
+<h2 class="text-xl font-bold mb-6 flex items-center gap-2">
+<span class="material-symbols-outlined text-primary">groups</span>
+                            Credits &amp; Contributors
+                        </h2>
+<div class="space-y-4">
+<div class="p-4 rounded-lg bg-slate-100 dark:bg-primary/5 flex items-center justify-between">
+<div class="flex items-center gap-3">
+<div class="h-10 w-10 rounded-full bg-slate-200 dark:bg-primary/20 flex items-center justify-center overflow-hidden">
+<div class="w-full h-full bg-gradient-to-tr from-primary/40 to-indigo-500/40" data-alt="Abstract colorful circle representing a contributor"></div>
+</div>
+<div>
+<p class="font-semibold text-sm">Alexey Kuznetsov</p>
+<p class="text-xs text-slate-500 dark:text-slate-400">Lead Developer</p>
+</div>
+</div>
+<span class="material-symbols-outlined text-slate-400 text-sm">open_in_new</span>
+</div>
+<div class="p-4 rounded-lg bg-slate-100 dark:bg-primary/5 flex items-center justify-between">
+<div class="flex items-center gap-3">
+<div class="h-10 w-10 rounded-full bg-slate-200 dark:bg-primary/20 flex items-center justify-center overflow-hidden">
+<div class="w-full h-full bg-gradient-to-tr from-blue-400/40 to-emerald-500/40" data-alt="Abstract colorful circle representing a contributor"></div>
+</div>
+<div>
+<p class="font-semibold text-sm">Sarah Jenkins</p>
+<p class="text-xs text-slate-500 dark:text-slate-400">UI/UX Design</p>
+</div>
+</div>
+<span class="material-symbols-outlined text-slate-400 text-sm">open_in_new</span>
+</div>
+<div class="p-4 rounded-lg bg-slate-100 dark:bg-primary/5 flex items-center justify-between">
+<div class="flex items-center gap-3">
+<div class="h-10 w-10 rounded-full bg-slate-200 dark:bg-primary/20 flex items-center justify-center overflow-hidden">
+<div class="w-full h-full bg-gradient-to-tr from-purple-400/40 to-pink-500/40" data-alt="Abstract colorful circle representing a contributor"></div>
+</div>
+<div>
+<p class="font-semibold text-sm">Marco Rossi</p>
+<p class="text-xs text-slate-500 dark:text-slate-400">Encoder Optimization</p>
+</div>
+</div>
+<span class="material-symbols-outlined text-slate-400 text-sm">open_in_new</span>
+</div>
+</div>
+</div>
+<div class="mt-12 text-center">
+<p class="text-xs text-slate-500 dark:text-slate-500 leading-relaxed">
+                            ScreenCap is open source software. It is distributed under the terms of the GNU General Public License v3.0.<br/>
+                            Special thanks to the FFmpeg and Wayland communities for their foundational tools.
+                        </p>
+</div>
+</div>
+</main>
+</div>
+</div>
+</body></html>

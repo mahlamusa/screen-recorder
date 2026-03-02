@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>Shortcuts - ScreenCapture Pro</title>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script id="tailwind-config">
+        tailwind.config = {
+            darkMode: "class",
+            theme: {
+                extend: {
+                    colors: {
+                        "primary": "#110df2",
+                        "background-light": "#f6f5f8",
+                        "background-dark": "#101022",
+                    },
+                    fontFamily: {
+                        "display": ["Inter"]
+                    },
+                    borderRadius: {"DEFAULT": "0.25rem", "lg": "0.5rem", "xl": "0.75rem", "full": "9999px"},
+                },
+            },
+        }
+    </script>
+<style>
+        body {
+            font-family: 'Inter', sans-serif;
+        }
+        .custom-scrollbar::-webkit-scrollbar {
+            width: 4px;
+        }
+        .custom-scrollbar::-webkit-scrollbar-track {
+            background: transparent;
+        }
+        .custom-scrollbar::-webkit-scrollbar-thumb {
+            background: #232249;
+            border-radius: 10px;
+        }
+    </style>
+</head>
+<body class="bg-background-light dark:bg-background-dark text-slate-900 dark:text-slate-100 font-display">
+<div class="flex h-screen overflow-hidden">
+<!-- Sidebar -->
+<aside class="w-64 border-r border-slate-200 dark:border-slate-800 bg-background-light dark:bg-background-dark flex flex-col">
+<div class="p-6">
+<div class="flex flex-col gap-1">
+<h1 class="text-slate-900 dark:text-white text-lg font-bold leading-normal">ScreenCapture Pro</h1>
+<p class="text-slate-500 dark:text-slate-400 text-xs font-normal uppercase tracking-wider">Linux Edition</p>
+</div>
+</div>
+<nav class="flex-1 px-4 space-y-1 overflow-y-auto">
+<a class="flex items-center gap-3 px-3 py-2 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors group" href="#">
+<span class="material-symbols-outlined text-[20px]">settings</span>
+<span class="text-sm font-medium">General</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors group" href="#">
+<span class="material-symbols-outlined text-[20px]">movie</span>
+<span class="text-sm font-medium">Video Quality</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 bg-primary/10 text-primary dark:bg-primary/20 dark:text-white rounded-lg transition-colors group" href="#">
+<span class="material-symbols-outlined text-[20px]">keyboard</span>
+<span class="text-sm font-medium">Shortcuts</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors group" href="#">
+<span class="material-symbols-outlined text-[20px]">hard_drive</span>
+<span class="text-sm font-medium">Storage</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors group" href="#">
+<span class="material-symbols-outlined text-[20px]">mic</span>
+<span class="text-sm font-medium">Audio</span>
+</a>
+<a class="flex items-center gap-3 px-3 py-2 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition-colors group" href="#">
+<span class="material-symbols-outlined text-[20px]">info</span>
+<span class="text-sm font-medium">About</span>
+</a>
+</nav>
+<div class="p-4 mt-auto">
+<div class="bg-primary/5 dark:bg-primary/10 rounded-xl p-4 border border-primary/20">
+<p class="text-xs text-slate-500 dark:text-slate-400 mb-2">System Status</p>
+<div class="flex items-center gap-2">
+<span class="w-2 h-2 rounded-full bg-green-500 animate-pulse"></span>
+<span class="text-sm font-medium text-slate-700 dark:text-slate-200">Ready to capture</span>
+</div>
+</div>
+</div>
+</aside>
+<!-- Main Content -->
+<main class="flex-1 flex flex-col min-w-0 bg-background-light dark:bg-background-dark overflow-y-auto custom-scrollbar">
+<header class="p-8 pb-4">
+<h2 class="text-slate-900 dark:text-white text-3xl font-bold tracking-tight">Keyboard Shortcuts</h2>
+<p class="mt-2 text-slate-500 dark:text-slate-400 text-sm">Configure global hotkeys for quick actions even when the application is minimized.</p>
+</header>
+<section class="px-8 py-4 space-y-4">
+<!-- Shortcut Item -->
+<div class="flex items-center justify-between p-5 bg-white dark:bg-slate-900/50 border border-slate-200 dark:border-slate-800 rounded-xl hover:border-primary/50 transition-colors group">
+<div class="space-y-1">
+<p class="text-slate-900 dark:text-slate-100 text-base font-semibold leading-normal">Start/Stop Recording</p>
+<p class="text-slate-500 dark:text-slate-400 text-sm">Global trigger to begin or finish the current session</p>
+</div>
+<div class="flex items-center gap-4">
+<kbd class="px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 font-mono text-sm shadow-sm">Ctrl + Alt + R</kbd>
+<button class="flex min-w-[84px] cursor-pointer items-center justify-center rounded-lg h-9 px-4 bg-primary/10 dark:bg-primary/20 text-primary dark:text-white text-sm font-semibold hover:bg-primary hover:text-white dark:hover:bg-primary transition-all">
+                            Change
+                        </button>
+</div>
+</div>
+<!-- Shortcut Item -->
+<div class="flex items-center justify-between p-5 bg-white dark:bg-slate-900/50 border border-slate-200 dark:border-slate-800 rounded-xl hover:border-primary/50 transition-colors">
+<div class="space-y-1">
+<p class="text-slate-900 dark:text-slate-100 text-base font-semibold leading-normal">Pause/Resume Recording</p>
+<p class="text-slate-500 dark:text-slate-400 text-sm">Temporarily halt the capture without ending the file</p>
+</div>
+<div class="flex items-center gap-4">
+<kbd class="px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 font-mono text-sm shadow-sm">Ctrl + Alt + P</kbd>
+<button class="flex min-w-[84px] cursor-pointer items-center justify-center rounded-lg h-9 px-4 bg-primary/10 dark:bg-primary/20 text-primary dark:text-white text-sm font-semibold hover:bg-primary hover:text-white dark:hover:bg-primary transition-all">
+                            Change
+                        </button>
+</div>
+</div>
+<!-- Shortcut Item -->
+<div class="flex items-center justify-between p-5 bg-white dark:bg-slate-900/50 border border-slate-200 dark:border-slate-800 rounded-xl hover:border-primary/50 transition-colors">
+<div class="space-y-1">
+<p class="text-slate-900 dark:text-slate-100 text-base font-semibold leading-normal">Take Screenshot</p>
+<p class="text-slate-500 dark:text-slate-400 text-sm">Instantly capture the current screen area to file</p>
+</div>
+<div class="flex items-center gap-4">
+<kbd class="px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 font-mono text-sm shadow-sm">PrintScreen</kbd>
+<button class="flex min-w-[84px] cursor-pointer items-center justify-center rounded-lg h-9 px-4 bg-primary/10 dark:bg-primary/20 text-primary dark:text-white text-sm font-semibold hover:bg-primary hover:text-white dark:hover:bg-primary transition-all">
+                            Change
+                        </button>
+</div>
+</div>
+<!-- Shortcut Item -->
+<div class="flex items-center justify-between p-5 bg-white dark:bg-slate-900/50 border border-slate-200 dark:border-slate-800 rounded-xl hover:border-primary/50 transition-colors">
+<div class="space-y-1">
+<p class="text-slate-900 dark:text-slate-100 text-base font-semibold leading-normal">Toggle Webcam Overlay</p>
+<p class="text-slate-500 dark:text-slate-400 text-sm">Show or hide the facecam window during recording</p>
+</div>
+<div class="flex items-center gap-4">
+<kbd class="px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 font-mono text-sm shadow-sm">Ctrl + Alt + W</kbd>
+<button class="flex min-w-[84px] cursor-pointer items-center justify-center rounded-lg h-9 px-4 bg-primary/10 dark:bg-primary/20 text-primary dark:text-white text-sm font-semibold hover:bg-primary hover:text-white dark:hover:bg-primary transition-all">
+                            Change
+                        </button>
+</div>
+</div>
+<!-- Shortcut Item -->
+<div class="flex items-center justify-between p-5 bg-white dark:bg-slate-900/50 border border-slate-200 dark:border-slate-800 rounded-xl hover:border-primary/50 transition-colors">
+<div class="space-y-1">
+<p class="text-slate-900 dark:text-slate-100 text-base font-semibold leading-normal">Mute/Unmute Microphone</p>
+<p class="text-slate-500 dark:text-slate-400 text-sm">Quickly toggle your primary audio input</p>
+</div>
+<div class="flex items-center gap-4">
+<kbd class="px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 font-mono text-sm shadow-sm">Ctrl + Alt + M</kbd>
+<button class="flex min-w-[84px] cursor-pointer items-center justify-center rounded-lg h-9 px-4 bg-primary/10 dark:bg-primary/20 text-primary dark:text-white text-sm font-semibold hover:bg-primary hover:text-white dark:hover:bg-primary transition-all">
+                            Change
+                        </button>
+</div>
+</div>
+<!-- Shortcut Item -->
+<div class="flex items-center justify-between p-5 bg-white dark:bg-slate-900/50 border border-slate-200 dark:border-slate-800 rounded-xl hover:border-primary/50 transition-colors">
+<div class="space-y-1">
+<p class="text-slate-900 dark:text-slate-100 text-base font-semibold leading-normal">Show/Hide Main Window</p>
+<p class="text-slate-500 dark:text-slate-400 text-sm">Minimize or restore the application interface</p>
+</div>
+<div class="flex items-center gap-4">
+<kbd class="px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 font-mono text-sm shadow-sm">Ctrl + Alt + H</kbd>
+<button class="flex min-w-[84px] cursor-pointer items-center justify-center rounded-lg h-9 px-4 bg-primary/10 dark:bg-primary/20 text-primary dark:text-white text-sm font-semibold hover:bg-primary hover:text-white dark:hover:bg-primary transition-all">
+                            Change
+                        </button>
+</div>
+</div>
+</section>
+<!-- Footer / Reset -->
+<footer class="p-8 mt-auto border-t border-slate-200 dark:border-slate-800 flex justify-between items-center">
+<div class="text-xs text-slate-500 dark:text-slate-400">
+                    Changes are saved automatically
+                </div>
+<button class="flex items-center gap-2 px-6 py-2.5 rounded-lg bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-sm font-semibold transition-colors">
+<span class="material-symbols-outlined text-[18px]">restart_alt</span>
+                    Reset to Defaults
+                </button>
+</footer>
+</main>
+</div>
+</body></html>

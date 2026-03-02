@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>Linux Screen Capture Settings - Video Quality</title>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script id="tailwind-config">
+        tailwind.config = {
+            darkMode: "class",
+            theme: {
+                extend: {
+                    colors: {
+                        "primary": "#110df2",
+                        "background-light": "#f6f5f8",
+                        "background-dark": "#101022",
+                    },
+                    fontFamily: {
+                        "display": ["Inter"]
+                    },
+                    borderRadius: {"DEFAULT": "0.25rem", "lg": "0.5rem", "xl": "0.75rem", "full": "9999px"},
+                },
+            },
+        }
+    </script>
+</head>
+<body class="bg-background-light dark:bg-background-dark font-display text-slate-900 dark:text-slate-100 min-h-screen">
+<div class="flex h-screen overflow-hidden">
+<!-- Side Navigation -->
+<aside class="w-72 bg-slate-200/50 dark:bg-slate-900/50 border-r border-slate-300 dark:border-slate-800 flex flex-col">
+<div class="p-6">
+<h1 class="text-xl font-bold tracking-tight text-primary">ScreenCapture</h1>
+<p class="text-xs text-slate-500 dark:text-slate-400 mt-1 uppercase tracking-widest font-semibold">Linux Tool v2.0</p>
+</div>
+<nav class="flex-1 px-4 space-y-1">
+<a class="flex items-center gap-3 px-4 py-3 rounded-lg text-slate-600 dark:text-slate-400 hover:bg-slate-300 dark:hover:bg-slate-800 transition-colors" href="#">
+<span class="material-symbols-outlined">settings</span>
+<span class="text-sm font-medium">General</span>
+</a>
+<a class="flex items-center gap-3 px-4 py-3 rounded-lg bg-primary text-white shadow-lg shadow-primary/20" href="#">
+<span class="material-symbols-outlined">videocam</span>
+<span class="text-sm font-medium">Video Quality</span>
+</a>
+<a class="flex items-center gap-3 px-4 py-3 rounded-lg text-slate-600 dark:text-slate-400 hover:bg-slate-300 dark:hover:bg-slate-800 transition-colors" href="#">
+<span class="material-symbols-outlined">keyboard</span>
+<span class="text-sm font-medium">Shortcuts</span>
+</a>
+<a class="flex items-center gap-3 px-4 py-3 rounded-lg text-slate-600 dark:text-slate-400 hover:bg-slate-300 dark:hover:bg-slate-800 transition-colors" href="#">
+<span class="material-symbols-outlined">hard_drive</span>
+<span class="text-sm font-medium">Storage</span>
+</a>
+<a class="flex items-center gap-3 px-4 py-3 rounded-lg text-slate-600 dark:text-slate-400 hover:bg-slate-300 dark:hover:bg-slate-800 transition-colors" href="#">
+<span class="material-symbols-outlined">volume_up</span>
+<span class="text-sm font-medium">Audio</span>
+</a>
+<a class="flex items-center gap-3 px-4 py-3 rounded-lg text-slate-600 dark:text-slate-400 hover:bg-slate-300 dark:hover:bg-slate-800 transition-colors" href="#">
+<span class="material-symbols-outlined">info</span>
+<span class="text-sm font-medium">About</span>
+</a>
+</nav>
+<div class="p-6 border-t border-slate-300 dark:border-slate-800">
+<div class="flex items-center gap-3 p-2">
+<div class="w-8 h-8 rounded-full bg-primary/20 flex items-center justify-center">
+<span class="material-symbols-outlined text-primary text-sm">terminal</span>
+</div>
+<div>
+<p class="text-xs font-bold">System Status</p>
+<p class="text-[10px] text-green-500 font-medium uppercase tracking-tighter">Ready to Record</p>
+</div>
+</div>
+</div>
+</aside>
+<!-- Main Content -->
+<main class="flex-1 flex flex-col h-full bg-background-light dark:bg-background-dark overflow-y-auto">
+<header class="px-8 py-10 max-w-4xl w-full mx-auto">
+<h2 class="text-4xl font-black text-slate-900 dark:text-slate-100 tracking-tight">Video Quality</h2>
+<p class="text-slate-500 dark:text-slate-400 mt-2">Adjust recording parameters for optimal performance and file size.</p>
+</header>
+<div class="px-8 flex-1 max-w-4xl w-full mx-auto pb-24">
+<div class="grid grid-cols-1 md:grid-cols-2 gap-8">
+<!-- Resolution -->
+<div class="flex flex-col gap-2">
+<label class="text-sm font-semibold text-slate-700 dark:text-slate-300 ml-1">Resolution</label>
+<select class="w-full bg-slate-100 dark:bg-slate-900/50 border border-slate-300 dark:border-slate-800 rounded-xl px-4 py-3 text-slate-900 dark:text-slate-100 focus:ring-2 focus:ring-primary focus:border-transparent outline-none appearance-none cursor-pointer">
+<option value="4k">3840 x 2160 (4K)</option>
+<option value="1440p">2560 x 1440 (2K)</option>
+<option selected="" value="1080p">1920 x 1080 (1080p)</option>
+<option value="720p">1280 x 720 (720p)</option>
+<option value="480p">854 x 480 (480p)</option>
+</select>
+</div>
+<!-- Frame Rate -->
+<div class="flex flex-col gap-2">
+<label class="text-sm font-semibold text-slate-700 dark:text-slate-300 ml-1">Frame Rate</label>
+<select class="w-full bg-slate-100 dark:bg-slate-900/50 border border-slate-300 dark:border-slate-800 rounded-xl px-4 py-3 text-slate-900 dark:text-slate-100 focus:ring-2 focus:ring-primary focus:border-transparent outline-none appearance-none cursor-pointer">
+<option value="24">24 FPS</option>
+<option value="30">30 FPS</option>
+<option selected="" value="60">60 FPS</option>
+<option value="120">120 FPS</option>
+<option value="144">144 FPS</option>
+</select>
+</div>
+<!-- Bitrate Slider -->
+<div class="col-span-1 md:col-span-2 bg-slate-100 dark:bg-slate-900/50 border border-slate-300 dark:border-slate-800 rounded-xl p-6 mt-4">
+<div class="flex justify-between items-center mb-6">
+<label class="text-sm font-semibold text-slate-700 dark:text-slate-300">Target Bitrate</label>
+<span class="px-3 py-1 bg-primary text-white text-xs font-bold rounded-full">25 Mbps</span>
+</div>
+<div class="relative w-full h-2 bg-slate-300 dark:bg-slate-800 rounded-full">
+<div class="absolute top-0 left-0 h-full w-1/2 bg-primary rounded-full"></div>
+<div class="absolute top-1/2 left-1/2 -translate-y-1/2 -translate-x-1/2 w-5 h-5 bg-white border-2 border-primary rounded-full shadow-lg cursor-pointer"></div>
+</div>
+<div class="flex justify-between mt-4">
+<span class="text-[10px] text-slate-500 font-bold uppercase tracking-wider">1 Mbps</span>
+<span class="text-[10px] text-slate-500 font-bold uppercase tracking-wider">50 Mbps</span>
+</div>
+</div>
+<!-- Video Format -->
+<div class="flex flex-col gap-2">
+<label class="text-sm font-semibold text-slate-700 dark:text-slate-300 ml-1">Output Format</label>
+<select class="w-full bg-slate-100 dark:bg-slate-900/50 border border-slate-300 dark:border-slate-800 rounded-xl px-4 py-3 text-slate-900 dark:text-slate-100 focus:ring-2 focus:ring-primary focus:border-transparent outline-none appearance-none cursor-pointer">
+<option selected="" value="mp4">MP4 (MPEG-4 Part 14)</option>
+<option value="mkv">MKV (Matroska)</option>
+<option value="webm">WebM (VP9/AV1)</option>
+<option value="mov">MOV (QuickTime)</option>
+</select>
+</div>
+<!-- Advanced Encoder -->
+<div class="flex flex-col gap-2">
+<label class="text-sm font-semibold text-slate-700 dark:text-slate-300 ml-1 flex items-center gap-2">
+                        Encoder
+                        <span class="text-[10px] bg-primary/20 text-primary px-1.5 py-0.5 rounded font-bold">HARDWARE RECOMMENDED</span>
+</label>
+<select class="w-full bg-slate-100 dark:bg-slate-900/50 border border-slate-300 dark:border-slate-800 rounded-xl px-4 py-3 text-slate-900 dark:text-slate-100 focus:ring-2 focus:ring-primary focus:border-transparent outline-none appearance-none cursor-pointer">
+<option value="x264">Software (x264)</option>
+<option selected="" value="nvenc">NVIDIA NVENC (H.264)</option>
+<option value="vaapi">VAAPI (Hardware Accelerated)</option>
+<option value="vpx">Software (libvpx-vp9)</option>
+</select>
+</div>
+</div>
+<!-- Advanced Notice Card -->
+<div class="mt-12 p-6 rounded-xl border border-primary/20 bg-primary/5 flex gap-4 items-start">
+<span class="material-symbols-outlined text-primary">auto_fix_high</span>
+<div>
+<h4 class="text-sm font-bold text-slate-900 dark:text-slate-100">Smart Optimization Enabled</h4>
+<p class="text-xs text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">The tool will automatically balance quality and performance based on your Linux distribution's current load and hardware capabilities.</p>
+</div>
+</div>
+</div>
+<!-- Sticky Footer Actions -->
+<footer class="sticky bottom-0 w-full border-t border-slate-300 dark:border-slate-800 bg-background-light/80 dark:bg-background-dark/80 backdrop-blur-md">
+<div class="max-w-4xl mx-auto px-8 py-4 flex justify-end gap-4">
+<button class="px-6 py-2.5 rounded-lg text-sm font-semibold text-slate-600 dark:text-slate-400 hover:bg-slate-200 dark:hover:bg-slate-800 transition-all">
+                    Discard Changes
+                </button>
+<button class="px-8 py-2.5 rounded-lg text-sm font-bold text-white bg-primary hover:bg-blue-700 shadow-lg shadow-primary/30 active:scale-95 transition-all">
+                    Save Changes
+                </button>
+</div>
+</footer>
+</main>
+</div>
+</body></html>
