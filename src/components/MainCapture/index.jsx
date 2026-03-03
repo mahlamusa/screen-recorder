@@ -1,5 +1,6 @@
 import { useEffect } from 'react'
 import { useAppStore } from '../../store/appStore'
+import { useSettingsStore } from '../../store/settingsStore'
 import { MaterialSymbol } from '../ui/MaterialSymbol'
 import { CaptureArea } from './CaptureArea'
 import { InputDevices } from './InputDevices'
@@ -7,8 +8,13 @@ import { WebcamOverlay } from './WebcamOverlay'
 import { open } from '@tauri-apps/plugin-shell'
 import { homeDir } from '@tauri-apps/api/path'
 import { invoke } from '@tauri-apps/api/core'
+import { mkdir } from '@tauri-apps/plugin-fs'
+
+const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms))
 
 export function MainCapture() {
+  const savePath = useSettingsStore((state) => state.settings.storage.savePath)
+
   const {
     setActiveView,
     activeTab,
@@ -22,6 +28,11 @@ export function MainCapture() {
     setPaused,
     recordingElapsed,
     incrementRecordingElapsed,
+    resetRecordingElapsed,
+    webcamEnabled,
+    captureMode,
+    selectedWindow,
+    selectedScreen,
   } = useAppStore()
 
   // Timer for recording elapsed time
@@ -35,21 +46,119 @@ export function MainCapture() {
     return () => clearInterval(interval)
   }, [isRecording, isPaused, incrementRecordingElapsed])
 
-  const handleStartRecording = () => {
-    setCountdownValue(delaySeconds > 0 ? delaySeconds : 3)
-    setActiveView('countdown')
+  // Resolve the configured save path, expanding a leading ~ to the home directory
+  const resolvedSavePath = async () => {
+    if (savePath && !savePath.startsWith('~')) return savePath
+    const home = await homeDir()
+    return savePath ? savePath.replace(/^~/, home) : `${home}/Videos/Captures`
   }
 
-  const handleStopRecording = () => {
+  // ── Screenshot ────────────────────────────────────────────────────────────
+  const handleTakeScreenshot = async () => {
+    try {
+      const dir = await resolvedSavePath()
+      await mkdir(dir, { recursive: true })
+
+      const now = new Date()
+      const pad = (n) => String(n).padStart(2, '0')
+      const ts = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`
+      const filePath = `${dir}/screenshot_${ts}.png`
+
+      // Hide the app so it doesn't appear in the screenshot
+      await invoke('hide_main_window')
+      await delay(500)
+
+      await invoke('take_screenshot', { outputPath: filePath })
+    } catch (err) {
+      console.error('Failed to take screenshot:', err)
+    } finally {
+      // Always restore the main window
+      await invoke('show_main_window')
+      try {
+        const dir = await resolvedSavePath()
+        await open(dir)
+      } catch (_) {}
+    }
+  }
+
+  // ── Recording ─────────────────────────────────────────────────────────────
+  const handleStartRecording = async () => {
+    if (activeTab === 'screenshot') {
+      handleTakeScreenshot()
+      return
+    }
+
+    const countdownSecs = delaySeconds > 0 ? delaySeconds : 3
+
+    // Save config to localStorage for the countdown window to read
+    localStorage.setItem('linuxCapture_countdownSeconds', String(countdownSecs))
+    localStorage.setItem('linuxCapture_webcamEnabled', String(webcamEnabled))
+
+    // Save capture region based on selected mode
+    localStorage.removeItem('linuxCapture_captureX')
+    localStorage.removeItem('linuxCapture_captureY')
+    localStorage.setItem('linuxCapture_captureWidth', '0')
+    localStorage.setItem('linuxCapture_captureHeight', '0')
+
+    if (captureMode === 'window' && selectedWindow) {
+      localStorage.setItem('linuxCapture_captureX', String(selectedWindow.x))
+      localStorage.setItem('linuxCapture_captureY', String(selectedWindow.y))
+      localStorage.setItem('linuxCapture_captureWidth', String(selectedWindow.width))
+      localStorage.setItem('linuxCapture_captureHeight', String(selectedWindow.height))
+    } else if (captureMode === 'screen' && selectedScreen) {
+      localStorage.setItem('linuxCapture_captureX', String(selectedScreen.x))
+      localStorage.setItem('linuxCapture_captureY', String(selectedScreen.y))
+      localStorage.setItem('linuxCapture_captureWidth', String(selectedScreen.width))
+      localStorage.setItem('linuxCapture_captureHeight', String(selectedScreen.height))
+    }
+
+    resetRecordingElapsed()
+
+    try {
+      await invoke('show_countdown_window')
+    } catch (err) {
+      console.error('Failed to show countdown window, using in-app fallback:', err)
+      // Fallback: use the in-app countdown overlay
+      setCountdownValue(countdownSecs)
+      setActiveView('countdown')
+    }
+  }
+
+  const handleStopRecording = async () => {
+    // Update UI state immediately
     setRecording(false)
     setPaused(false)
+
+    try {
+      await invoke('stop_recording')
+    } catch (err) {
+      console.error('Failed to stop recording:', err)
+    }
+
+    // Hide overlay and make sure the main window is visible
+    try { await invoke('hide_webcam_overlay') } catch (_) {}
+    try { await invoke('show_main_window') } catch (_) {}
+
+    // Open the recordings folder
+    try {
+      const dir = await resolvedSavePath()
+      await invoke('open_folder', { path: dir })
+    } catch (err) {
+      console.error('Failed to open recordings folder:', err)
+    }
   }
 
-  const handlePauseResume = () => {
-    if (isPaused) {
-      setPaused(false)
-    } else {
-      setPaused(true)
+  const handlePauseResume = async () => {
+    try {
+      if (isPaused) {
+        await invoke('resume_recording')
+        setPaused(false)
+      } else {
+        await invoke('pause_recording')
+        setPaused(true)
+      }
+    } catch (err) {
+      console.error('Failed to pause/resume recording:', err)
     }
   }
 
@@ -61,20 +170,11 @@ export function MainCapture() {
 
   const handleOpenRecordings = async () => {
     try {
-      const home = await homeDir()
-      const recordingsPath = `${home}/Videos/Captures`
-      // Use open from @tauri-apps/plugin-shell to open the folder
-      await open(recordingsPath)
+      const dir = await resolvedSavePath()
+      await mkdir(dir, { recursive: true })
+      await invoke('open_folder', { path: dir })
     } catch (err) {
       console.error('Failed to open recordings folder:', err)
-      // Try alternate path if the default doesn't exist
-      try {
-        const home = await homeDir()
-        const videosPath = `${home}/Videos`
-        await open(videosPath)
-      } catch (fallbackErr) {
-        console.error('Failed to open Videos folder:', fallbackErr)
-      }
     }
   }
 
@@ -88,7 +188,7 @@ export function MainCapture() {
 
   return (
     <div className="w-full max-w-5xl mx-auto glass-panel shadow-2xl overflow-hidden flex flex-col h-full max-h-full">
-      {/* Recording Status Bar - Only shows when recording */}
+      {/* Recording Status Bar */}
       {isRecording && (
         <div className="flex items-center justify-between px-6 py-3 bg-red-500/10 border-b border-red-500/20">
           <div className="flex items-center gap-2">
@@ -119,9 +219,7 @@ export function MainCapture() {
       {/* Main Content */}
       <main className="flex-1 overflow-y-auto custom-scrollbar p-6">
         <div className="grid grid-cols-2 gap-6">
-          {/* Left Column - Capture Type + Capture Area + Input Devices */}
           <div className="space-y-6">
-            {/* Capture Type Toggle */}
             <section>
               <h3 className="text-xs font-semibold text-slate-400 uppercase tracking-widest mb-3">Capture Type</h3>
               <div className="flex bg-slate-800/40 p-1 rounded-lg">
@@ -154,7 +252,6 @@ export function MainCapture() {
             <InputDevices />
           </div>
 
-          {/* Right Column - Webcam Overlay */}
           <div>
             <WebcamOverlay />
           </div>
@@ -205,16 +302,21 @@ export function MainCapture() {
                 <MaterialSymbol icon="folder_open" className="text-lg" />
                 <span className="text-sm font-medium">Recordings</span>
               </button>
-              <select
-                value={delaySeconds}
-                onChange={(e) => setDelaySeconds(Number(e.target.value))}
-                className="flex items-center gap-2 px-4 py-2 rounded-lg bg-slate-800/60 hover:bg-slate-800 text-slate-300 transition-all border-none outline-none cursor-pointer"
-              >
-                <option value={0}>Delay: Off</option>
-                <option value={3}>Delay: 3s</option>
-                <option value={5}>Delay: 5s</option>
-                <option value={10}>Delay: 10s</option>
-              </select>
+              {activeTab === 'recording' && (
+                <div className="relative">
+                  <select
+                    value={delaySeconds}
+                    onChange={(e) => setDelaySeconds(Number(e.target.value))}
+                    className="bg-slate-800/40 border border-slate-700/50 rounded-lg h-10 px-3 pr-8 text-sm appearance-none focus:ring-2 focus:ring-primary/50 outline-none transition-all text-slate-300 cursor-pointer"
+                  >
+                    <option value={0}>Delay: Off</option>
+                    <option value={3}>Delay: 3s</option>
+                    <option value={5}>Delay: 5s</option>
+                    <option value={10}>Delay: 10s</option>
+                  </select>
+                  <MaterialSymbol icon="expand_more" className="absolute right-2 top-2.5 pointer-events-none text-slate-500 text-sm" />
+                </div>
+              )}
             </div>
 
             <button

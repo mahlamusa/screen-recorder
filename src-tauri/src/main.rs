@@ -1,7 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::sync::Mutex;
-use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -9,9 +8,9 @@ use tauri::{AppHandle, Emitter, Manager, State};
 struct RecordingState {
     is_recording: bool,
     is_paused: bool,
+    process: Option<std::process::Child>,
+    output_path: String,
 }
-
-unsafe impl Send for RecordingState {}
 
 // Settings structure
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,17 +65,43 @@ struct RecordingSettings {
     show_cursor: String,
 }
 
-// Recording config passed from frontend
+// Recording config passed from frontend (camelCase from JS → snake_case via serde)
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RecordingConfig {
+    // 0 means auto-detect from display
     width: u32,
     height: u32,
     fps: u32,
     output_path: String,
     audio_enabled: bool,
-    webcam_enabled: bool,
-    encoder: String,
-    bitrate: u32,
+    // Optional capture region offset (top-left corner of the captured area)
+    #[serde(default)]
+    capture_x: Option<i32>,
+    #[serde(default)]
+    capture_y: Option<i32>,
+}
+
+// Info about an open window (from wmctrl)
+#[derive(Debug, Clone, Serialize)]
+struct WindowInfo {
+    id: String,
+    name: String,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+}
+
+// Info about a connected monitor (from xrandr)
+#[derive(Debug, Clone, Serialize)]
+struct ScreenInfo {
+    id: String,
+    name: String,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
 }
 
 // Device info
@@ -95,6 +120,61 @@ struct DiskSpaceInfo {
     used_bytes: u64,
 }
 
+/// Detect screen resolution from xdpyinfo, falling back to 1920x1080.
+fn get_screen_size() -> (u32, u32) {
+    if let Ok(out) = std::process::Command::new("xdpyinfo").output() {
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("dimensions:") {
+                // e.g. "  dimensions:    1920x1080 pixels"
+                let parts: Vec<&str> = trimmed.split_whitespace().collect();
+                if let Some(dims) = parts.get(1) {
+                    let xy: Vec<&str> = dims.split('x').collect();
+                    if xy.len() == 2 {
+                        if let (Ok(w), Ok(h)) = (xy[0].parse::<u32>(), xy[1].parse::<u32>()) {
+                            return (w, h);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (1920, 1080)
+}
+
+// Screenshot command
+#[tauri::command]
+async fn take_screenshot(output_path: String) -> Result<String, String> {
+    if let Some(parent) = std::path::Path::new(&output_path).parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+
+    let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0".to_string());
+    let (width, height) = get_screen_size();
+
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f", "x11grab",
+            "-s", &format!("{}x{}", width, height),
+            "-i", &display,
+            "-vframes", "1",
+            &output_path,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|e| format!("Failed to take screenshot: {}. Make sure ffmpeg is installed.", e))?;
+
+    if status.success() {
+        Ok(output_path)
+    } else {
+        Err("Screenshot capture failed".to_string())
+    }
+}
+
 // Recording commands
 #[tauri::command]
 async fn start_recording(
@@ -102,19 +182,80 @@ async fn start_recording(
     state: State<'_, Mutex<RecordingState>>,
     app: AppHandle,
 ) -> Result<String, String> {
-    let mut state_guard = state.lock().map_err(|e| e.to_string())?;
+    let mut guard = state.lock().map_err(|e| e.to_string())?;
 
-    if state_guard.is_recording {
+    if guard.is_recording {
         return Err("Already recording".to_string());
     }
 
-    // For now, just mark as recording
-    // In production, this would spawn FFmpeg
-    state_guard.is_recording = true;
+    // Ensure the output directory exists
+    if let Some(parent) = std::path::Path::new(&config.output_path).parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create output directory: {}", e))?;
+    }
 
-    // Emit event to frontend
-    let _ = app.emit("recording_started", ());
+    let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0".to_string());
 
+    let (width, height) = if config.width == 0 || config.height == 0 {
+        get_screen_size()
+    } else {
+        (config.width, config.height)
+    };
+
+    // Build the x11grab input string with optional offset
+    let x_offset = config.capture_x.unwrap_or(0).max(0);
+    let y_offset = config.capture_y.unwrap_or(0).max(0);
+    let x11_input = format!("{}+{},{}", display, x_offset, y_offset);
+
+    // Build the ffmpeg argument list
+    let mut args: Vec<String> = vec![
+        "-y".into(),
+        // Video: x11grab
+        "-f".into(), "x11grab".into(),
+        "-r".into(), config.fps.to_string(),
+        "-s".into(), format!("{}x{}", width, height),
+        "-i".into(), x11_input,
+    ];
+
+    // Audio: PulseAudio/PipeWire default source
+    if config.audio_enabled {
+        args.extend([
+            "-f".into(), "pulse".into(),
+            "-i".into(), "default".into(),
+        ]);
+    }
+
+    // Encoding
+    args.extend([
+        "-c:v".into(), "libx264".into(),
+        "-preset".into(), "ultrafast".into(),
+        "-crf".into(), "23".into(),
+    ]);
+
+    if config.audio_enabled {
+        args.extend(["-c:a".into(), "aac".into()]);
+    }
+
+    args.push(config.output_path.clone());
+
+    let child = std::process::Command::new("ffmpeg")
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| {
+            format!(
+                "Failed to start FFmpeg: {}. Make sure ffmpeg is installed (sudo apt install ffmpeg).",
+                e
+            )
+        })?;
+
+    guard.output_path = config.output_path.clone();
+    guard.process = Some(child);
+    guard.is_recording = true;
+
+    let _ = app.emit("recording_started", &config.output_path);
     Ok(config.output_path)
 }
 
@@ -122,20 +263,36 @@ async fn start_recording(
 async fn stop_recording(
     state: State<'_, Mutex<RecordingState>>,
     app: AppHandle,
-) -> Result<(), String> {
-    let mut state_guard = state.lock().map_err(|e| e.to_string())?;
+) -> Result<String, String> {
+    // Take the child and path out of the mutex so we can drop the lock before waiting
+    let (child, output_path) = {
+        let mut guard = state.lock().map_err(|e| e.to_string())?;
 
-    if !state_guard.is_recording {
-        return Err("Not recording".to_string());
+        if !guard.is_recording {
+            return Err("Not recording".to_string());
+        }
+
+        guard.is_recording = false;
+        guard.is_paused = false;
+        (guard.process.take(), guard.output_path.clone())
+    };
+
+    if let Some(mut child) = child {
+        let pid = child.id();
+        // SIGTERM → FFmpeg writes file trailers and exits cleanly
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
+        // Wait for the process in a thread-pool thread so we don't block the async executor
+        tauri::async_runtime::spawn_blocking(move || {
+            let _ = child.wait();
+        })
+        .await
+        .ok();
     }
 
-    state_guard.is_recording = false;
-    state_guard.is_paused = false;
-
-    // Emit event to frontend
-    let _ = app.emit("recording_stopped", ());
-
-    Ok(())
+    let _ = app.emit("recording_stopped", &output_path);
+    Ok(output_path)
 }
 
 #[tauri::command]
@@ -143,17 +300,21 @@ async fn pause_recording(
     state: State<'_, Mutex<RecordingState>>,
     app: AppHandle,
 ) -> Result<(), String> {
-    let mut state_guard = state.lock().map_err(|e| e.to_string())?;
+    let mut guard = state.lock().map_err(|e| e.to_string())?;
 
-    if !state_guard.is_recording {
+    if !guard.is_recording {
         return Err("Not recording".to_string());
     }
 
-    state_guard.is_paused = true;
+    if let Some(child) = &guard.process {
+        // SIGSTOP suspends the process
+        let _ = std::process::Command::new("kill")
+            .args(["-STOP", &child.id().to_string()])
+            .status();
+    }
 
-    // Emit event to frontend
+    guard.is_paused = true;
     let _ = app.emit("recording_paused", ());
-
     Ok(())
 }
 
@@ -162,24 +323,26 @@ async fn resume_recording(
     state: State<'_, Mutex<RecordingState>>,
     app: AppHandle,
 ) -> Result<(), String> {
-    let mut state_guard = state.lock().map_err(|e| e.to_string())?;
+    let mut guard = state.lock().map_err(|e| e.to_string())?;
 
-    if !state_guard.is_recording {
+    if !guard.is_recording {
         return Err("Not recording".to_string());
     }
 
-    state_guard.is_paused = false;
+    if let Some(child) = &guard.process {
+        // SIGCONT resumes a stopped process
+        let _ = std::process::Command::new("kill")
+            .args(["-CONT", &child.id().to_string()])
+            .status();
+    }
 
-    // Emit event to frontend
+    guard.is_paused = false;
     let _ = app.emit("recording_resumed", ());
-
     Ok(())
 }
 
 #[tauri::command]
 fn get_video_devices() -> Vec<DeviceInfo> {
-    // For now, return mock devices
-    // In production, this would query /dev/video* devices
     vec![
         DeviceInfo {
             id: "video0".to_string(),
@@ -196,8 +359,6 @@ fn get_video_devices() -> Vec<DeviceInfo> {
 
 #[tauri::command]
 fn get_audio_devices() -> Vec<DeviceInfo> {
-    // For now, return mock devices
-    // In production, this would use pactl to list audio sources
     vec![
         DeviceInfo {
             id: "audio0".to_string(),
@@ -214,12 +375,10 @@ fn get_audio_devices() -> Vec<DeviceInfo> {
 
 #[tauri::command]
 fn load_settings() -> Result<Settings, String> {
-    // For now, return default settings
-    // In production, this would load from config file
     Ok(Settings {
         video: VideoSettings {
             resolution: "1920x1080".to_string(),
-            fps: 60,
+            fps: 30,
             bitrate: 25,
             format: "mp4".to_string(),
             encoder: "libx264".to_string(),
@@ -233,9 +392,7 @@ fn load_settings() -> Result<Settings, String> {
             mute_system_audio: false,
         },
         storage: StorageSettings {
-            save_path: std::path::PathBuf::from("~/Videos/Captures")
-                .to_string_lossy()
-                .to_string(),
+            save_path: "~/Videos/Captures".to_string(),
             auto_save: true,
             naming_pattern: "Cap_{date}_{time}_{n}".to_string(),
             disk_warning_mb: 500,
@@ -257,19 +414,15 @@ fn load_settings() -> Result<Settings, String> {
 
 #[tauri::command]
 fn save_settings(_settings: Settings) -> Result<(), String> {
-    // For now, just log the settings
-    // In production, this would save to config file
     Ok(())
 }
 
 #[tauri::command]
 fn get_disk_space(_path: &str) -> Result<DiskSpaceInfo, String> {
-    // For now, return mock values
-    // In production, this would use df command or sysinfo crate
     Ok(DiskSpaceInfo {
-        available_bytes: 256 * 1024 * 1024 * 1024, // 256 GB
-        total_bytes: 512 * 1024 * 1024 * 1024,     // 512 GB
-        used_bytes: 256 * 1024 * 1024 * 1024,      // 256 GB
+        available_bytes: 256 * 1024 * 1024 * 1024,
+        total_bytes: 512 * 1024 * 1024 * 1024,
+        used_bytes: 256 * 1024 * 1024 * 1024,
     })
 }
 
@@ -294,9 +447,19 @@ async fn show_main_window(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 async fn show_webcam_overlay(app: AppHandle) -> Result<(), String> {
     if let Some(window) = app.get_webview_window("webcam-overlay") {
-        window.show().map_err(|e| e.to_string())?;
-        window.set_focus().map_err(|e| e.to_string())?;
+        // Position the bar at bottom-center of the screen
+        let (screen_w, screen_h) = get_screen_size();
+        let win_w: u32 = 400;
+        let win_h: u32 = 80;
+        let x = (screen_w.saturating_sub(win_w) / 2) as i32;
+        let y = (screen_h.saturating_sub(win_h).saturating_sub(24)) as i32;
+
+        window.set_size(tauri::Size::Physical(tauri::PhysicalSize { width: win_w, height: win_h }))
+            .map_err(|e| e.to_string())?;
+        window.set_position(tauri::Position::Physical(tauri::PhysicalPosition { x, y }))
+            .map_err(|e| e.to_string())?;
         window.set_always_on_top(true).map_err(|e| e.to_string())?;
+        window.show().map_err(|e| e.to_string())?;
     } else {
         return Err("Webcam overlay window not found".to_string());
     }
@@ -313,40 +476,173 @@ async fn hide_webcam_overlay(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 async fn hide_and_show_overlay(app: AppHandle) -> Result<(), String> {
-    // Hide main window
     if let Some(main_window) = app.get_webview_window("main") {
         main_window.hide().map_err(|e| e.to_string())?;
     }
-
-    // Show webcam overlay
     if let Some(overlay_window) = app.get_webview_window("webcam-overlay") {
         overlay_window.show().map_err(|e| e.to_string())?;
         overlay_window.set_always_on_top(true).map_err(|e| e.to_string())?;
     }
-
     Ok(())
 }
 
 #[tauri::command]
 async fn show_and_hide_overlay(app: AppHandle) -> Result<(), String> {
-    // Hide webcam overlay
     if let Some(overlay_window) = app.get_webview_window("webcam-overlay") {
         overlay_window.hide().map_err(|e| e.to_string())?;
     }
-
-    // Show main window
     if let Some(main_window) = app.get_webview_window("main") {
         main_window.show().map_err(|e| e.to_string())?;
         main_window.set_focus().map_err(|e| e.to_string())?;
     }
+    Ok(())
+}
 
+// List open windows using wmctrl
+#[tauri::command]
+fn get_open_windows() -> Vec<WindowInfo> {
+    let output = match std::process::Command::new("wmctrl").args(["-l", "-G"]).output() {
+        Ok(o) => o,
+        Err(_) => return vec![],
+    };
+
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut windows = vec![];
+
+    for line in text.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.len() < 8 {
+            continue;
+        }
+
+        let id = tokens[0].to_string();
+        let desktop: i32 = tokens[1].parse().unwrap_or(0);
+        let x: i32 = tokens[2].parse().unwrap_or(0);
+        let y: i32 = tokens[3].parse().unwrap_or(0);
+        let width: u32 = tokens[4].parse().unwrap_or(0);
+        let height: u32 = tokens[5].parse().unwrap_or(0);
+        // tokens[6] = hostname, tokens[7..] = window title
+        let name = tokens[7..].join(" ");
+
+        // Skip sticky/special windows and very small ones
+        if desktop == -1 || width < 50 || height < 50 || name.is_empty() {
+            continue;
+        }
+
+        windows.push(WindowInfo { id, name, x, y, width, height });
+    }
+
+    windows
+}
+
+// List connected monitors using xrandr
+#[tauri::command]
+fn get_screens() -> Vec<ScreenInfo> {
+    let output = match std::process::Command::new("xrandr").args(["--query"]).output() {
+        Ok(o) => o,
+        Err(_) => return vec![],
+    };
+
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut screens = vec![];
+
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        // Lines like: "HDMI-1 connected primary 1920x1080+0+0 ..."
+        // or: "DP-1 connected 1920x1080+1920+0 ..."
+        if parts.len() < 3 || parts[1] != "connected" {
+            continue;
+        }
+
+        let name = parts[0].to_string();
+
+        // Geometry is either parts[2] (no "primary") or parts[3] (with "primary")
+        let geometry = if parts[2] == "primary" {
+            parts.get(3).copied().unwrap_or("")
+        } else {
+            parts[2]
+        };
+
+        // Parse "1920x1080+0+0"
+        if !geometry.contains('x') || !geometry.contains('+') {
+            continue;
+        }
+
+        let geom_parts: Vec<&str> = geometry.splitn(3, '+').collect();
+        if geom_parts.len() < 3 {
+            continue;
+        }
+
+        let dims: Vec<&str> = geom_parts[0].splitn(2, 'x').collect();
+        if dims.len() != 2 {
+            continue;
+        }
+
+        let width: u32 = dims[0].parse().unwrap_or(0);
+        let height: u32 = dims[1].parse().unwrap_or(0);
+        let x: i32 = geom_parts[1].parse().unwrap_or(0);
+        let y: i32 = geom_parts[2].parse().unwrap_or(0);
+
+        if width == 0 || height == 0 {
+            continue;
+        }
+
+        screens.push(ScreenInfo {
+            id: name.clone(),
+            name: format!("{} ({}x{})", name, width, height),
+            x,
+            y,
+            width,
+            height,
+        });
+    }
+
+    screens
+}
+
+// Countdown overlay window management
+#[tauri::command]
+async fn show_countdown_window(app: AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("countdown-overlay") {
+        window.maximize().map_err(|e| e.to_string())?;
+        window.show().map_err(|e| e.to_string())?;
+        window.set_focus().map_err(|e| e.to_string())?;
+        window.set_always_on_top(true).map_err(|e| e.to_string())?;
+        // Signal the countdown window to start
+        let _ = window.emit("start_countdown", ());
+    } else {
+        return Err("Countdown overlay window not found".to_string());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn hide_countdown_window(app: AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("countdown-overlay") {
+        window.hide().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+// Open a folder in the system file manager
+#[tauri::command]
+fn open_folder(path: String) -> Result<(), String> {
+    std::process::Command::new("xdg-open")
+        .arg(&path)
+        .spawn()
+        .map_err(|e| format!("Failed to open folder: {}", e))?;
     Ok(())
 }
 
 // Directory management
+#[derive(Debug, Clone, Serialize)]
+struct DirectoryPaths {
+    recordings_path: String,
+    screenshots_path: String,
+}
+
 #[tauri::command]
 fn ensure_directories() -> Result<DirectoryPaths, String> {
-    // Get home directory from environment
     let home = std::env::var("HOME")
         .map_err(|_| "Could not find HOME directory")?;
     let home_path = std::path::PathBuf::from(&home);
@@ -354,14 +650,12 @@ fn ensure_directories() -> Result<DirectoryPaths, String> {
     let recordings_dir = videos_dir.join("Captures");
     let screenshots_dir = videos_dir.join("Screenshots");
 
-    // Create Videos directory if it doesn't exist
-    std::fs::create_dir_all(&videos_dir).map_err(|e| format!("Failed to create Videos directory: {}", e))?;
-
-    // Create recordings directory
-    std::fs::create_dir_all(&recordings_dir).map_err(|e| format!("Failed to create Captures directory: {}", e))?;
-
-    // Create screenshots directory
-    std::fs::create_dir_all(&screenshots_dir).map_err(|e| format!("Failed to create Screenshots directory: {}", e))?;
+    std::fs::create_dir_all(&videos_dir)
+        .map_err(|e| format!("Failed to create Videos directory: {}", e))?;
+    std::fs::create_dir_all(&recordings_dir)
+        .map_err(|e| format!("Failed to create Captures directory: {}", e))?;
+    std::fs::create_dir_all(&screenshots_dir)
+        .map_err(|e| format!("Failed to create Screenshots directory: {}", e))?;
 
     Ok(DirectoryPaths {
         recordings_path: recordings_dir.to_string_lossy().to_string(),
@@ -369,29 +663,30 @@ fn ensure_directories() -> Result<DirectoryPaths, String> {
     })
 }
 
-#[derive(Debug, Clone, Serialize)]
-struct DirectoryPaths {
-    recordings_path: String,
-    screenshots_path: String,
-}
-
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_fs::init())
         .setup(|app| {
             app.manage(Mutex::new(RecordingState {
                 is_recording: false,
                 is_paused: false,
+                process: None,
+                output_path: String::new(),
             }));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            take_screenshot,
             start_recording,
             stop_recording,
             pause_recording,
             resume_recording,
             get_video_devices,
             get_audio_devices,
+            get_open_windows,
+            get_screens,
             load_settings,
             save_settings,
             get_disk_space,
@@ -401,6 +696,9 @@ fn main() {
             hide_webcam_overlay,
             hide_and_show_overlay,
             show_and_hide_overlay,
+            show_countdown_window,
+            hide_countdown_window,
+            open_folder,
             ensure_directories,
         ])
         .run(tauri::generate_context!())

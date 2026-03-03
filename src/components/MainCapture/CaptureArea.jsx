@@ -1,15 +1,64 @@
+import { useState, useEffect, useCallback } from 'react'
+import { invoke } from '@tauri-apps/api/core'
 import { useAppStore } from '../../store/appStore'
 import { MaterialSymbol } from '../ui/MaterialSymbol'
 
 export function CaptureArea() {
   const captureMode = useAppStore((state) => state.captureMode)
   const setCaptureMode = useAppStore((state) => state.setCaptureMode)
+  const selectedWindow = useAppStore((state) => state.selectedWindow)
+  const setSelectedWindow = useAppStore((state) => state.setSelectedWindow)
+  const selectedScreen = useAppStore((state) => state.selectedScreen)
+  const setSelectedScreen = useAppStore((state) => state.setSelectedScreen)
+
+  const [windows, setWindows] = useState([])
+  const [screens, setScreens] = useState([])
+  const [loadingTargets, setLoadingTargets] = useState(false)
 
   const modes = [
     { id: 'window', icon: 'tab', label: 'Window' },
-    { id: 'screen', icon: 'monitor', label: 'Current Screen' },
+    { id: 'screen', icon: 'monitor', label: 'Screen' },
     { id: 'all', icon: 'grid_view', label: 'All Screens' },
   ]
+
+  const fetchWindows = useCallback(async () => {
+    setLoadingTargets(true)
+    try {
+      const list = await invoke('get_open_windows')
+      setWindows(list)
+      // Auto-select first if nothing selected or current selection is stale
+      if (list.length > 0 && (!selectedWindow || !list.find(w => w.id === selectedWindow.id))) {
+        setSelectedWindow(list[0])
+      }
+    } catch (err) {
+      console.error('Failed to get windows:', err)
+    } finally {
+      setLoadingTargets(false)
+    }
+  }, [selectedWindow, setSelectedWindow])
+
+  const fetchScreens = useCallback(async () => {
+    setLoadingTargets(true)
+    try {
+      const list = await invoke('get_screens')
+      setScreens(list)
+      if (list.length > 0 && (!selectedScreen || !list.find(s => s.id === selectedScreen.id))) {
+        setSelectedScreen(list[0])
+      }
+    } catch (err) {
+      console.error('Failed to get screens:', err)
+    } finally {
+      setLoadingTargets(false)
+    }
+  }, [selectedScreen, setSelectedScreen])
+
+  useEffect(() => {
+    if (captureMode === 'window') {
+      fetchWindows()
+    } else if (captureMode === 'screen') {
+      fetchScreens()
+    }
+  }, [captureMode])
 
   return (
     <section>
@@ -42,6 +91,87 @@ export function CaptureArea() {
           </label>
         ))}
       </div>
+
+      {/* Window selector */}
+      {captureMode === 'window' && (
+        <div className="mt-3 space-y-2">
+          <div className="flex items-center justify-between">
+            <label className="text-xs font-medium text-slate-400">Select Window</label>
+            <button
+              onClick={fetchWindows}
+              disabled={loadingTargets}
+              className="flex items-center gap-1 px-2 py-1 rounded text-xs text-slate-400 hover:text-slate-200 hover:bg-slate-800 transition-colors"
+              title="Refresh window list"
+            >
+              <MaterialSymbol icon="refresh" className={`text-sm ${loadingTargets ? 'animate-spin' : ''}`} />
+              Refresh
+            </button>
+          </div>
+          <div className="relative">
+            <select
+              value={selectedWindow?.id || ''}
+              onChange={(e) => {
+                const win = windows.find(w => w.id === e.target.value)
+                setSelectedWindow(win || null)
+              }}
+              className="w-full bg-slate-800/40 border border-slate-700/50 rounded-lg h-10 px-3 text-sm appearance-none focus:ring-2 focus:ring-primary/50 outline-none transition-all"
+            >
+              {windows.length === 0 && (
+                <option value="">
+                  {loadingTargets ? 'Loading...' : 'No windows — install wmctrl'}
+                </option>
+              )}
+              {windows.map(w => (
+                <option key={w.id} value={w.id}>{w.name}</option>
+              ))}
+            </select>
+            <MaterialSymbol icon="expand_more" className="absolute right-3 top-2.5 pointer-events-none text-slate-500 text-sm" />
+          </div>
+          {selectedWindow && (
+            <p className="text-xs text-slate-500">
+              {selectedWindow.width}×{selectedWindow.height} at ({selectedWindow.x}, {selectedWindow.y})
+            </p>
+          )}
+        </div>
+      )}
+
+      {/* Screen selector */}
+      {captureMode === 'screen' && (
+        <div className="mt-3 space-y-2">
+          <div className="flex items-center justify-between">
+            <label className="text-xs font-medium text-slate-400">Select Screen</label>
+            <button
+              onClick={fetchScreens}
+              disabled={loadingTargets}
+              className="flex items-center gap-1 px-2 py-1 rounded text-xs text-slate-400 hover:text-slate-200 hover:bg-slate-800 transition-colors"
+              title="Refresh screen list"
+            >
+              <MaterialSymbol icon="refresh" className={`text-sm ${loadingTargets ? 'animate-spin' : ''}`} />
+              Refresh
+            </button>
+          </div>
+          <div className="relative">
+            <select
+              value={selectedScreen?.id || ''}
+              onChange={(e) => {
+                const screen = screens.find(s => s.id === e.target.value)
+                setSelectedScreen(screen || null)
+              }}
+              className="w-full bg-slate-800/40 border border-slate-700/50 rounded-lg h-10 px-3 text-sm appearance-none focus:ring-2 focus:ring-primary/50 outline-none transition-all"
+            >
+              {screens.length === 0 && (
+                <option value="">
+                  {loadingTargets ? 'Loading...' : 'No screens detected'}
+                </option>
+              )}
+              {screens.map(s => (
+                <option key={s.id} value={s.id}>{s.name}</option>
+              ))}
+            </select>
+            <MaterialSymbol icon="expand_more" className="absolute right-3 top-2.5 pointer-events-none text-slate-500 text-sm" />
+          </div>
+        </div>
+      )}
     </section>
   )
 }

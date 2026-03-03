@@ -18,27 +18,52 @@ export function WebcamOverlay() {
     setWebcamSize,
     setWebcamBorderColor,
     setWebcamBorderOpacity,
+    selectedVideoDevice,
   } = useAppStore()
 
-  // Initialize webcam stream
+  // Persist the selected device so the overlay window can read it
   useEffect(() => {
-    if (webcamEnabled && videoRef.current) {
-      navigator.mediaDevices.getUserMedia({ video: true })
-        .then((stream) => {
-          streamRef.current = stream
-          videoRef.current.srcObject = stream
-        })
-        .catch((err) => {
-          console.error('Error accessing webcam:', err)
-        })
+    if (selectedVideoDevice) {
+      localStorage.setItem('linuxCapture_videoDevice', selectedVideoDevice)
+    }
+  }, [selectedVideoDevice])
 
-      return () => {
-        if (streamRef.current) {
-          streamRef.current.getTracks().forEach((track) => track.stop())
-        }
+  // Start/restart webcam stream whenever the enabled state or selected device changes
+  useEffect(() => {
+    // Stop any existing stream first
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => track.stop())
+      streamRef.current = null
+    }
+
+    if (!webcamEnabled) {
+      if (videoRef.current) videoRef.current.srcObject = null
+      return
+    }
+
+    const constraints = {
+      video: selectedVideoDevice && selectedVideoDevice !== 'default'
+        ? { deviceId: { ideal: selectedVideoDevice } }
+        : true,
+    }
+
+    navigator.mediaDevices.getUserMedia(constraints)
+      .then((stream) => {
+        if (!videoRef.current) return // component unmounted before promise resolved
+        streamRef.current = stream
+        videoRef.current.srcObject = stream
+      })
+      .catch((err) => {
+        console.error('Error accessing webcam:', err)
+      })
+
+    return () => {
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((track) => track.stop())
+        streamRef.current = null
       }
     }
-  }, [webcamEnabled])
+  }, [webcamEnabled, selectedVideoDevice])
 
   const shapes = [
     { id: 'square', icon: 'check_box_outline_blank' },
@@ -68,6 +93,14 @@ export function WebcamOverlay() {
     }
   }
 
+  const hexToRgba = (hex, alpha) => {
+    const h = hex.replace('#', '')
+    const r = parseInt(h.slice(0, 2), 16)
+    const g = parseInt(h.slice(2, 4), 16)
+    const b = parseInt(h.slice(4, 6), 16)
+    return `rgba(${r}, ${g}, ${b}, ${alpha})`
+  }
+
   const getPositionStyle = () => {
     const padding = 16
     const positions = {
@@ -90,24 +123,25 @@ export function WebcamOverlay() {
         </div>
 
         {/* Webcam Frame */}
-        <div
-          className="absolute bg-slate-800 overflow-hidden flex flex-col shadow-lg"
-          style={{
-            ...getPositionStyle(),
-            width: `${webcamSize * 2}%`,
-            aspectRatio: '4/3',
-            border: `4px solid ${webcamBorderColor}`,
-            opacity: webcamBorderOpacity / 100,
-          }}
-        >
-          <video
-            ref={videoRef}
-            autoPlay
-            muted
-            playsInline
-            className={`w-full h-full object-cover ${getShapeClass()}`}
-          />
-        </div>
+        {webcamEnabled && (
+          <div
+            className={`absolute bg-slate-800 overflow-hidden shadow-lg ${getShapeClass()}`}
+            style={{
+              ...getPositionStyle(),
+              width: `${webcamSize * 2}%`,
+              aspectRatio: '4/3',
+              border: `4px solid ${hexToRgba(webcamBorderColor, webcamBorderOpacity / 100)}`,
+            }}
+          >
+            <video
+              ref={videoRef}
+              autoPlay
+              muted
+              playsInline
+              className="w-full h-full object-cover"
+            />
+          </div>
+        )}
       </div>
 
       {/* Controls */}

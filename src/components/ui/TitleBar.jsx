@@ -106,7 +106,6 @@ export function TitleBar() {
 
         {/* Minimize */}
         <button
-          onDoubleClick={handleMaximize}
           onClick={handleMinimize}
           className="size-8 flex items-center justify-center hover:bg-slate-800/80 transition-colors text-slate-400 hover:text-slate-200"
           title="Minimize"

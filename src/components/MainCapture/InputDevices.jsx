@@ -44,9 +44,9 @@ export function InputDevices() {
               {videoDevices.length === 0 && (
                 <option value="">No video devices found</option>
               )}
-              {videoDevices.map((device) => (
+              {videoDevices.map((device, idx) => (
                 <option key={device.deviceId} value={device.deviceId}>
-                  {device.label || `Camera ${device.deviceId.slice(0, 8)}`}
+                  {device.label || `Camera ${idx + 1}`}
                 </option>
               ))}
             </select>
@@ -69,9 +69,9 @@ export function InputDevices() {
               {audioDevices.length === 0 && (
                 <option value="">No audio devices found</option>
               )}
-              {audioDevices.map((device) => (
+              {audioDevices.map((device, idx) => (
                 <option key={device.deviceId} value={device.deviceId}>
-                  {device.label || `Microphone ${device.deviceId.slice(0, 8)}`}
+                  {device.label || `Microphone ${idx + 1}`}
                 </option>
               ))}
             </select>
@@ -80,22 +80,27 @@ export function InputDevices() {
         </div>
       </div>
 
-      {/* Mic Level */}
-      <div className="p-3 rounded-lg bg-primary/5 border border-primary/10 space-y-2">
-        <div className="flex items-center justify-between">
-          <span className="text-xs font-semibold text-primary uppercase">Mic Level</span>
-          <span className="text-xs font-mono text-slate-400">{level.toFixed(0)}dB</span>
+      {/* Mic Level — only shown when a microphone is available and selected */}
+      {audioDevices.length > 0 && selectedAudioDevice && (
+        <div className="p-3 rounded-lg bg-primary/5 border border-primary/10 space-y-2">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold text-primary uppercase">Mic Level</span>
+            {hasPermission && (
+              <span className="text-xs font-mono text-slate-400">{level.toFixed(0)}dB</span>
+            )}
+          </div>
+          {hasPermission ? (
+            <div className="h-1.5 w-full bg-slate-800 rounded-full overflow-hidden">
+              <div
+                className="h-full bg-gradient-to-r from-primary to-blue-400 transition-all duration-75"
+                style={{ width: `${Math.max(0, Math.min(100, level + 60))}%` }}
+              />
+            </div>
+          ) : (
+            <p className="text-xs text-slate-500">Microphone access denied</p>
+          )}
         </div>
-        <div className="h-1.5 w-full bg-slate-800 rounded-full overflow-hidden">
-          <div
-            className="h-full bg-gradient-to-r from-primary to-blue-400 transition-all"
-            style={{ width: `${Math.max(0, Math.min(100, level + 60))}%` }}
-          />
-        </div>
-        {!hasPermission && selectedAudioDevice && (
-          <p className="text-xs text-slate-500">Click a device to enable mic level monitoring</p>
-        )}
-      </div>
+      )}
     </section>
   )
 }

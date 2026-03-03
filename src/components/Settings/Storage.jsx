@@ -1,11 +1,18 @@
 import { useSettingsStore } from '../../store/settingsStore'
 import { MaterialSymbol } from '../ui/MaterialSymbol'
 import { useState } from 'react'
+import { open as openDialog } from '@tauri-apps/plugin-dialog'
 
 export function Storage() {
   const { settings, updateStorage, saveSettings, resetToDefaults } = useSettingsStore()
-  const [showPathPicker, setShowPathPicker] = useState(false)
   const [saveStatus, setSaveStatus] = useState(null)
+
+  const handleBrowse = async () => {
+    const selected = await openDialog({ directory: true, multiple: false })
+    if (selected) {
+      updateStorage('savePath', selected)
+    }
+  }
 
   const namingVariables = [
     { id: 'date', label: '{date}', desc: 'Current date (YYYY-MM-DD)' },
@@ -46,7 +53,7 @@ export function Storage() {
                 placeholder="~/Videos/Captures"
               />
               <button
-                onClick={() => setShowPathPicker(true)}
+                onClick={handleBrowse}
                 className="px-5 py-3 bg-primary text-white rounded-lg font-medium text-sm hover:opacity-90 transition-opacity flex items-center gap-2"
               >
                 <MaterialSymbol icon="folder_open" className="text-lg" />

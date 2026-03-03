@@ -20,13 +20,10 @@ export function useMicLevel(audioDeviceId) {
       try {
         // Try to get audio stream with the selected device
         // Use deviceId with exact: true only if we have a valid device ID
-        let constraints = { audio: true }
-        if (audioDeviceId && audioDeviceId !== 'default' && audioDeviceId !== 'system-audio') {
-          constraints = {
-            audio: {
-              deviceId: { exact: audioDeviceId }
-            }
-          }
+        const constraints = {
+          audio: audioDeviceId && audioDeviceId !== 'default'
+            ? { deviceId: { ideal: audioDeviceId } }
+            : true,
         }
 
         const stream = await navigator.mediaDevices.getUserMedia(constraints)

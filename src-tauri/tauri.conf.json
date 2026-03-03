@@ -27,11 +27,24 @@
       },
       {
         "label": "webcam-overlay",
-        "title": "Webcam Overlay",
+        "title": "Recording Controls",
         "url": "/?window=webcam-overlay",
-        "width": 320,
-        "height": 240,
-        "resizable": true,
+        "width": 400,
+        "height": 80,
+        "resizable": false,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "visible": false
+      },
+      {
+        "label": "countdown-overlay",
+        "title": "",
+        "url": "/?window=countdown",
+        "width": 1920,
+        "height": 1080,
+        "resizable": false,
         "decorations": false,
         "transparent": true,
         "alwaysOnTop": true,
@@ -46,6 +59,24 @@
     "targets": "all",
     "icon": [
       "icons/icon.png"
-    ]
+    ],
+    "linux": {
+      "deb": {
+        "depends": [
+          "wmctrl",
+          "ffmpeg",
+          "x11-utils",
+          "x11-xserver-utils"
+        ]
+      },
+      "rpm": {
+        "depends": [
+          "wmctrl",
+          "ffmpeg",
+          "xorg-x11-utils",
+          "xorg-x11-server-utils"
+        ]
+      }
+    }
   }
 }

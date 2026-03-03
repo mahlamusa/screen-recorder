@@ -1,6 +1,14 @@
 import { useState, useEffect } from 'react'
-import { invoke } from '@tauri-apps/api/core'
-import { isTauri } from '@tauri-apps/api/core'
+
+async function tryGetPermission(constraints) {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia(constraints)
+    stream.getTracks().forEach(t => t.stop())
+    return true
+  } catch {
+    return false
+  }
+}
 
 export function useMediaDevices() {
   const [videoDevices, setVideoDevices] = useState([])
@@ -11,64 +19,29 @@ export function useMediaDevices() {
     let mounted = true
 
     const getDevices = async () => {
-      setIsLoading(true)
       try {
-        // Try to use Tauri commands first
-        const video = await invoke('get_video_devices')
-        const audio = await invoke('get_audio_devices')
+        // Request permissions separately so a missing mic doesn't block camera labels
+        const gotBoth = await tryGetPermission({ video: true, audio: true })
+        if (!gotBoth) {
+          await tryGetPermission({ video: true })
+          await tryGetPermission({ audio: true })
+        }
+
+        const all = await navigator.mediaDevices.enumerateDevices()
 
         if (mounted) {
-          // Transform Tauri device format to match expected format
-          setVideoDevices(video.map(d => ({
-            deviceId: d.id,
-            label: d.name,
-            kind: d.kind
-          })))
-          setAudioDevices(audio.map(d => ({
-            deviceId: d.id,
-            label: d.name,
-            kind: d.kind
-          })))
+          setVideoDevices(all.filter(d => d.kind === 'videoinput'))
+          setAudioDevices(all.filter(d => d.kind === 'audioinput'))
         }
       } catch (err) {
-        console.error('Error getting devices from Tauri, falling back to browser API:', err)
-
-        // Fallback to browser API if Tauri commands fail (e.g., in web preview)
-        try {
-          // Try to request permission
-          await navigator.mediaDevices.getUserMedia({ video: true, audio: true })
-
-          const devices = await navigator.mediaDevices.enumerateDevices()
-          if (mounted) {
-            setVideoDevices(devices.filter((d) => d.kind === 'videoinput'))
-            setAudioDevices(devices.filter((d) => d.kind === 'audioinput'))
-          }
-        } catch (browserErr) {
-          console.error('Error accessing media devices via browser API:', browserErr)
-          // Set mock devices as ultimate fallback
-          if (mounted) {
-            setVideoDevices([
-              { deviceId: 'default-video', label: 'Default Camera', kind: 'videoinput' },
-              { deviceId: 'screen', label: 'Screen Capture', kind: 'videoinput' }
-            ])
-            setAudioDevices([
-              { deviceId: 'default-audio', label: 'Default Microphone', kind: 'audioinput' },
-              { deviceId: 'system-audio', label: 'System Audio', kind: 'audioinput' }
-            ])
-          }
-        }
+        console.error('Error enumerating media devices:', err)
       } finally {
-        if (mounted) {
-          setIsLoading(false)
-        }
+        if (mounted) setIsLoading(false)
       }
     }
 
     getDevices()
-
-    return () => {
-      mounted = false
-    }
+    return () => { mounted = false }
   }, [])
 
   return { videoDevices, audioDevices, isLoading }

@@ -1,20 +1,26 @@
 import { useEffect, useState } from 'react'
 import { useAppStore } from '../store/appStore'
+import { useSettingsStore } from '../store/settingsStore'
 import { MaterialSymbol } from './ui/MaterialSymbol'
 import { motion, AnimatePresence } from 'framer-motion'
+import { invoke } from '@tauri-apps/api/core'
+import { homeDir } from '@tauri-apps/api/path'
+import { mkdir } from '@tauri-apps/plugin-fs'
+
+const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms))
 
 export function CountdownOverlay() {
-  const { countdownValue, setCountdownValue, setActiveView, setRecording } = useAppStore()
+  const { countdownValue, setActiveView, setRecording, webcamEnabled } = useAppStore()
+  const settings = useSettingsStore((state) => state.settings)
   const [currentNumber, setCurrentNumber] = useState(countdownValue)
+  const [error, setError] = useState(null)
 
   useEffect(() => {
     const timer = setInterval(() => {
       setCurrentNumber((prev) => {
         if (prev <= 1) {
           clearInterval(timer)
-          // Start recording here
-          setRecording(true)
-          setActiveView('main')
+          startRecording()
           return 0
         }
         return prev - 1
@@ -24,14 +30,70 @@ export function CountdownOverlay() {
     return () => clearInterval(timer)
   }, [])
 
+  const resolveSavePath = async () => {
+    const raw = settings.storage.savePath
+    if (raw && !raw.startsWith('~')) return raw
+    const home = await homeDir()
+    return raw ? raw.replace(/^~/, home) : `${home}/Videos/Captures`
+  }
+
+  const startRecording = async () => {
+    try {
+      const capturesDir = await resolveSavePath()
+      await mkdir(capturesDir, { recursive: true })
+
+      const now = new Date()
+      const pad = (n) => String(n).padStart(2, '0')
+      const ts = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`
+      const outputPath = `${capturesDir}/recording_${ts}.mp4`
+
+      localStorage.setItem('linuxCapture_recordingStartedAt', String(Date.now()))
+
+      const captureXRaw = localStorage.getItem('linuxCapture_captureX')
+      const captureYRaw = localStorage.getItem('linuxCapture_captureY')
+      const captureWidth = parseInt(localStorage.getItem('linuxCapture_captureWidth') || '0', 10)
+      const captureHeight = parseInt(localStorage.getItem('linuxCapture_captureHeight') || '0', 10)
+
+      await invoke('start_recording', {
+        config: {
+          width: captureWidth,
+          height: captureHeight,
+          fps: settings.video.fps || 30,
+          outputPath,
+          audioEnabled: !settings.audio.muteSystemAudio,
+          captureX: captureXRaw !== null ? parseInt(captureXRaw, 10) : undefined,
+          captureY: captureYRaw !== null ? parseInt(captureYRaw, 10) : undefined,
+        },
+      })
+
+      // Switch view first so the main window is in the right state when restored
+      setRecording(true)
+      setActiveView('main')
+
+      // Hide the main window so it doesn't appear in the recording
+      await delay(150) // let the view switch render
+      await invoke('hide_main_window')
+
+      // Show the webcam overlay if it's enabled
+      if (webcamEnabled) {
+        try {
+          await invoke('show_webcam_overlay')
+        } catch (e) {
+          console.error('Could not show webcam overlay:', e)
+        }
+      }
+    } catch (err) {
+      console.error('Failed to start recording:', err)
+      setError(err?.message || String(err))
+    }
+  }
+
   const handleCancel = () => {
     setActiveView('main')
   }
 
   const handleEscape = (e) => {
-    if (e.key === 'Escape') {
-      handleCancel()
-    }
+    if (e.key === 'Escape') handleCancel()
   }
 
   useEffect(() => {
@@ -66,53 +128,68 @@ export function CountdownOverlay() {
         </div>
       </header>
 
-      {/* Main Countdown */}
+      {/* Main Countdown or Error */}
       <main className="relative z-10 flex flex-col items-center justify-center flex-grow">
-        <div className="relative flex items-center justify-center">
-          {/* Outer Glow Ring */}
-          <div className="absolute size-96 rounded-full bg-primary/20 blur-3xl opacity-50" />
-
-          {/* Countdown Number */}
-          <AnimatePresence mode="wait">
-            <motion.div
-              key={currentNumber}
-              initial={{ scale: 0.5, opacity: 0 }}
-              animate={{ scale: 1, opacity: 1 }}
-              exit={{ scale: 1.5, opacity: 0 }}
-              transition={{ duration: 0.5 }}
-              className="relative"
+        {error ? (
+          <div className="flex flex-col items-center gap-6 max-w-md text-center px-8">
+            <MaterialSymbol icon="error" className="text-6xl text-red-400" />
+            <p className="text-slate-200 text-lg font-semibold">Could not start recording</p>
+            <p className="text-slate-400 text-sm">{error}</p>
+            <button
+              onClick={handleCancel}
+              className="px-8 py-3 bg-primary text-white font-bold rounded-xl"
             >
-              <span className="text-[240px] font-black text-white leading-none tracking-tighter drop-shadow-[0_0_40px_rgba(17,13,242,0.4)]">
-                {currentNumber}
-              </span>
-              <div className="absolute -inset-8 border-4 border-primary/30 rounded-full" />
-              <div className="absolute -inset-16 border-2 border-primary/10 rounded-full" />
-            </motion.div>
-          </AnimatePresence>
-        </div>
-        <p className="mt-8 text-slate-400 text-lg font-medium tracking-wide uppercase">Recording will start in...</p>
+              Go Back
+            </button>
+          </div>
+        ) : (
+          <div className="relative flex items-center justify-center">
+            <div className="absolute size-96 rounded-full bg-primary/20 blur-3xl opacity-50" />
+            <AnimatePresence mode="wait">
+              <motion.div
+                key={currentNumber}
+                initial={{ scale: 0.5, opacity: 0 }}
+                animate={{ scale: 1, opacity: 1 }}
+                exit={{ scale: 1.5, opacity: 0 }}
+                transition={{ duration: 0.5 }}
+                className="relative"
+              >
+                <span className="text-[240px] font-black text-white leading-none tracking-tighter drop-shadow-[0_0_40px_rgba(17,13,242,0.4)]">
+                  {currentNumber}
+                </span>
+                <div className="absolute -inset-8 border-4 border-primary/30 rounded-full" />
+                <div className="absolute -inset-16 border-2 border-primary/10 rounded-full" />
+              </motion.div>
+            </AnimatePresence>
+          </div>
+        )}
+        {!error && (
+          <p className="mt-8 text-slate-400 text-lg font-medium tracking-wide uppercase">Recording will start in...</p>
+        )}
       </main>
 
       {/* Footer / Cancel */}
-      <footer className="relative z-10 w-full flex justify-center pb-16">
-        <div className="flex flex-col items-center gap-6">
-          <button
-            onClick={handleCancel}
-            className="group flex items-center gap-3 px-8 py-4 bg-slate-800/80 hover:bg-red-500/10 border border-slate-700 hover:border-red-500/50 rounded-xl transition-all duration-300"
-          >
-            <MaterialSymbol icon="close" className="text-slate-400 group-hover:text-red-500 transition-colors" />
-            <span className="text-slate-100 font-bold text-lg tracking-wide group-hover:text-red-500 transition-colors">
-              Cancel Recording
-            </span>
-          </button>
-          <div className="flex gap-4 text-slate-500 text-sm">
-            <div className="flex items-center gap-1.5">
-              <MaterialSymbol icon="keyboard" className="text-base" />
-              <span>Press <kbd className="px-1.5 py-0.5 bg-slate-800 rounded text-slate-300 font-mono">ESC</kbd> to cancel</span>
+      {!error && (
+        <footer className="relative z-10 w-full flex justify-center pb-16">
+          <div className="flex flex-col items-center gap-6">
+            <button
+              onClick={handleCancel}
+              className="group flex items-center gap-3 px-8 py-4 bg-slate-800/80 hover:bg-red-500/10 border border-slate-700 hover:border-red-500/50 rounded-xl transition-all duration-300"
+            >
+              <MaterialSymbol icon="close" className="text-slate-400 group-hover:text-red-500 transition-colors" />
+              <span className="text-slate-100 font-bold text-lg tracking-wide group-hover:text-red-500 transition-colors">
+                Cancel Recording
+              </span>
+            </button>
+            <div className="flex gap-4 text-slate-500 text-sm">
+              <div className="flex items-center gap-1.5">
+                <MaterialSymbol icon="keyboard" className="text-base" />
+                <span>Press <kbd className="px-1.5 py-0.5 bg-slate-800 rounded text-slate-300 font-mono">ESC</kbd> to cancel</span>
+              </div>
             </div>
           </div>
-        </div>
-      </footer>
+        </footer>
+      )}
     </div>
   )
 }
