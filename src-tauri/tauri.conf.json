@@ -1,0 +1,51 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Linux Capture",
+  "version": "0.1.0",
+  "identifier": "com.linux-capture.app",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "beforeBuildCommand": "npm run build",
+    "devUrl": "http://localhost:1420",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "security": {
+      "csp": null,
+      "capabilities": ["default"]
+    },
+    "windows": [
+      {
+        "label": "main",
+        "title": "Linux Capture",
+        "width": 900,
+        "height": 620,
+        "resizable": true,
+        "decorations": false,
+        "transparent": false,
+        "center": true
+      },
+      {
+        "label": "webcam-overlay",
+        "title": "Webcam Overlay",
+        "url": "/?window=webcam-overlay",
+        "width": 320,
+        "height": 240,
+        "resizable": true,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "visible": false,
+        "center": true
+      }
+    ]
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/icon.png"
+    ]
+  }
+}

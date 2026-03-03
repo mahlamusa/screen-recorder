@@ -1,0 +1,14 @@
+{
+  "$schema": "https://tauri.app/schemas/2.0.0/capability.json",
+  "identifier": "default",
+  "description": "Default capability for all windows",
+  "windows": ["main", "webcam-overlay"],
+  "permissions": [
+    "core:window:default",
+    "core:window:allow-hide",
+    "core:window:allow-show",
+    "core:window:allow-set-always-on-top",
+    "core:window:allow-set-focus",
+    "shell:allow-open"
+  ]
+}
