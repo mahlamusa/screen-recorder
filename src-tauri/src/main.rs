@@ -258,9 +258,28 @@ fn copy_image_to_clipboard(path: String) -> Result<(), String> {
 
 // Region selector window
 #[tauri::command]
-async fn show_region_selector(app: AppHandle) -> Result<(), String> {
+async fn show_region_selector(
+    app: AppHandle,
+    screen_x: Option<i32>,
+    screen_y: Option<i32>,
+    screen_width: Option<u32>,
+    screen_height: Option<u32>,
+) -> Result<(), String> {
     if let Some(window) = app.get_webview_window("region-selector") {
-        window.maximize().map_err(|e| e.to_string())?;
+        // If a specific monitor was chosen, move/size the window to cover it exactly.
+        // Otherwise fall back to maximising on the primary display.
+        if let (Some(x), Some(y), Some(w), Some(h)) =
+            (screen_x, screen_y, screen_width, screen_height)
+        {
+            window
+                .set_position(tauri::PhysicalPosition::new(x, y))
+                .map_err(|e| e.to_string())?;
+            window
+                .set_size(tauri::PhysicalSize::new(w, h))
+                .map_err(|e| e.to_string())?;
+        } else {
+            window.maximize().map_err(|e| e.to_string())?;
+        }
         window.set_always_on_top(true).map_err(|e| e.to_string())?;
         window.show().map_err(|e| e.to_string())?;
         window.set_focus().map_err(|e| e.to_string())?;

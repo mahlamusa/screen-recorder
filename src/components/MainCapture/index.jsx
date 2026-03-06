@@ -56,11 +56,29 @@ export function MainCapture() {
   // ── Screenshot ────────────────────────────────────────────────────────────
   const handleTakeScreenshot = async () => {
     if (captureMode === 'region') {
-      // Open the region selector overlay for interactive drag-to-select
+      // Open the interactive region selector; it handles capturing,
+      // opening the editor, and restoring the main window on cancel.
       try {
+        // Write the screen origin so RegionSelectorWindow can translate
+        // window-relative pointer coords into absolute x11grab coordinates.
+        if (selectedScreen) {
+          localStorage.setItem('linuxCapture_regionScreenX', String(selectedScreen.x))
+          localStorage.setItem('linuxCapture_regionScreenY', String(selectedScreen.y))
+        } else {
+          localStorage.removeItem('linuxCapture_regionScreenX')
+          localStorage.removeItem('linuxCapture_regionScreenY')
+        }
+
         await invoke('hide_main_window')
         await delay(300)
-        await invoke('show_region_selector')
+        // Pass the selected screen bounds so the Rust side can move the
+        // overlay window to the correct monitor instead of always using maximize().
+        await invoke('show_region_selector', selectedScreen ? {
+          screenX: selectedScreen.x,
+          screenY: selectedScreen.y,
+          screenWidth: selectedScreen.width,
+          screenHeight: selectedScreen.height,
+        } : {})
       } catch (err) {
         console.error('Failed to open region selector:', err)
         await invoke('show_main_window').catch(() => {})
@@ -68,7 +86,7 @@ export function MainCapture() {
       return
     }
 
-    // For window / screen / all-screens modes, capture immediately then open the editor
+    // Window / Screen / All Screens modes: capture then open the editor
     try {
       await invoke('hide_main_window')
       await delay(300)

@@ -202,14 +202,16 @@ function RegionSelectorWindow() {
       await invoke('hide_region_selector')
       await new Promise((r) => setTimeout(r, 200))
 
-      // CSS clientX/clientY are always in logical (CSS) pixels.
-      // x11grab uses physical screen pixels, so we must multiply by devicePixelRatio.
-      // On standard X11 where dpr===1 this is a no-op; on HiDPI/Wayland (dpr>1) it
-      // maps the logical selection to the correct physical pixel region.
+      // CSS clientX/clientY are always in logical (CSS) pixels relative to this
+      // window. x11grab uses absolute physical screen pixels, so we:
+      //   1. Multiply by devicePixelRatio (logical → physical, no-op when dpr=1)
+      //   2. Add the monitor's physical origin so coords are absolute on the desktop.
       const dpr = dprRef.current
+      const screenOffsetX = parseInt(localStorage.getItem('linuxCapture_regionScreenX') || '0', 10)
+      const screenOffsetY = parseInt(localStorage.getItem('linuxCapture_regionScreenY') || '0', 10)
       await invoke('take_screenshot_region', {
-        x: Math.round(selection.x * dpr),
-        y: Math.round(selection.y * dpr),
+        x: Math.round(selection.x * dpr) + screenOffsetX,
+        y: Math.round(selection.y * dpr) + screenOffsetY,
         width: Math.round(selection.w * dpr),
         height: Math.round(selection.h * dpr),
         outputPath: filePath,
