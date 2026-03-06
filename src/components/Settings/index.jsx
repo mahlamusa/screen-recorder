@@ -6,6 +6,7 @@ import { Shortcuts } from './Shortcuts'
 import { Storage } from './Storage'
 import { Audio } from './Audio'
 import { About } from './About'
+import { VideoEditorSettings } from './VideoEditorSettings'
 
 const pages = [
   { id: 'general', label: 'General', icon: 'settings' },
@@ -13,6 +14,7 @@ const pages = [
   { id: 'shortcuts', label: 'Shortcuts', icon: 'keyboard' },
   { id: 'storage', label: 'Storage', icon: 'folder' },
   { id: 'audio', label: 'Audio', icon: 'mic' },
+  { id: 'editor', label: 'Video Editor', icon: 'movie_edit' },
   { id: 'about', label: 'About', icon: 'info' },
 ]
 
@@ -55,6 +57,7 @@ export function Settings() {
         {activePage === 'shortcuts' && <Shortcuts />}
         {activePage === 'storage' && <Storage />}
         {activePage === 'audio' && <Audio />}
+        {activePage === 'editor' && <VideoEditorSettings />}
         {activePage === 'about' && <About />}
       </main>
     </div>

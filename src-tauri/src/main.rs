@@ -12,6 +12,94 @@ struct RecordingState {
     output_path: String,
 }
 
+// Video editor state
+struct VideoEditorState {
+    current_path: String,
+}
+
+// Ffprobe output structures for JSON parsing
+#[derive(Debug, Deserialize)]
+struct FfprobeOutput {
+    streams: Vec<FfprobeStream>,
+    format: FfprobeFormat,
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobeStream {
+    codec_type: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    r_frame_rate: Option<String>,
+    duration: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobeFormat {
+    duration: Option<String>,
+}
+
+// Video info returned to frontend
+#[derive(Debug, Clone, Serialize)]
+struct VideoInfo {
+    path: String,
+    duration: f64,
+    width: u32,
+    height: u32,
+    fps: f64,
+    has_audio: bool,
+}
+
+// Title overlay to be burned in during export
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TitleOverlay {
+    text: String,
+    start_time: f64,
+    end_time: f64,
+    font_size: u32,
+    font_color: String,
+    position_x: String,
+    position_y: String,
+}
+
+// Export configuration — frontend resolves the preset to concrete codec/bitrate values
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportConfig {
+    input_path: String,
+    output_path: String,
+    video_codec: String,
+    video_profile: Option<String>,
+    video_bitrate: Option<String>,
+    fps: Option<u32>,
+    audio_codec: String,
+    audio_bitrate: Option<String>,
+    scale_filter: Option<String>,
+    start_time: Option<f64>,
+    end_time: Option<f64>,
+    title_clips: Option<Vec<TitleOverlay>>,
+}
+
+// Export progress event payload
+#[derive(Debug, Clone, Serialize)]
+struct ExportProgress {
+    percent: f64,
+    current_time: f64,
+    total_time: f64,
+}
+
+/// Parse a fractional frame-rate string like "30/1" or "2997/100" into f64.
+fn parse_fps(r: &str) -> f64 {
+    let parts: Vec<&str> = r.split('/').collect();
+    if parts.len() == 2 {
+        let num: f64 = parts[0].parse().unwrap_or(30.0);
+        let den: f64 = parts[1].parse().unwrap_or(1.0);
+        if den != 0.0 { num / den } else { 30.0 }
+    } else {
+        r.parse().unwrap_or(30.0)
+    }
+}
+
 // Settings structure
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Settings {
@@ -778,6 +866,293 @@ fn open_folder(path: String) -> Result<(), String> {
     Ok(())
 }
 
+// Open a file with the default application
+#[tauri::command]
+fn open_file(path: String) -> Result<(), String> {
+    std::process::Command::new("xdg-open")
+        .arg(&path)
+        .spawn()
+        .map_err(|e| format!("Failed to open file: {}", e))?;
+    Ok(())
+}
+
+// Copy arbitrary text to the system clipboard (X11 / Wayland)
+#[tauri::command]
+fn copy_text_to_clipboard(text: String) -> Result<(), String> {
+    use std::io::Write;
+
+    // Try wl-clipboard (Wayland) first
+    if std::env::var("WAYLAND_DISPLAY").is_ok() {
+        let mut child = std::process::Command::new("wl-copy")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok();
+        if let Some(ref mut c) = child {
+            if let Some(stdin) = c.stdin.as_mut() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            if let Ok(status) = c.wait() {
+                if status.success() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    // X11 / Wayland-wl-copy-unavailable fallback: xclip
+    let mut child = std::process::Command::new("xclip")
+        .args(["-selection", "clipboard"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Failed to copy to clipboard: {}", e))?;
+    if let Some(stdin) = child.stdin.as_mut() {
+        let _ = stdin.write_all(text.as_bytes());
+    }
+    child.wait().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+// Video editor window management
+#[tauri::command]
+async fn show_video_editor(
+    app: AppHandle,
+    video_path: String,
+    state: State<'_, Mutex<VideoEditorState>>,
+) -> Result<(), String> {
+    {
+        let mut guard = state.lock().map_err(|e| e.to_string())?;
+        guard.current_path = video_path.clone();
+    }
+    if let Some(window) = app.get_webview_window("video-editor") {
+        window.show().map_err(|e| e.to_string())?;
+        window.set_focus().map_err(|e| e.to_string())?;
+        let _ = window.emit("video_editor_opened", &video_path);
+    } else {
+        return Err("Video editor window not found".to_string());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn hide_video_editor(app: AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("video-editor") {
+        window.hide().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn get_video_editor_path(
+    state: State<'_, Mutex<VideoEditorState>>,
+) -> Result<String, String> {
+    let guard = state.lock().map_err(|e| e.to_string())?;
+    Ok(guard.current_path.clone())
+}
+
+// Get video metadata using ffprobe
+#[tauri::command]
+async fn get_video_info(path: String) -> Result<VideoInfo, String> {
+    let output = std::process::Command::new("ffprobe")
+        .args([
+            "-v", "quiet",
+            "-print_format", "json",
+            "-show_streams",
+            "-show_format",
+            &path,
+        ])
+        .output()
+        .map_err(|e| format!("Failed to run ffprobe: {}. Make sure ffmpeg is installed.", e))?;
+
+    if !output.status.success() {
+        return Err(format!(
+            "ffprobe failed to read '{}'. Check that the file exists and ffmpeg is installed.",
+            path
+        ));
+    }
+
+    let json_str = String::from_utf8_lossy(&output.stdout);
+    let probe: FfprobeOutput = serde_json::from_str(&json_str)
+        .map_err(|e| format!("Failed to parse ffprobe output: {}", e))?;
+
+    let mut width = 1920u32;
+    let mut height = 1080u32;
+    let mut fps = 30.0f64;
+    let mut duration = 0.0f64;
+    let mut has_audio = false;
+
+    for stream in &probe.streams {
+        match stream.codec_type.as_deref() {
+            Some("video") => {
+                if let Some(w) = stream.width { width = w; }
+                if let Some(h) = stream.height { height = h; }
+                if let Some(r) = &stream.r_frame_rate { fps = parse_fps(r); }
+                if let Some(d) = &stream.duration {
+                    if let Ok(v) = d.parse::<f64>() { duration = v; }
+                }
+            }
+            Some("audio") => { has_audio = true; }
+            _ => {}
+        }
+    }
+
+    // Fall back to container duration if the video stream didn't report one
+    if duration == 0.0 {
+        if let Some(d) = &probe.format.duration {
+            if let Ok(v) = d.parse::<f64>() { duration = v; }
+        }
+    }
+
+    Ok(VideoInfo { path, duration, width, height, fps, has_audio })
+}
+
+// Extract the first frame of a video as a JPEG thumbnail
+#[tauri::command]
+async fn get_video_thumbnail(
+    input_path: String,
+    output_path: String,
+) -> Result<String, String> {
+    if let Some(parent) = std::path::Path::new(&output_path).parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-i", &input_path,
+            "-vframes", "1",
+            "-q:v", "2",
+            &output_path,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|e| format!("Failed to extract thumbnail: {}", e))?;
+
+    if status.success() {
+        Ok(output_path)
+    } else {
+        Err("Failed to extract video thumbnail".to_string())
+    }
+}
+
+// Export a video to a delivery format using FFmpeg
+#[tauri::command]
+async fn export_video(
+    config: ExportConfig,
+    app: AppHandle,
+) -> Result<String, String> {
+    // Ensure the output directory exists
+    if let Some(parent) = std::path::Path::new(&config.output_path).parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+
+    let _ = app.emit("export_progress", ExportProgress {
+        percent: 0.0, current_time: 0.0, total_time: 0.0,
+    });
+
+    let mut args: Vec<String> = vec!["-y".into()];
+
+    // Trim: seek before -i for fast seeking
+    if let Some(start) = config.start_time {
+        args.extend(["-ss".into(), start.to_string()]);
+    }
+
+    args.extend(["-i".into(), config.input_path.clone()]);
+
+    // Trim: duration (end - start)
+    if let Some(end) = config.end_time {
+        let effective_start = config.start_time.unwrap_or(0.0);
+        args.extend(["-t".into(), (end - effective_start).to_string()]);
+    }
+
+    // Build video filter chain
+    let mut vf_parts: Vec<String> = vec![];
+
+    if let Some(ref scale) = config.scale_filter {
+        if !scale.is_empty() {
+            vf_parts.push(scale.clone());
+        }
+    }
+
+    // Burn in title overlays via drawtext
+    if let Some(ref titles) = config.title_clips {
+        for tc in titles {
+            if tc.text.is_empty() { continue; }
+            // Escape special characters for the FFmpeg drawtext filter
+            let escaped = tc.text
+                .replace('\\', "\\\\")
+                .replace('\'', "'\\\\''")
+                .replace(':', "\\:");
+            let color = tc.font_color.trim_start_matches('#');
+            let filter = format!(
+                "drawtext=text='{}':x={}:y={}:fontsize={}:fontcolor=0x{}FF:enable='between(t\\,{:.3}\\,{:.3})'",
+                escaped,
+                tc.position_x,
+                tc.position_y,
+                tc.font_size,
+                color,
+                tc.start_time,
+                tc.end_time,
+            );
+            vf_parts.push(filter);
+        }
+    }
+
+    if !vf_parts.is_empty() {
+        args.extend(["-vf".into(), vf_parts.join(",")]);
+    }
+
+    // Video codec
+    args.extend(["-c:v".into(), config.video_codec.clone()]);
+    if let Some(ref profile) = config.video_profile {
+        if !profile.is_empty() {
+            args.extend(["-profile:v".into(), profile.clone()]);
+        }
+    }
+    if let Some(ref vb) = config.video_bitrate {
+        if !vb.is_empty() {
+            args.extend(["-b:v".into(), vb.clone()]);
+        }
+    }
+    if let Some(fps) = config.fps {
+        args.extend(["-r".into(), fps.to_string()]);
+    }
+
+    // Audio codec
+    args.extend(["-c:a".into(), config.audio_codec.clone()]);
+    if let Some(ref ab) = config.audio_bitrate {
+        if !ab.is_empty() {
+            args.extend(["-b:a".into(), ab.clone()]);
+        }
+    }
+
+    args.push(config.output_path.clone());
+
+    let status = std::process::Command::new("ffmpeg")
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|e| format!("Failed to run FFmpeg for export: {}", e))?;
+
+    if status.success() {
+        let _ = app.emit("export_progress", ExportProgress {
+            percent: 100.0, current_time: 0.0, total_time: 0.0,
+        });
+        let _ = app.emit("export_complete", &config.output_path);
+        Ok(config.output_path)
+    } else {
+        let _ = app.emit("export_failed", "FFmpeg export failed");
+        Err("Export failed. Check that FFmpeg is installed and the source file is readable.".to_string())
+    }
+}
+
 // Directory management
 #[derive(Debug, Clone, Serialize)]
 struct DirectoryPaths {
@@ -819,6 +1194,9 @@ fn main() {
                 process: None,
                 output_path: String::new(),
             }));
+            app.manage(Mutex::new(VideoEditorState {
+                current_path: String::new(),
+            }));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -849,7 +1227,15 @@ fn main() {
             show_countdown_window,
             hide_countdown_window,
             open_folder,
+            open_file,
+            copy_text_to_clipboard,
             ensure_directories,
+            show_video_editor,
+            hide_video_editor,
+            get_video_editor_path,
+            get_video_info,
+            get_video_thumbnail,
+            export_video,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

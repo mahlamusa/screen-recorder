@@ -2,7 +2,7 @@
   "$schema": "https://tauri.app/schemas/2.0.0/capability.json",
   "identifier": "default",
   "description": "Default capability for all windows",
-  "windows": ["main", "webcam-overlay", "countdown-overlay", "region-selector", "screenshot-editor"],
+  "windows": ["main", "webcam-overlay", "countdown-overlay", "region-selector", "screenshot-editor", "video-editor"],
   "permissions": [
     "core:path:default",
     "core:event:default",
@@ -19,17 +19,21 @@
     "core:window:allow-set-focus",
     "shell:allow-open",
     "dialog:allow-open",
+    "dialog:allow-save",
     {
       "identifier": "fs:allow-write-file",
-      "allow": [{ "path": "$HOME/Videos/**" }, { "path": "$HOME/.cache/**" }]
+      "allow": [{ "path": "$HOME/Videos/**" }, { "path": "$HOME/.cache/**" }, { "path": "/tmp/**" }]
     },
     {
       "identifier": "fs:allow-mkdir",
-      "allow": [{ "path": "$HOME/Videos/**" }, { "path": "$HOME/.cache/**" }]
+      "allow": [{ "path": "$HOME/Videos/**" }, { "path": "$HOME/.cache/**" }, { "path": "/tmp/**" }]
     },
     {
       "identifier": "fs:allow-read-file",
-      "allow": [{ "path": "$HOME/Videos/**" }]
+      "allow": [{ "path": "$HOME/Videos/**" }, { "path": "$HOME/.cache/**" }, { "path": "/tmp/**" }]
+    },
+    {
+      "identifier": "core:asset:default"
     }
   ]
 }

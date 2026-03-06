@@ -12,6 +12,7 @@ export const useAppStore = create(
       countdownValue: 3,
       selectedWindow: null,  // { id, name, x, y, width, height } | null
       selectedScreen: null,  // { id, name, x, y, width, height } | null
+      postCaptureData: null, // { outputPath, elapsed } | null — shown after recording stops
 
       // ── Persisted preferences ────────────────────────────────────────────
       theme: 'dark',
@@ -37,6 +38,8 @@ export const useAppStore = create(
       toggleTheme: () => set((state) => ({ theme: state.theme === 'dark' ? 'light' : 'dark' })),
       setRecording: (isRecording) => set({ isRecording }),
       setPaused: (isPaused) => set({ isPaused }),
+      setPostCaptureData: (data) => set({ postCaptureData: data }),
+      clearPostCaptureData: () => set({ postCaptureData: null }),
       incrementRecordingElapsed: () => set((state) => ({ recordingElapsed: state.recordingElapsed + 1 })),
       resetRecordingElapsed: () => set({ recordingElapsed: 0 }),
       setCountdownValue: (value) => set({ countdownValue: value }),
