@@ -8,6 +8,7 @@ import { WebcamOverlay } from './WebcamOverlay'
 import { homeDir } from '@tauri-apps/api/path'
 import { invoke } from '@tauri-apps/api/core'
 import { mkdir } from '@tauri-apps/plugin-fs'
+import { generateScreenshotFilename } from '../../utils/fs'
 
 const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms))
 
@@ -54,15 +55,54 @@ export function MainCapture() {
 
   // ── Screenshot ────────────────────────────────────────────────────────────
   const handleTakeScreenshot = async () => {
-    // Always open the region selector so the user can choose the exact area to
-    // capture. The selector handles capturing, passing the image to the editor,
-    // and restoring the main window on Esc / Cancel.
+    if (captureMode === 'region') {
+      // Open the region selector overlay for interactive drag-to-select
+      try {
+        await invoke('hide_main_window')
+        await delay(300)
+        await invoke('show_region_selector')
+      } catch (err) {
+        console.error('Failed to open region selector:', err)
+        await invoke('show_main_window').catch(() => {})
+      }
+      return
+    }
+
+    // For window / screen / all-screens modes, capture immediately then open the editor
     try {
       await invoke('hide_main_window')
       await delay(300)
-      await invoke('show_region_selector')
+
+      const dir = await resolvedSavePath()
+      await mkdir(dir, { recursive: true })
+      const filePath = `${dir}/${generateScreenshotFilename()}`
+
+      if (captureMode === 'window' && selectedWindow) {
+        await invoke('take_screenshot_region', {
+          x: selectedWindow.x,
+          y: selectedWindow.y,
+          width: selectedWindow.width,
+          height: selectedWindow.height,
+          outputPath: filePath,
+        })
+      } else if (captureMode === 'screen' && selectedScreen) {
+        await invoke('take_screenshot_region', {
+          x: selectedScreen.x,
+          y: selectedScreen.y,
+          width: selectedScreen.width,
+          height: selectedScreen.height,
+          outputPath: filePath,
+        })
+      } else {
+        // 'all' mode (or no window/screen selected): full-screen capture
+        await invoke('take_screenshot', { outputPath: filePath })
+      }
+
+      // Hand the captured image to the annotation editor
+      localStorage.setItem('linuxCapture_editorImagePath', filePath)
+      await invoke('show_screenshot_editor')
     } catch (err) {
-      console.error('Failed to open region selector:', err)
+      console.error('Screenshot failed:', err)
       await invoke('show_main_window').catch(() => {})
     }
   }

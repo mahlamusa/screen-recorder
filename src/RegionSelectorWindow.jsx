@@ -1,23 +1,10 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
 import { listen } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
-import { homeDir } from '@tauri-apps/api/path'
 import { mkdir } from '@tauri-apps/plugin-fs'
+import { resolveConfiguredSavePath, generateScreenshotFilename } from './utils/fs'
 
 const HANDLE_RADIUS = 6
-
-// Read the user-configured save path from the persisted settings (same
-// localStorage key used by settingsStore). Falls back to ~/Videos/Captures.
-function readSavePath() {
-  try {
-    const raw = localStorage.getItem('screen-recorder-settings')
-    if (raw) {
-      const parsed = JSON.parse(raw)
-      return parsed?.state?.settings?.storage?.savePath || '~/Videos/Captures'
-    }
-  } catch { /* ignore */ }
-  return '~/Videos/Captures'
-}
 
 function RegionSelectorWindow() {
   const canvasRef = useRef(null)
@@ -203,15 +190,10 @@ function RegionSelectorWindow() {
 
     try {
       // Resolve the user-configured save path (same setting used by MainCapture)
-      const home = await homeDir()
-      const rawPath = readSavePath()
-      const saveDir = rawPath.startsWith('~') ? rawPath.replace(/^~/, home) : rawPath
+      const saveDir = await resolveConfiguredSavePath()
       await mkdir(saveDir, { recursive: true })
 
-      const now = new Date()
-      const pad = (n) => String(n).padStart(2, '0')
-      const ts = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`
-      const filePath = `${saveDir}/screenshot_${ts}.png`
+      const filePath = `${saveDir}/${generateScreenshotFilename()}`
 
       // Persist region so the main window can display "last region" info
       localStorage.setItem('linuxCapture_lastRegion', JSON.stringify(selection))

@@ -2,10 +2,10 @@ import { useEffect, useRef, useState, useCallback } from 'react'
 import { listen } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
 import { readFile, writeFile } from '@tauri-apps/plugin-fs'
-import { homeDir } from '@tauri-apps/api/path'
 import { mkdir } from '@tauri-apps/plugin-fs'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { MaterialSymbol } from './components/ui/MaterialSymbol'
+import { resolveConfiguredSavePath, generateScreenshotFilename } from './utils/fs'
 
 // ── Tool definitions ──────────────────────────────────────────────────────────
 
@@ -350,13 +350,9 @@ function ScreenshotEditorWindow() {
       // Determine save path
       let savePath = imagePath
       if (!savePath) {
-        const home = await homeDir()
-        const dir = `${home}/Videos/Screenshots`
+        const dir = await resolveConfiguredSavePath()
         await mkdir(dir, { recursive: true })
-        const now = new Date()
-        const pad = (n) => String(n).padStart(2, '0')
-        const ts = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`
-        savePath = `${dir}/screenshot_${ts}.png`
+        savePath = `${dir}/${generateScreenshotFilename()}`
       }
 
       // Export canvas to PNG bytes
