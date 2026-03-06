@@ -19,14 +19,15 @@ export function PostCapturePrompt({ outputPath, elapsed, onDismiss }) {
       setCountdown((c) => {
         if (c <= 1) {
           clearInterval(interval)
-          handleDismiss()
+          // Call onDismiss directly to avoid capturing a stale handleDismiss reference
+          onDismiss()
           return 0
         }
         return c - 1
       })
     }, 1000)
     return () => clearInterval(interval)
-  }, []) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [onDismiss])
 
   const formatTime = (s) => {
     const m = Math.floor(s / 60)

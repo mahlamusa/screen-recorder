@@ -866,13 +866,16 @@ fn open_folder(path: String) -> Result<(), String> {
     Ok(())
 }
 
-// Open a file with the default application
+// Open a file with the default application (xdg-open)
 #[tauri::command]
 fn open_file(path: String) -> Result<(), String> {
     std::process::Command::new("xdg-open")
         .arg(&path)
         .spawn()
-        .map_err(|e| format!("Failed to open file: {}", e))?;
+        .map_err(|e| format!(
+            "Failed to open file: {}. Make sure xdg-open is available (install xdg-utils).",
+            e
+        ))?;
     Ok(())
 }
 
@@ -881,7 +884,7 @@ fn open_file(path: String) -> Result<(), String> {
 fn copy_text_to_clipboard(text: String) -> Result<(), String> {
     use std::io::Write;
 
-    // Try wl-clipboard (Wayland) first
+    // On Wayland, try wl-copy first (from wl-clipboard package)
     if std::env::var("WAYLAND_DISPLAY").is_ok() {
         let mut child = std::process::Command::new("wl-copy")
             .stdin(std::process::Stdio::piped())
@@ -901,14 +904,15 @@ fn copy_text_to_clipboard(text: String) -> Result<(), String> {
         }
     }
 
-    // X11 / Wayland-wl-copy-unavailable fallback: xclip
+    // Universal fallback: xclip works on both X11 and XWayland.
+    // Also used when wl-copy is unavailable on Wayland.
     let mut child = std::process::Command::new("xclip")
         .args(["-selection", "clipboard"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .map_err(|e| format!("Failed to copy to clipboard: {}", e))?;
+        .map_err(|e| format!("Failed to copy to clipboard: {}. Install xclip or wl-clipboard.", e))?;
     if let Some(stdin) = child.stdin.as_mut() {
         let _ = stdin.write_all(text.as_bytes());
     }
@@ -1083,7 +1087,11 @@ async fn export_video(
     if let Some(ref titles) = config.title_clips {
         for tc in titles {
             if tc.text.is_empty() { continue; }
-            // Escape special characters for the FFmpeg drawtext filter
+            // FFmpeg's drawtext filter uses single-quote string delimiters, so any
+            // single quote in the text must be escaped as '\'' (end the string,
+            // insert an escaped quote, then reopen the string).  Backslashes need
+            // doubling, and colons must be preceded by a backslash because they are
+            // the drawtext option separator.
             let escaped = tc.text
                 .replace('\\', "\\\\")
                 .replace('\'', "'\\\\''")

@@ -34,7 +34,7 @@ function WebcamOverlayWindow() {
 
   const formatTime = (s) => {
     const m = Math.floor(s / 60)
-    return String(m).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0')
+    return `${String(m).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`
   }
 
   const handleStopRecording = async () => {

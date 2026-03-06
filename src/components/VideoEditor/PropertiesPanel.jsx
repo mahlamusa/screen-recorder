@@ -217,7 +217,7 @@ function TitleClipPanel({ clip, updateClip }) {
       </LabelledRow>
 
       {/* Colour */}
-      <LabelledRow label="Colour">
+      <LabelledRow label="Color">
         <div className="flex items-center gap-2">
           <input
             type="color"
@@ -268,7 +268,7 @@ function TitleClipPanel({ clip, updateClip }) {
           value={clip.position}
           options={[
             { value: 'top',    label: 'Top' },
-            { value: 'center', label: 'Centre' },
+            { value: 'center', label: 'Center' },
             { value: 'bottom', label: 'Bottom' },
           ]}
           onChange={(v) => updateClip({ position: v })}
