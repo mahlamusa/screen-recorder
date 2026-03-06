@@ -5,7 +5,6 @@ import { MaterialSymbol } from '../ui/MaterialSymbol'
 import { CaptureArea } from './CaptureArea'
 import { InputDevices } from './InputDevices'
 import { WebcamOverlay } from './WebcamOverlay'
-import { open } from '@tauri-apps/plugin-shell'
 import { homeDir } from '@tauri-apps/api/path'
 import { invoke } from '@tauri-apps/api/core'
 import { mkdir } from '@tauri-apps/plugin-fs'
@@ -55,43 +54,16 @@ export function MainCapture() {
 
   // ── Screenshot ────────────────────────────────────────────────────────────
   const handleTakeScreenshot = async () => {
-    // Region mode: open the region selector overlay instead of capturing directly
-    if (captureMode === 'region') {
-      try {
-        await invoke('hide_main_window')
-        await delay(300)
-        await invoke('show_region_selector')
-      } catch (err) {
-        console.error('Failed to open region selector:', err)
-        // Restore the main window so the user is not left with a blank screen
-        await invoke('show_main_window').catch(() => {})
-      }
-      return
-    }
-
+    // Always open the region selector so the user can choose the exact area to
+    // capture. The selector handles capturing, passing the image to the editor,
+    // and restoring the main window on Esc / Cancel.
     try {
-      const dir = await resolvedSavePath()
-      await mkdir(dir, { recursive: true })
-
-      const now = new Date()
-      const pad = (n) => String(n).padStart(2, '0')
-      const ts = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`
-      const filePath = `${dir}/screenshot_${ts}.png`
-
-      // Hide the app so it doesn't appear in the screenshot
       await invoke('hide_main_window')
-      await delay(500)
-
-      await invoke('take_screenshot', { outputPath: filePath })
+      await delay(300)
+      await invoke('show_region_selector')
     } catch (err) {
-      console.error('Failed to take screenshot:', err)
-    } finally {
-      // Always restore the main window
-      await invoke('show_main_window')
-      try {
-        const dir = await resolvedSavePath()
-        await open(dir)
-      } catch (_) {}
+      console.error('Failed to open region selector:', err)
+      await invoke('show_main_window').catch(() => {})
     }
   }
 

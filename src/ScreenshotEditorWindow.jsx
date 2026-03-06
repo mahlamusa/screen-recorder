@@ -4,6 +4,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { readFile, writeFile } from '@tauri-apps/plugin-fs'
 import { homeDir } from '@tauri-apps/api/path'
 import { mkdir } from '@tauri-apps/plugin-fs'
+import { getCurrentWindow } from '@tauri-apps/api/window'
 import { MaterialSymbol } from './components/ui/MaterialSymbol'
 
 // ── Tool definitions ──────────────────────────────────────────────────────────
@@ -55,6 +56,7 @@ function ScreenshotEditorWindow() {
   const [hasAnnotations, setHasAnnotations] = useState(false)
   const [status, setStatus] = useState('')      // brief feedback toast
   const [imagePath, setImagePath] = useState(null)
+  const [isMaximized, setIsMaximized] = useState(false)
 
   const isDrawingRef = useRef(false)
   const startPointRef = useRef(null)
@@ -69,6 +71,23 @@ function ScreenshotEditorWindow() {
   useEffect(() => { activeToolRef.current = activeTool }, [activeTool])
   useEffect(() => { colorRef.current = color }, [color])
   useEffect(() => { strokeWidthRef.current = strokeWidth }, [strokeWidth])
+
+  // ── Window controls ──────────────────────────────────────────────────────
+
+  useEffect(() => {
+    const win = getCurrentWindow()
+    win.isMaximized().then(setIsMaximized)
+    const unlisten = win.onResized(async () => {
+      setIsMaximized(await win.isMaximized())
+    })
+    return () => { unlisten.then((fn) => fn()).catch(() => {}) }
+  }, [])
+
+  const handleMinimize = () => getCurrentWindow().minimize()
+  const handleMaximizeToggle = async () => {
+    const win = getCurrentWindow()
+    if (isMaximized) { await win.unmaximize() } else { await win.maximize() }
+  }
 
   // ── Status toast ──────────────────────────────────────────────────────────
 
@@ -470,8 +489,22 @@ function ScreenshotEditorWindow() {
         </div>
         <div className="flex items-center gap-1">
           <button
-            onClick={handleDiscard}
+            onClick={handleMinimize}
             className="size-7 flex items-center justify-center rounded hover:bg-white/10 text-slate-400 hover:text-slate-200 transition-colors"
+            title="Minimize"
+          >
+            <MaterialSymbol icon="remove" className="text-base" />
+          </button>
+          <button
+            onClick={handleMaximizeToggle}
+            className="size-7 flex items-center justify-center rounded hover:bg-white/10 text-slate-400 hover:text-slate-200 transition-colors"
+            title={isMaximized ? 'Restore' : 'Maximize'}
+          >
+            <MaterialSymbol icon={isMaximized ? 'filter_none' : 'crop_square'} className="text-base" />
+          </button>
+          <button
+            onClick={handleDiscard}
+            className="size-7 flex items-center justify-center rounded hover:bg-red-500/20 hover:text-red-400 text-slate-400 transition-colors"
             title="Close editor (Esc)"
           >
             <MaterialSymbol icon="close" className="text-base" />
