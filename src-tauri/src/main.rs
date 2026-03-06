@@ -215,29 +215,37 @@ async fn take_screenshot_region(
 // Copy an image file to the clipboard using xclip or wl-clipboard
 #[tauri::command]
 fn copy_image_to_clipboard(path: String) -> Result<(), String> {
-    // Try wl-clipboard (Wayland) first, fall back to xclip (X11)
-    let wayland = std::env::var("WAYLAND_DISPLAY").is_ok();
+    // Try wl-clipboard (Wayland) first, fall back to xclip (X11).
+    // Each branch opens the file independently so only one file descriptor is
+    // live at a time; the wl-copy branch returns early on success and never
+    // reaches the xclip block.
 
-    if wayland {
-        let status = std::process::Command::new("sh")
-            .args([
-                "-c",
-                &format!("wl-copy --type image/png < '{}'", path),
-            ])
+    if std::env::var("WAYLAND_DISPLAY").is_ok() {
+        let file = std::fs::File::open(&path)
+            .map_err(|e| format!("Failed to open image for clipboard: {}", e))?;
+        let status = std::process::Command::new("wl-copy")
+            .args(["--type", "image/png"])
+            .stdin(std::process::Stdio::from(file))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status();
         if let Ok(s) = status {
             if s.success() {
                 return Ok(());
             }
         }
+        // wl-copy failed – fall through to the xclip fallback below
     }
 
-    // X11 / fallback: use xclip
-    let status = std::process::Command::new("sh")
-        .args([
-            "-c",
-            &format!("xclip -selection clipboard -t image/png -i '{}'", path),
-        ])
+    // X11 fallback (or Wayland with wl-copy unavailable): use xclip.
+    // This block is only reached when wl-copy was not attempted or it failed.
+    let file = std::fs::File::open(&path)
+        .map_err(|e| format!("Failed to open image for clipboard: {}", e))?;
+    let status = std::process::Command::new("xclip")
+        .args(["-selection", "clipboard", "-t", "image/png"])
+        .stdin(std::process::Stdio::from(file))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .status()
         .map_err(|e| format!("Failed to copy to clipboard: {}", e))?;
 

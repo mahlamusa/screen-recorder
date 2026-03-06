@@ -41,6 +41,8 @@ function drawArrow(ctx, x1, y1, x2, y2) {
 
 // ── Main component ────────────────────────────────────────────────────────────
 
+const MAX_UNDO_STEPS = 20
+
 function ScreenshotEditorWindow() {
   const baseCanvasRef = useRef(null)    // screenshot + confirmed annotations
   const overlayCanvasRef = useRef(null) // live preview during drawing
@@ -81,7 +83,11 @@ function ScreenshotEditorWindow() {
     const canvas = baseCanvasRef.current
     if (!canvas) return
     const snapshot = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height)
-    setUndoStack((prev) => [...prev, snapshot])
+    setUndoStack((prev) => {
+      const next = [...prev, snapshot]
+      // Cap the stack to avoid unbounded memory growth on large screenshots
+      return next.length > MAX_UNDO_STEPS ? next.slice(next.length - MAX_UNDO_STEPS) : next
+    })
     setRedoStack([])
     setHasAnnotations(true)
   }, [])
@@ -178,10 +184,12 @@ function ScreenshotEditorWindow() {
     }
   }, [])
 
-  // ── Mouse events ──────────────────────────────────────────────────────────
+  // ── Pointer events (capture prevents missed up events outside canvas) ─────
 
-  const handleMouseDown = useCallback((e) => {
+  const handlePointerDown = useCallback((e) => {
     if (e.button !== 0) return
+    // Capture the pointer so pointermove/pointerup fire even outside the canvas
+    e.currentTarget.setPointerCapture(e.pointerId)
     const tool = activeToolRef.current
     const pos = getCoords(e)
 
@@ -205,7 +213,7 @@ function ScreenshotEditorWindow() {
     }
   }, [getCoords, pushUndo, applyToolStyle])
 
-  const handleMouseMove = useCallback((e) => {
+  const handlePointerMove = useCallback((e) => {
     if (!isDrawingRef.current) return
     const tool = activeToolRef.current
     const pos = getCoords(e)
@@ -249,7 +257,7 @@ function ScreenshotEditorWindow() {
     }
   }, [getCoords, applyToolStyle])
 
-  const handleMouseUp = useCallback((e) => {
+  const handlePointerUp = useCallback((e) => {
     if (!isDrawingRef.current) return
     isDrawingRef.current = false
 
@@ -334,6 +342,10 @@ function ScreenshotEditorWindow() {
 
       // Export canvas to PNG bytes
       const blob = await new Promise((res) => canvas.toBlob(res, 'image/png'))
+      if (!blob) {
+        showStatus('Save failed — could not export canvas')
+        return
+      }
       const arrayBuffer = await blob.arrayBuffer()
       await writeFile(savePath, new Uint8Array(arrayBuffer))
       showStatus('Saved ✓')
@@ -352,6 +364,7 @@ function ScreenshotEditorWindow() {
       // Try the Web Clipboard API first (works in many Tauri builds)
       if (navigator?.clipboard?.write) {
         const blob = await new Promise((res) => canvas.toBlob(res, 'image/png'))
+        if (!blob) throw new Error('toBlob returned null')
         await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })])
         showStatus('Copied to clipboard ✓')
         return
@@ -365,6 +378,10 @@ function ScreenshotEditorWindow() {
       const home = await homeDir()
       const tmpPath = `${home}/.cache/linux-capture-clipboard.png`
       const blob = await new Promise((res) => canvas.toBlob(res, 'image/png'))
+      if (!blob) {
+        showStatus('Copy failed — could not export canvas')
+        return
+      }
       const arrayBuffer = await blob.arrayBuffer()
       await writeFile(tmpPath, new Uint8Array(arrayBuffer))
       await invoke('copy_image_to_clipboard', { path: tmpPath })
@@ -411,14 +428,17 @@ function ScreenshotEditorWindow() {
   // ── Listen for editor open event ──────────────────────────────────────────
 
   useEffect(() => {
-    let unlisten
-    listen('screenshot_editor_opened', () => {
+    // Store the promise so cleanup always removes the listener even if the
+    // component unmounts before the promise resolves (fixes a race under StrictMode)
+    const unlistenPromise = listen('screenshot_editor_opened', () => {
       const path = localStorage.getItem('linuxCapture_editorImagePath')
       setImagePath(path)
       loadImage(path)
-    }).then((fn) => { unlisten = fn })
+    })
 
-    return () => { unlisten?.() }
+    return () => {
+      unlistenPromise.then((fn) => fn()).catch(() => {})
+    }
   }, [loadImage])
 
   // Also load on initial mount in case we missed the event
@@ -530,9 +550,9 @@ function ScreenshotEditorWindow() {
               ref={overlayCanvasRef}
               className="absolute inset-0 block"
               style={{ cursor: cursorStyle, imageRendering: 'pixelated' }}
-              onMouseDown={handleMouseDown}
-              onMouseMove={handleMouseMove}
-              onMouseUp={handleMouseUp}
+              onPointerDown={handlePointerDown}
+              onPointerMove={handlePointerMove}
+              onPointerUp={handlePointerUp}
             />
             {/* Floating text input */}
             {textInputState && (

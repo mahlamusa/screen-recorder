@@ -6,12 +6,27 @@ import { mkdir } from '@tauri-apps/plugin-fs'
 
 const HANDLE_RADIUS = 6
 
+// Read the user-configured save path from the persisted settings (same
+// localStorage key used by settingsStore). Falls back to ~/Videos/Captures.
+function readSavePath() {
+  try {
+    const raw = localStorage.getItem('screen-recorder-settings')
+    if (raw) {
+      const parsed = JSON.parse(raw)
+      return parsed?.state?.settings?.storage?.savePath || '~/Videos/Captures'
+    }
+  } catch { /* ignore */ }
+  return '~/Videos/Captures'
+}
+
 function RegionSelectorWindow() {
   const canvasRef = useRef(null)
   const isDraggingRef = useRef(false)
   const startRef = useRef(null)
+  // Device pixel ratio – updated on resize so coords passed to ffmpeg are physical pixels
+  const dprRef = useRef(window.devicePixelRatio || 1)
 
-  const [selection, setSelection] = useState(null) // { x, y, w, h }
+  const [selection, setSelection] = useState(null) // { x, y, w, h } in CSS pixels
   const [coords, setCoords] = useState({ x: 0, y: 0 })
   const [resizeHandle, setResizeHandle] = useState(null) // null | 'tl'|'tr'|'bl'|'br'
 
@@ -106,10 +121,12 @@ function RegionSelectorWindow() {
     return null
   }, [])
 
-  // ── Mouse events ───────────────────────────────────────────────────────────
+  // ── Pointer events (use pointer capture to reliably end gesture outside canvas) ──
 
-  const handleMouseDown = useCallback((e) => {
+  const handlePointerDown = useCallback((e) => {
     if (e.button !== 0) return
+    // Capture pointer so move/up events are received even outside the element
+    e.currentTarget.setPointerCapture(e.pointerId)
     const pos = getCanvasCoords(e)
 
     // Check if clicking on a resize handle of an existing selection
@@ -128,7 +145,7 @@ function RegionSelectorWindow() {
     setSelection({ x: pos.x, y: pos.y, w: 0, h: 0 })
   }, [selection, getCanvasCoords, hitTestHandle])
 
-  const handleMouseMove = useCallback((e) => {
+  const handlePointerMove = useCallback((e) => {
     const pos = getCanvasCoords(e)
     setCoords(pos)
 
@@ -174,7 +191,7 @@ function RegionSelectorWindow() {
     if (canvas) drawOverlay(canvas, newSel)
   }, [selection, resizeHandle, getCanvasCoords, hitTestHandle, drawOverlay])
 
-  const handleMouseUp = useCallback(() => {
+  const handlePointerUp = useCallback(() => {
     isDraggingRef.current = false
     setResizeHandle(null)
   }, [])
@@ -185,14 +202,16 @@ function RegionSelectorWindow() {
     if (!selection || selection.w < 5 || selection.h < 5) return
 
     try {
+      // Resolve the user-configured save path (same setting used by MainCapture)
       const home = await homeDir()
-      const screenshotsDir = `${home}/Videos/Screenshots`
-      await mkdir(screenshotsDir, { recursive: true })
+      const rawPath = readSavePath()
+      const saveDir = rawPath.startsWith('~') ? rawPath.replace(/^~/, home) : rawPath
+      await mkdir(saveDir, { recursive: true })
 
       const now = new Date()
       const pad = (n) => String(n).padStart(2, '0')
       const ts = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`
-      const filePath = `${screenshotsDir}/screenshot_${ts}.png`
+      const filePath = `${saveDir}/screenshot_${ts}.png`
 
       // Persist region so the main window can display "last region" info
       localStorage.setItem('linuxCapture_lastRegion', JSON.stringify(selection))
@@ -201,11 +220,16 @@ function RegionSelectorWindow() {
       await invoke('hide_region_selector')
       await new Promise((r) => setTimeout(r, 200))
 
+      // CSS clientX/clientY are always in logical (CSS) pixels.
+      // x11grab uses physical screen pixels, so we must multiply by devicePixelRatio.
+      // On standard X11 where dpr===1 this is a no-op; on HiDPI/Wayland (dpr>1) it
+      // maps the logical selection to the correct physical pixel region.
+      const dpr = dprRef.current
       await invoke('take_screenshot_region', {
-        x: selection.x,
-        y: selection.y,
-        width: selection.w,
-        height: selection.h,
+        x: Math.round(selection.x * dpr),
+        y: Math.round(selection.y * dpr),
+        width: Math.round(selection.w * dpr),
+        height: Math.round(selection.h * dpr),
         outputPath: filePath,
       })
 
@@ -231,6 +255,7 @@ function RegionSelectorWindow() {
     if (!canvas) return
 
     const resize = () => {
+      dprRef.current = window.devicePixelRatio || 1
       canvas.width = window.innerWidth
       canvas.height = window.innerHeight
       drawOverlay(canvas, null)
@@ -263,19 +288,23 @@ function RegionSelectorWindow() {
   // ── Reset when the selector window is opened ──────────────────────────────
 
   useEffect(() => {
-    let unlisten
-    listen('region_selector_opened', () => {
+    // Store the promise so cleanup always removes the listener even if the
+    // component unmounts before the promise resolves (fixes a race under StrictMode)
+    const unlistenPromise = listen('region_selector_opened', () => {
       setSelection(null)
       setCoords({ x: 0, y: 0 })
       const canvas = canvasRef.current
       if (canvas) {
+        dprRef.current = window.devicePixelRatio || 1
         canvas.width = window.innerWidth
         canvas.height = window.innerHeight
         drawOverlay(canvas, null)
       }
-    }).then((fn) => { unlisten = fn })
+    })
 
-    return () => { unlisten?.() }
+    return () => {
+      unlistenPromise.then((fn) => fn()).catch(() => {})
+    }
   }, [drawOverlay])
 
   return (
@@ -284,9 +313,9 @@ function RegionSelectorWindow() {
         ref={canvasRef}
         className="absolute inset-0"
         style={{ cursor: 'crosshair' }}
-        onMouseDown={handleMouseDown}
-        onMouseMove={handleMouseMove}
-        onMouseUp={handleMouseUp}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
         onDoubleClick={handleConfirm}
       />
 
