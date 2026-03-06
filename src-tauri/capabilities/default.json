@@ -2,7 +2,7 @@
   "$schema": "https://tauri.app/schemas/2.0.0/capability.json",
   "identifier": "default",
   "description": "Default capability for all windows",
-  "windows": ["main", "webcam-overlay", "countdown-overlay"],
+  "windows": ["main", "webcam-overlay", "countdown-overlay", "region-selector", "screenshot-editor"],
   "permissions": [
     "core:path:default",
     "core:event:default",
@@ -21,10 +21,14 @@
     "dialog:allow-open",
     {
       "identifier": "fs:allow-write-file",
-      "allow": [{ "path": "$HOME/Videos/**" }]
+      "allow": [{ "path": "$HOME/Videos/**" }, { "path": "$HOME/.cache/**" }]
     },
     {
       "identifier": "fs:allow-mkdir",
+      "allow": [{ "path": "$HOME/Videos/**" }, { "path": "$HOME/.cache/**" }]
+    },
+    {
+      "identifier": "fs:allow-read-file",
       "allow": [{ "path": "$HOME/Videos/**" }]
     }
   ]

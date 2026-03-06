@@ -11,11 +11,32 @@ export function CaptureArea() {
   const selectedScreen = useAppStore((state) => state.selectedScreen)
   const setSelectedScreen = useAppStore((state) => state.setSelectedScreen)
 
+  // lastRegion is written by RegionSelectorWindow (another window context) so we read from localStorage
+  const [lastRegion, setLastRegion] = useState(() => {
+    try {
+      const raw = localStorage.getItem('linuxCapture_lastRegion')
+      return raw ? JSON.parse(raw) : null
+    } catch { return null }
+  })
+
+  // Refresh lastRegion from localStorage whenever the window gains focus
+  useEffect(() => {
+    const onFocus = () => {
+      try {
+        const raw = localStorage.getItem('linuxCapture_lastRegion')
+        setLastRegion(raw ? JSON.parse(raw) : null)
+      } catch { /* ignore */ }
+    }
+    window.addEventListener('focus', onFocus)
+    return () => window.removeEventListener('focus', onFocus)
+  }, [])
+
   const [windows, setWindows] = useState([])
   const [screens, setScreens] = useState([])
   const [loadingTargets, setLoadingTargets] = useState(false)
 
   const modes = [
+    { id: 'region', icon: 'crop_free', label: 'Region' },
     { id: 'window', icon: 'tab', label: 'Window' },
     { id: 'screen', icon: 'monitor', label: 'Screen' },
     { id: 'all', icon: 'grid_view', label: 'All Screens' },
@@ -63,7 +84,7 @@ export function CaptureArea() {
   return (
     <section>
       <h3 className="text-xs font-semibold text-slate-400 uppercase tracking-widest mb-3">Capture Area</h3>
-      <div className="grid grid-cols-3 gap-3">
+      <div className="grid grid-cols-4 gap-3">
         {modes.map((mode) => (
           <label
             key={mode.id}
@@ -170,6 +191,21 @@ export function CaptureArea() {
             </select>
             <MaterialSymbol icon="expand_more" className="absolute right-3 top-2.5 pointer-events-none text-slate-500 text-sm" />
           </div>
+        </div>
+      )}
+
+      {/* Region selector info */}
+      {captureMode === 'region' && (
+        <div className="mt-3 space-y-2">
+          <p className="text-xs text-slate-400">
+            Click <strong className="text-slate-200">"Take Screenshot"</strong> to enter region selection mode.
+            Draw a rectangle, then press <kbd className="px-1 py-0.5 bg-slate-700 rounded text-slate-300 font-mono text-[10px]">Enter</kbd> or double-click to capture.
+          </p>
+          {lastRegion && (
+            <p className="text-xs text-slate-500">
+              Last region: {lastRegion.w}×{lastRegion.h} at ({lastRegion.x}, {lastRegion.y})
+            </p>
+          )}
         </div>
       )}
     </section>

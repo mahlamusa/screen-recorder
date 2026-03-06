@@ -55,6 +55,20 @@ export function MainCapture() {
 
   // ── Screenshot ────────────────────────────────────────────────────────────
   const handleTakeScreenshot = async () => {
+    // Region mode: open the region selector overlay instead of capturing directly
+    if (captureMode === 'region') {
+      try {
+        await invoke('hide_main_window')
+        await delay(300)
+        await invoke('show_region_selector')
+      } catch (err) {
+        console.error('Failed to open region selector:', err)
+        // Restore the main window so the user is not left with a blank screen
+        await invoke('show_main_window').catch(() => {})
+      }
+      return
+    }
+
     try {
       const dir = await resolvedSavePath()
       await mkdir(dir, { recursive: true })

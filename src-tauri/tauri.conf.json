@@ -51,6 +51,32 @@
         "skipTaskbar": true,
         "visible": false,
         "center": true
+      },
+      {
+        "label": "region-selector",
+        "title": "Select Region",
+        "url": "/?window=region-selector",
+        "width": 1920,
+        "height": 1080,
+        "resizable": false,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "visible": false,
+        "center": true
+      },
+      {
+        "label": "screenshot-editor",
+        "title": "Screenshot Editor",
+        "url": "/?window=screenshot-editor",
+        "width": 1200,
+        "height": 800,
+        "resizable": true,
+        "decorations": false,
+        "transparent": false,
+        "visible": false,
+        "center": true
       }
     ]
   },

@@ -28,3 +28,6 @@ yarn-error.log*
 # Environment
 .env
 .env.local
+
+# Rust build artifacts at project root
+*.rlib
