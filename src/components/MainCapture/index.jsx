@@ -5,10 +5,10 @@ import { MaterialSymbol } from '../ui/MaterialSymbol'
 import { CaptureArea } from './CaptureArea'
 import { InputDevices } from './InputDevices'
 import { WebcamOverlay } from './WebcamOverlay'
-import { open } from '@tauri-apps/plugin-shell'
 import { homeDir } from '@tauri-apps/api/path'
 import { invoke } from '@tauri-apps/api/core'
 import { mkdir } from '@tauri-apps/plugin-fs'
+import { generateScreenshotFilename } from '../../utils/fs'
 
 const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms))
 
@@ -55,29 +55,73 @@ export function MainCapture() {
 
   // ── Screenshot ────────────────────────────────────────────────────────────
   const handleTakeScreenshot = async () => {
+    if (captureMode === 'region') {
+      // Open the interactive region selector; it handles capturing,
+      // opening the editor, and restoring the main window on cancel.
+      try {
+        // Write the screen origin so RegionSelectorWindow can translate
+        // window-relative pointer coords into absolute x11grab coordinates.
+        if (selectedScreen) {
+          localStorage.setItem('linuxCapture_regionScreenX', String(selectedScreen.x))
+          localStorage.setItem('linuxCapture_regionScreenY', String(selectedScreen.y))
+        } else {
+          localStorage.removeItem('linuxCapture_regionScreenX')
+          localStorage.removeItem('linuxCapture_regionScreenY')
+        }
+
+        await invoke('hide_main_window')
+        await delay(300)
+        // Pass the selected screen bounds so the Rust side can move the
+        // overlay window to the correct monitor instead of always using maximize().
+        await invoke('show_region_selector', selectedScreen ? {
+          screenX: selectedScreen.x,
+          screenY: selectedScreen.y,
+          screenWidth: selectedScreen.width,
+          screenHeight: selectedScreen.height,
+        } : {})
+      } catch (err) {
+        console.error('Failed to open region selector:', err)
+        await invoke('show_main_window').catch(() => {})
+      }
+      return
+    }
+
+    // Window / Screen / All Screens modes: capture then open the editor
     try {
+      await invoke('hide_main_window')
+      await delay(300)
+
       const dir = await resolvedSavePath()
       await mkdir(dir, { recursive: true })
+      const filePath = `${dir}/${generateScreenshotFilename()}`
 
-      const now = new Date()
-      const pad = (n) => String(n).padStart(2, '0')
-      const ts = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`
-      const filePath = `${dir}/screenshot_${ts}.png`
+      if (captureMode === 'window' && selectedWindow) {
+        await invoke('take_screenshot_region', {
+          x: selectedWindow.x,
+          y: selectedWindow.y,
+          width: selectedWindow.width,
+          height: selectedWindow.height,
+          outputPath: filePath,
+        })
+      } else if (captureMode === 'screen' && selectedScreen) {
+        await invoke('take_screenshot_region', {
+          x: selectedScreen.x,
+          y: selectedScreen.y,
+          width: selectedScreen.width,
+          height: selectedScreen.height,
+          outputPath: filePath,
+        })
+      } else {
+        // 'all' mode (or no window/screen selected): full-screen capture
+        await invoke('take_screenshot', { outputPath: filePath })
+      }
 
-      // Hide the app so it doesn't appear in the screenshot
-      await invoke('hide_main_window')
-      await delay(500)
-
-      await invoke('take_screenshot', { outputPath: filePath })
+      // Hand the captured image to the annotation editor
+      localStorage.setItem('linuxCapture_editorImagePath', filePath)
+      await invoke('show_screenshot_editor')
     } catch (err) {
-      console.error('Failed to take screenshot:', err)
-    } finally {
-      // Always restore the main window
-      await invoke('show_main_window')
-      try {
-        const dir = await resolvedSavePath()
-        await open(dir)
-      } catch (_) {}
+      console.error('Screenshot failed:', err)
+      await invoke('show_main_window').catch(() => {})
     }
   }
 

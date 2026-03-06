@@ -11,11 +11,32 @@ export function CaptureArea() {
   const selectedScreen = useAppStore((state) => state.selectedScreen)
   const setSelectedScreen = useAppStore((state) => state.setSelectedScreen)
 
+  // lastRegion is written by RegionSelectorWindow (another window context) so we read from localStorage
+  const [lastRegion, setLastRegion] = useState(() => {
+    try {
+      const raw = localStorage.getItem('linuxCapture_lastRegion')
+      return raw ? JSON.parse(raw) : null
+    } catch { return null }
+  })
+
+  // Refresh lastRegion from localStorage whenever the window gains focus
+  useEffect(() => {
+    const onFocus = () => {
+      try {
+        const raw = localStorage.getItem('linuxCapture_lastRegion')
+        setLastRegion(raw ? JSON.parse(raw) : null)
+      } catch { /* ignore */ }
+    }
+    window.addEventListener('focus', onFocus)
+    return () => window.removeEventListener('focus', onFocus)
+  }, [])
+
   const [windows, setWindows] = useState([])
   const [screens, setScreens] = useState([])
   const [loadingTargets, setLoadingTargets] = useState(false)
 
   const modes = [
+    { id: 'region', icon: 'crop_free', label: 'Region' },
     { id: 'window', icon: 'tab', label: 'Window' },
     { id: 'screen', icon: 'monitor', label: 'Screen' },
     { id: 'all', icon: 'grid_view', label: 'All Screens' },
@@ -55,7 +76,7 @@ export function CaptureArea() {
   useEffect(() => {
     if (captureMode === 'window') {
       fetchWindows()
-    } else if (captureMode === 'screen') {
+    } else if (captureMode === 'screen' || captureMode === 'region') {
       fetchScreens()
     }
   }, [captureMode])
@@ -63,7 +84,7 @@ export function CaptureArea() {
   return (
     <section>
       <h3 className="text-xs font-semibold text-slate-400 uppercase tracking-widest mb-3">Capture Area</h3>
-      <div className="grid grid-cols-3 gap-3">
+      <div className="grid grid-cols-4 gap-3">
         {modes.map((mode) => (
           <label
             key={mode.id}
@@ -170,6 +191,53 @@ export function CaptureArea() {
             </select>
             <MaterialSymbol icon="expand_more" className="absolute right-3 top-2.5 pointer-events-none text-slate-500 text-sm" />
           </div>
+        </div>
+      )}
+
+      {/* Region selector info + screen picker */}
+      {captureMode === 'region' && (
+        <div className="mt-3 space-y-2">
+          <p className="text-xs text-slate-400">
+            Click <strong className="text-slate-200">"Take Screenshot"</strong> to enter region selection mode.
+            Draw a rectangle, then press <kbd className="px-1 py-0.5 bg-slate-700 rounded text-slate-300 font-mono text-[10px]">Enter</kbd> or double-click to capture.
+          </p>
+          {/* Screen picker: choose which monitor overlays the region selector */}
+          {screens.length > 1 && (
+            <div className="space-y-1">
+              <div className="flex items-center justify-between">
+                <label className="text-xs font-medium text-slate-400">Show selector on</label>
+                <button
+                  onClick={fetchScreens}
+                  disabled={loadingTargets}
+                  className="flex items-center gap-1 px-2 py-1 rounded text-xs text-slate-400 hover:text-slate-200 hover:bg-slate-800 transition-colors"
+                  title="Refresh screen list"
+                >
+                  <MaterialSymbol icon="refresh" className={`text-sm ${loadingTargets ? 'animate-spin' : ''}`} />
+                  Refresh
+                </button>
+              </div>
+              <div className="relative">
+                <select
+                  value={selectedScreen?.id || ''}
+                  onChange={(e) => {
+                    const screen = screens.find(s => s.id === e.target.value)
+                    setSelectedScreen(screen || null)
+                  }}
+                  className="w-full bg-slate-800/40 border border-slate-700/50 rounded-lg h-10 px-3 text-sm appearance-none focus:ring-2 focus:ring-primary/50 outline-none transition-all"
+                >
+                  {screens.map(s => (
+                    <option key={s.id} value={s.id}>{s.name}</option>
+                  ))}
+                </select>
+                <MaterialSymbol icon="expand_more" className="absolute right-3 top-2.5 pointer-events-none text-slate-500 text-sm" />
+              </div>
+            </div>
+          )}
+          {lastRegion && (
+            <p className="text-xs text-slate-500">
+              Last region: {lastRegion.w}×{lastRegion.h} at ({lastRegion.x}, {lastRegion.y})
+            </p>
+          )}
         </div>
       )}
     </section>

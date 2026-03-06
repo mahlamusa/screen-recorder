@@ -175,6 +175,150 @@ async fn take_screenshot(output_path: String) -> Result<String, String> {
     }
 }
 
+// Screenshot a specific region
+#[tauri::command]
+async fn take_screenshot_region(
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    output_path: String,
+) -> Result<String, String> {
+    if let Some(parent) = std::path::Path::new(&output_path).parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+
+    let display = std::env::var("DISPLAY").unwrap_or_else(|_| ":0".to_string());
+
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f", "x11grab",
+            "-s", &format!("{}x{}", width, height),
+            "-i", &format!("{}+{},{}", display, x, y),
+            "-vframes", "1",
+            &output_path,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|e| format!("Failed to take screenshot: {}. Make sure ffmpeg is installed.", e))?;
+
+    if status.success() {
+        Ok(output_path)
+    } else {
+        Err("Region screenshot capture failed".to_string())
+    }
+}
+
+// Copy an image file to the clipboard using xclip or wl-clipboard
+#[tauri::command]
+fn copy_image_to_clipboard(path: String) -> Result<(), String> {
+    // Try wl-clipboard (Wayland) first, fall back to xclip (X11).
+    // Each branch opens the file independently so only one file descriptor is
+    // live at a time; the wl-copy branch returns early on success and never
+    // reaches the xclip block.
+
+    if std::env::var("WAYLAND_DISPLAY").is_ok() {
+        let file = std::fs::File::open(&path)
+            .map_err(|e| format!("Failed to open image for clipboard: {}", e))?;
+        let status = std::process::Command::new("wl-copy")
+            .args(["--type", "image/png"])
+            .stdin(std::process::Stdio::from(file))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        if let Ok(s) = status {
+            if s.success() {
+                return Ok(());
+            }
+        }
+        // wl-copy failed – fall through to the xclip fallback below
+    }
+
+    // X11 fallback (or Wayland with wl-copy unavailable): use xclip.
+    // This block is only reached when wl-copy was not attempted or it failed.
+    let file = std::fs::File::open(&path)
+        .map_err(|e| format!("Failed to open image for clipboard: {}", e))?;
+    let status = std::process::Command::new("xclip")
+        .args(["-selection", "clipboard", "-t", "image/png"])
+        .stdin(std::process::Stdio::from(file))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|e| format!("Failed to copy to clipboard: {}", e))?;
+
+    if status.success() {
+        Ok(())
+    } else {
+        Err("Failed to copy image to clipboard. Install xclip or wl-clipboard.".to_string())
+    }
+}
+
+// Region selector window
+#[tauri::command]
+async fn show_region_selector(
+    app: AppHandle,
+    screen_x: Option<i32>,
+    screen_y: Option<i32>,
+    screen_width: Option<u32>,
+    screen_height: Option<u32>,
+) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("region-selector") {
+        // If a specific monitor was chosen, move/size the window to cover it exactly.
+        // Otherwise fall back to maximising on the primary display.
+        if let (Some(x), Some(y), Some(w), Some(h)) =
+            (screen_x, screen_y, screen_width, screen_height)
+        {
+            window
+                .set_position(tauri::PhysicalPosition::new(x, y))
+                .map_err(|e| e.to_string())?;
+            window
+                .set_size(tauri::PhysicalSize::new(w, h))
+                .map_err(|e| e.to_string())?;
+        } else {
+            window.maximize().map_err(|e| e.to_string())?;
+        }
+        window.set_always_on_top(true).map_err(|e| e.to_string())?;
+        window.show().map_err(|e| e.to_string())?;
+        window.set_focus().map_err(|e| e.to_string())?;
+        let _ = window.emit("region_selector_opened", ());
+    } else {
+        return Err("Region selector window not found".to_string());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn hide_region_selector(app: AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("region-selector") {
+        window.hide().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+// Screenshot editor window
+#[tauri::command]
+async fn show_screenshot_editor(app: AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("screenshot-editor") {
+        window.show().map_err(|e| e.to_string())?;
+        window.set_focus().map_err(|e| e.to_string())?;
+        let _ = window.emit("screenshot_editor_opened", ());
+    } else {
+        return Err("Screenshot editor window not found".to_string());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn hide_screenshot_editor(app: AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("screenshot-editor") {
+        window.hide().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 // Recording commands
 #[tauri::command]
 async fn start_recording(
@@ -679,6 +823,12 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             take_screenshot,
+            take_screenshot_region,
+            copy_image_to_clipboard,
+            show_region_selector,
+            hide_region_selector,
+            show_screenshot_editor,
+            hide_screenshot_editor,
             start_recording,
             stop_recording,
             pause_recording,
