@@ -181,8 +181,9 @@ export const useVideoEditorStore = create((set, get) => ({
   setZoom: (zoom) => set({ zoom: Math.max(10, Math.min(500, zoom)) }),
   toggleSnapping: () => set((s) => ({ snappingEnabled: !s.snappingEnabled })),
 
-  /** Generic update for any clip property. */
-  updateClip: (trackType, clipId, updates) =>
+  /** Generic update for any clip property. Recomputes totalDuration so the
+   *  ruler, playhead clamp, and timeline width stay accurate after trim/move. */
+  updateClip: (trackType, clipId, updates) => {
     set((s) => ({
       clips: {
         ...s.clips,
@@ -190,7 +191,13 @@ export const useVideoEditorStore = create((set, get) => ({
           c.id === clipId ? { ...c, ...updates } : c
         ),
       },
-    })),
+    }))
+    // Recompute after the state update so we see the new clip values
+    const { clips } = useVideoEditorStore.getState()
+    const all = [...clips.video, ...clips.titles, ...clips.audio]
+    const end = all.reduce((m, c) => Math.max(m, c.startTime + c.duration), 0)
+    set({ totalDuration: end })
+  },
 
   /** Delete a clip from its track. */
   deleteClip: (trackType, clipId) =>

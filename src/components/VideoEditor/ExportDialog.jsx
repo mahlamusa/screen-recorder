@@ -1,8 +1,9 @@
-import { useState } from 'react'
+import { useState, useEffect } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { save as saveDialog } from '@tauri-apps/plugin-dialog'
 import { listen } from '@tauri-apps/api/event'
 import { useVideoEditorStore, EXPORT_PRESETS } from '../../store/videoEditorStore'
+import { useSettingsStore } from '../../store/settingsStore'
 import { MaterialSymbol } from '../ui/MaterialSymbol'
 
 // Map preset key → container extension
@@ -27,16 +28,30 @@ export function ExportDialog() {
     exportProgress, setExportProgress,
   } = useVideoEditorStore()
 
+  // Read export defaults from Settings → Video Editor page
+  const settingsDefaultPreset = useSettingsStore(
+    (s) => s.settings?.storage?.defaultExportPreset || 'web_shareable'
+  )
+  const settingsOpenWhenDone = useSettingsStore(
+    (s) => s.settings?.storage?.openExportedFile !== false
+  )
+
+  const activePreset = exportPreset || settingsDefaultPreset
+
   const [outputPath, setOutputPath] = useState(() => {
     if (!videoPath) return ''
     const base = videoPath.replace(/\.[^.]+$/, '')
-    return `${base}_export.mp4`
+    const ext = PRESET_EXT[settingsDefaultPreset] || 'mp4'
+    return `${base}_export.${ext}`
   })
-  const [openWhenDone, setOpenWhenDone] = useState(true)
+  const [openWhenDone, setOpenWhenDone] = useState(settingsOpenWhenDone)
   const [exportError, setExportError] = useState(null)
   const [exportDone, setExportDone] = useState(false)
 
-  const preset = EXPORT_PRESETS[exportPreset] || EXPORT_PRESETS.web_shareable
+  // Sync local openWhenDone if the settings value changes (e.g. loaded from disk)
+  useEffect(() => { setOpenWhenDone(settingsOpenWhenDone) }, [settingsOpenWhenDone])
+
+  const preset = EXPORT_PRESETS[activePreset] || EXPORT_PRESETS.web_shareable
 
   const handlePresetChange = (p) => {
     setExportPreset(p)
@@ -164,7 +179,7 @@ export function ExportDialog() {
           <div>
             <label className="block text-xs font-medium text-slate-400 mb-1.5">Export Preset</label>
             <select
-              value={exportPreset}
+              value={activePreset}
               onChange={(e) => handlePresetChange(e.target.value)}
               disabled={isExporting}
               className="w-full bg-slate-800 border border-slate-700/50 rounded-lg px-3 py-2 text-sm text-slate-300 focus:outline-none focus:ring-2 focus:ring-primary/50 disabled:opacity-60"

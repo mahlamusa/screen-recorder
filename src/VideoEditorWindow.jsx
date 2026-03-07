@@ -74,8 +74,6 @@ function VideoEditorWindow() {
     deleteClip,
     duplicateClip,
     toggleSnapping,
-    setZoom,
-    zoom,
     setShowExportDialog,
     loadVideo,
   } = useVideoEditorStore()
@@ -109,9 +107,13 @@ function VideoEditorWindow() {
           e.preventDefault()
           setIsPlaying(!isPlaying)
           break
+        // Ctrl+Shift+S: toggle snapping — must be checked BEFORE the plain 's' split handler
         case 's':
         case 'S':
-          if (!e.ctrlKey && !e.metaKey) {
+          if ((e.ctrlKey || e.metaKey) && e.shiftKey) {
+            e.preventDefault()
+            toggleSnapping()
+          } else if (!e.ctrlKey && !e.metaKey) {
             e.preventDefault()
             splitClipAtPlayhead()
           }
@@ -142,17 +144,11 @@ function VideoEditorWindow() {
           setIsPlaying(false)
           setPlayheadTime(0)
           break
-        case 'E':
         case 'e':
+        case 'E':
           if ((e.ctrlKey || e.metaKey) && e.shiftKey) {
             e.preventDefault()
             setShowExportDialog(true)
-          }
-          break
-        case 'S':
-          if ((e.ctrlKey || e.metaKey) && e.shiftKey) {
-            e.preventDefault()
-            toggleSnapping()
           }
           break
         default:
@@ -171,23 +167,20 @@ function VideoEditorWindow() {
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [handleKeyDown])
 
-  // Ctrl+Scroll on outer container → delegate to Timeline
-  const handleWheelZoom = (e) => {
-    if (e.ctrlKey) {
-      e.preventDefault()
-      setZoom(zoom + (e.deltaY < 0 ? 10 : -10))
-    }
-  }
-
   const handleClose = async () => {
-    try { await invoke('hide_video_editor') } catch (_) {}
-    getCurrentWindow().close().catch(() => {})
+    // Hide rather than close — closing destroys the window permanently.
+    // Subsequent show_video_editor calls would fail because the window
+    // defined in tauri.conf.json no longer exists at runtime.
+    try {
+      await invoke('hide_video_editor')
+    } catch (_) {
+      try { await getCurrentWindow().hide() } catch (_) {}
+    }
   }
 
   return (
     <div
       className="h-screen flex flex-col bg-background-dark text-slate-100 overflow-hidden font-display"
-      onWheel={handleWheelZoom}
     >
       {/* Title bar */}
       <EditorTitleBar videoInfo={videoInfo} onClose={handleClose} />

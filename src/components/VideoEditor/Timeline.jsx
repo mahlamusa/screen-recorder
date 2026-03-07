@@ -1,4 +1,4 @@
-import { useRef, useCallback, useEffect } from 'react'
+import { useRef, useState, useCallback, useEffect } from 'react'
 import { useVideoEditorStore } from '../../store/videoEditorStore'
 import { MaterialSymbol } from '../ui/MaterialSymbol'
 
@@ -137,51 +137,12 @@ function TimelineRuler({ zoom, totalDuration, scrollLeft, onClickTime }) {
   )
 }
 
-// ── Track row ─────────────────────────────────────────────────────────────────
-function TrackRow({ trackType, clips, zoom, selectedClip, onSelectClip, onUpdateClip, onDeleteClip, totalDuration, onClickTrack }) {
-  const icon  = TRACK_ICONS[trackType]
-  const label = TRACK_LABELS[trackType]
-
-  return (
-    <div className="flex flex-shrink-0" style={{ height: '44px' }}>
-      {/* Track label */}
-      <div className="w-20 flex-shrink-0 flex items-center gap-1.5 px-2 border-r border-b border-slate-800/60 bg-slate-900/80">
-        <MaterialSymbol icon={icon} className="text-xs text-slate-500" />
-        <span className="text-[10px] text-slate-500 font-medium">{label}</span>
-      </div>
-
-      {/* Track body */}
-      <div
-        className="relative flex-1 border-b border-slate-800/40 bg-slate-900/30 overflow-hidden cursor-default"
-        style={{ width: `${Math.max(totalDuration * zoom + 200, 800)}px` }}
-        onClick={(e) => {
-          // click on empty space → deselect / place title
-          const rect = e.currentTarget.getBoundingClientRect()
-          const t = (e.clientX - rect.left) / zoom
-          onClickTrack(trackType, t)
-        }}
-      >
-        {clips.map((clip) => (
-          <TimelineClip
-            key={clip.id}
-            clip={clip}
-            trackType={trackType}
-            zoom={zoom}
-            isSelected={selectedClip?.trackType === trackType && selectedClip?.clipId === clip.id}
-            onSelect={() => onSelectClip(trackType, clip.id)}
-            onUpdate={(updates) => onUpdateClip(trackType, clip.id, updates)}
-            onDelete={() => onDeleteClip(trackType, clip.id)}
-          />
-        ))}
-      </div>
-    </div>
-  )
-}
-
 // ── Main Timeline ─────────────────────────────────────────────────────────────
 export function Timeline() {
   const scrollRef = useRef(null)
-  const scrollLeft = scrollRef.current?.scrollLeft || 0
+  // Track scrollLeft in state so ruler and ruler-click handler stay in sync
+  // after horizontal scroll.
+  const [scrollLeft, setScrollLeft] = useState(0)
 
   const {
     clips,
@@ -225,19 +186,32 @@ export function Timeline() {
     return () => window.removeEventListener('keydown', handler)
   }, [selectedClip, deleteClip])
 
-  // Animate playhead during playback
+  // Animate playhead auto-scroll during playback.
+  // Use a `running` flag to ensure all recursive RAF frames are cancelled on
+  // cleanup — only the first frame ID is otherwise captured by the cleanup fn.
   useEffect(() => {
     if (!isPlaying) return
     const el = scrollRef.current
     if (!el) return
-    const rafId = requestAnimationFrame(function tick() {
+
+    let rafId
+    let running = true
+
+    const tick = () => {
+      if (!running) return
       const x = useVideoEditorStore.getState().playheadTime * zoom - el.clientWidth / 2
       if (x > el.scrollLeft || x < el.scrollLeft - 50) {
         el.scrollLeft = Math.max(0, x)
       }
-      requestAnimationFrame(tick)
-    })
-    return () => cancelAnimationFrame(rafId)
+      rafId = requestAnimationFrame(tick)
+    }
+
+    rafId = requestAnimationFrame(tick)
+
+    return () => {
+      running = false
+      if (rafId !== undefined) cancelAnimationFrame(rafId)
+    }
   }, [isPlaying, zoom])
 
   const handleClickTrack = useCallback((trackType, time) => {
@@ -264,13 +238,13 @@ export function Timeline() {
         <div className="flex-1 overflow-hidden relative">
           <div
             className="overflow-hidden h-full"
-            style={{ marginLeft: `${-(scrollRef.current?.scrollLeft || 0)}px` }}
+            style={{ marginLeft: `${-scrollLeft}px` }}
           >
             <div className="relative bg-slate-900/80 border-b border-slate-800/60 h-full">
               <TimelineRuler
                 zoom={zoom}
                 totalDuration={totalDuration || 60}
-                scrollLeft={scrollRef.current?.scrollLeft || 0}
+                scrollLeft={scrollLeft}
                 onClickTime={handleRulerClick}
               />
             </div>
@@ -283,9 +257,7 @@ export function Timeline() {
         ref={scrollRef}
         className="overflow-x-auto overflow-y-hidden custom-scrollbar relative"
         style={{ height: '148px' }}
-        onScroll={() => {
-          // trigger re-render for ruler offset
-        }}
+        onScroll={(e) => setScrollLeft(e.currentTarget.scrollLeft)}
       >
         <div
           className="relative"

@@ -1,37 +1,50 @@
-import { useState, useCallback, useEffect } from 'react'
+import { useState, useRef, useCallback, useEffect } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { save as saveDialog } from '@tauri-apps/plugin-dialog'
 import { MaterialSymbol } from './components/ui/MaterialSymbol'
+import { useSettingsStore } from './store/settingsStore'
 
 export function PostCapturePrompt({ outputPath, elapsed, onDismiss }) {
-  const [countdown, setCountdown] = useState(30)
+  // Read the configurable timeout from settings; 0 means "Never" (no auto-dismiss)
+  const postCaptureDismiss = useSettingsStore(
+    (s) => s.settings?.recording?.postCaptureDismiss ?? 30
+  )
+
+  const [countdown, setCountdown] = useState(() => postCaptureDismiss || 30)
   const [copyDone, setCopyDone] = useState(false)
-  const [dismissed, setDismissed] = useState(false)
+
+  // Ref-based dismissed guard so the interval callback always reads the latest
+  // value without re-registering the interval on every dismiss state change.
+  const hasCalledDismiss = useRef(false)
 
   const handleDismiss = useCallback(() => {
-    if (dismissed) return
-    setDismissed(true)
+    if (hasCalledDismiss.current) return
+    hasCalledDismiss.current = true
     onDismiss()
-  }, [dismissed, onDismiss])
+  }, [onDismiss])
 
   useEffect(() => {
+    // postCaptureDismiss === 0 means "Never" — skip auto-dismiss
+    if (!postCaptureDismiss) return
+
+    setCountdown(postCaptureDismiss)
+
     const interval = setInterval(() => {
       setCountdown((c) => {
         if (c <= 1) {
           clearInterval(interval)
-          // Call onDismiss directly to avoid capturing a stale handleDismiss reference
-          onDismiss()
+          handleDismiss()
           return 0
         }
         return c - 1
       })
     }, 1000)
     return () => clearInterval(interval)
-  }, [onDismiss])
+  }, [postCaptureDismiss, handleDismiss])
 
   const formatTime = (s) => {
     const m = Math.floor(s / 60)
-    return String(m).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0')
+    return `${String(m).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`
   }
 
   const handlePlay = async () => {
@@ -106,7 +119,9 @@ export function PostCapturePrompt({ outputPath, elapsed, onDismiss }) {
             <div className="text-sm font-semibold text-slate-200">Recording saved</div>
             <div className="text-xs text-slate-500 font-mono">{formatTime(elapsed)}</div>
           </div>
-          <div className="text-[10px] text-slate-600 tabular-nums">{countdown}s</div>
+          {postCaptureDismiss > 0 && (
+            <div className="text-[10px] text-slate-600 tabular-nums">{countdown}s</div>
+          )}
           <button
             onClick={handleDismiss}
             className="size-6 flex items-center justify-center rounded hover:bg-slate-800 text-slate-500 hover:text-slate-300 transition-colors"

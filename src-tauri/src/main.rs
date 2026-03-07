@@ -40,6 +40,7 @@ struct FfprobeFormat {
 
 // Video info returned to frontend
 #[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct VideoInfo {
     path: String,
     duration: f64,
@@ -1141,22 +1142,31 @@ async fn export_video(
 
     args.push(config.output_path.clone());
 
-    let status = std::process::Command::new("ffmpeg")
-        .args(&args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map_err(|e| format!("Failed to run FFmpeg for export: {}", e))?;
+    // Run FFmpeg in a blocking thread-pool thread so we don't block the async
+    // Tauri executor (exports can take minutes for long recordings).
+    let output_path_clone = config.output_path.clone();
+    let app_clone = app.clone();
+
+    let status = tauri::async_runtime::spawn_blocking(move || {
+        std::process::Command::new("ffmpeg")
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+    })
+    .await
+    .map_err(|e| format!("Failed to spawn export thread: {}", e))?
+    .map_err(|e| format!("Failed to run FFmpeg for export: {}", e))?;
 
     if status.success() {
         let _ = app.emit("export_progress", ExportProgress {
             percent: 100.0, current_time: 0.0, total_time: 0.0,
         });
-        let _ = app.emit("export_complete", &config.output_path);
-        Ok(config.output_path)
+        let _ = app.emit("export_complete", &output_path_clone);
+        Ok(output_path_clone)
     } else {
-        let _ = app.emit("export_failed", "FFmpeg export failed");
+        let _ = app_clone.emit("export_failed", "FFmpeg export failed");
         Err("Export failed. Check that FFmpeg is installed and the source file is readable.".to_string())
     }
 }

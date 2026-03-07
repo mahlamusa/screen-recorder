@@ -38,12 +38,16 @@ function WebcamOverlayWindow() {
   }
 
   const handleStopRecording = async () => {
+    // Write elapsed BEFORE calling stop_recording so that the recording_stopped
+    // event (emitted synchronously inside the Rust command) always finds the
+    // correct value in localStorage when App.jsx reads it.
+    localStorage.setItem('linuxCapture_lastRecordingElapsed', String(elapsed))
     try {
       const outputPath = await invoke('stop_recording')
-      // Store the output path so the main window can read it in the post-capture prompt
+      // outputPath is also available in the recording_stopped event payload,
+      // but we store it here as a belt-and-suspenders fallback.
       if (outputPath) {
         localStorage.setItem('linuxCapture_lastRecordingPath', outputPath)
-        localStorage.setItem('linuxCapture_lastRecordingElapsed', String(elapsed))
       }
     } catch (err) {
       console.error('Failed to stop recording:', err)
