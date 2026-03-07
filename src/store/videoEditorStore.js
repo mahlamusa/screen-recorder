@@ -155,9 +155,9 @@ export const useVideoEditorStore = create((set, get) => ({
         clips: { video: [videoClip], titles: [], audio: [audioClip] },
       })
 
-      // Generate thumbnail in cache
+      // Generate a thumbnail; use a fixed path so old files don't accumulate.
       try {
-        const thumbPath = `/tmp/linuxcapture-thumb-${Date.now()}.jpg`
+        const thumbPath = `/tmp/linuxcapture/thumb.jpg`
         const result = await invoke('get_video_thumbnail', { inputPath: path, outputPath: thumbPath })
         set({ thumbnailPath: result })
       } catch (_) { /* thumbnail is optional */ }

@@ -26,7 +26,21 @@ function TimelineClip({ clip, trackType, zoom, isSelected, onSelect, onUpdate, o
   const left  = clip.startTime * zoom
   const width = Math.max(clip.duration * zoom, 8)
 
-  const dragRef   = useRef(null)      // { mode: 'move'|'trim-start'|'trim-end', startX, origClip }
+  const dragRef          = useRef(null)   // { mode, startX, origClip }
+  // Stores references to the active window-level drag listeners so they can be
+  // removed if the component unmounts while a drag is still in progress.
+  const dragListenersRef = useRef(null)
+
+  // Cleanup: remove any dangling drag listeners if the clip is deleted mid-drag
+  useEffect(() => {
+    return () => {
+      if (dragListenersRef.current) {
+        window.removeEventListener('mousemove', dragListenersRef.current.move)
+        window.removeEventListener('mouseup',   dragListenersRef.current.up)
+        dragListenersRef.current = null
+      }
+    }
+  }, [])
 
   const handleMouseDown = useCallback((e, mode) => {
     e.stopPropagation()
@@ -56,10 +70,12 @@ function TimelineClip({ clip, trackType, zoom, isSelected, onSelect, onUpdate, o
 
     const handleMouseUp = () => {
       dragRef.current = null
+      dragListenersRef.current = null
       window.removeEventListener('mousemove', handleMouseMove)
       window.removeEventListener('mouseup', handleMouseUp)
     }
 
+    dragListenersRef.current = { move: handleMouseMove, up: handleMouseUp }
     window.addEventListener('mousemove', handleMouseMove)
     window.addEventListener('mouseup', handleMouseUp)
   }, [clip, zoom, onSelect, onUpdate])

@@ -178,7 +178,7 @@ export function PreviewWindow() {
             </button>
             <button
               onClick={handleStop}
-              title="Stop (S)"
+              title="Stop"
               className="size-8 flex items-center justify-center rounded hover:bg-slate-800 text-slate-400 hover:text-slate-200 transition-colors"
             >
               <MaterialSymbol icon="stop" className="text-base" />

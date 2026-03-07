@@ -22,15 +22,15 @@
     "dialog:allow-save",
     {
       "identifier": "fs:allow-write-file",
-      "allow": [{ "path": "$HOME/Videos/**" }, { "path": "$HOME/.cache/**" }, { "path": "/tmp/**" }]
+      "allow": [{ "path": "$HOME/Videos/**" }, { "path": "$HOME/.cache/**" }, { "path": "/tmp/linuxcapture/**" }]
     },
     {
       "identifier": "fs:allow-mkdir",
-      "allow": [{ "path": "$HOME/Videos/**" }, { "path": "$HOME/.cache/**" }, { "path": "/tmp/**" }]
+      "allow": [{ "path": "$HOME/Videos/**" }, { "path": "$HOME/.cache/**" }, { "path": "/tmp/linuxcapture/**" }]
     },
     {
       "identifier": "fs:allow-read-file",
-      "allow": [{ "path": "$HOME/Videos/**" }, { "path": "$HOME/.cache/**" }, { "path": "/tmp/**" }]
+      "allow": [{ "path": "$HOME/Videos/**" }, { "path": "$HOME/.cache/**" }, { "path": "/tmp/linuxcapture/**" }]
     },
     {
       "identifier": "core:asset:default"

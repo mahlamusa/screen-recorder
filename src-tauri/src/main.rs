@@ -867,9 +867,66 @@ fn open_folder(path: String) -> Result<(), String> {
     Ok(())
 }
 
+// ── Path allow-list helper ────────────────────────────────────────────────────
+//
+// Returns `true` only if `path` resolves to a location inside one of the
+// directories that this application is permitted to access:
+//   • $HOME/Videos  — recordings and exports
+//   • $HOME/.cache  — generic cache
+//   • /tmp/linuxcapture  — thumbnail cache (matches the fs capability scope)
+//
+// For paths that already exist on disk the filesystem's canonical form is used
+// so that symlink traversal attacks are blocked.  For paths that do not yet
+// exist (e.g. an export output file that will be created by FFmpeg) `..`
+// components are collapsed manually without following symlinks.
+fn is_allowed_path(path: &str) -> bool {
+    let p = std::path::Path::new(path);
+
+    // Compute a normalised absolute path, resolving symlinks when possible.
+    let normalised = if p.exists() {
+        match p.canonicalize() {
+            Ok(c) => c,
+            Err(_) => return false,
+        }
+    } else {
+        // Manually collapse `..` / `.` components so a path like
+        // /tmp/linuxcapture/../../etc/passwd is rejected.
+        let mut resolved = std::path::PathBuf::new();
+        for component in p.components() {
+            match component {
+                // Keep the root anchor first so the path stays absolute.
+                std::path::Component::RootDir => resolved.push(component),
+                std::path::Component::ParentDir => { resolved.pop(); }
+                std::path::Component::CurDir => {}
+                c => resolved.push(c),
+            }
+        }
+        resolved
+    };
+
+    let home = match std::env::var("HOME") {
+        Ok(h) => std::path::PathBuf::from(h),
+        Err(_) => return false,
+    };
+
+    let allowed_dirs = [
+        home.join("Videos"),
+        home.join(".cache"),
+        std::path::PathBuf::from("/tmp/linuxcapture"),
+    ];
+
+    allowed_dirs.iter().any(|allowed| normalised.starts_with(allowed))
+}
+
 // Open a file with the default application (xdg-open)
 #[tauri::command]
 fn open_file(path: String) -> Result<(), String> {
+    if !is_allowed_path(&path) {
+        return Err(format!(
+            "Access denied: '{}' is outside the allowed directories.",
+            path
+        ));
+    }
     std::process::Command::new("xdg-open")
         .arg(&path)
         .spawn()
@@ -961,16 +1018,29 @@ fn get_video_editor_path(
 // Get video metadata using ffprobe
 #[tauri::command]
 async fn get_video_info(path: String) -> Result<VideoInfo, String> {
-    let output = std::process::Command::new("ffprobe")
-        .args([
-            "-v", "quiet",
-            "-print_format", "json",
-            "-show_streams",
-            "-show_format",
-            &path,
-        ])
-        .output()
-        .map_err(|e| format!("Failed to run ffprobe: {}. Make sure ffmpeg is installed.", e))?;
+    if !is_allowed_path(&path) {
+        return Err(format!(
+            "Access denied: '{}' is outside the allowed directories.",
+            path
+        ));
+    }
+
+    // Run ffprobe on a blocking thread so we don't stall the Tauri async executor.
+    let path_clone = path.clone();
+    let output = tauri::async_runtime::spawn_blocking(move || {
+        std::process::Command::new("ffprobe")
+            .args([
+                "-v", "quiet",
+                "-print_format", "json",
+                "-show_streams",
+                "-show_format",
+                &path_clone,
+            ])
+            .output()
+    })
+    .await
+    .map_err(|e| format!("Failed to spawn ffprobe thread: {}", e))?
+    .map_err(|e| format!("Failed to run ffprobe: {}. Make sure ffmpeg is installed.", e))?;
 
     if !output.status.success() {
         return Err(format!(
@@ -1020,6 +1090,19 @@ async fn get_video_thumbnail(
     input_path: String,
     output_path: String,
 ) -> Result<String, String> {
+    if !is_allowed_path(&input_path) {
+        return Err(format!(
+            "Access denied: '{}' is outside the allowed directories.",
+            input_path
+        ));
+    }
+    if !is_allowed_path(&output_path) {
+        return Err(format!(
+            "Access denied: '{}' is outside the allowed directories.",
+            output_path
+        ));
+    }
+
     if let Some(parent) = std::path::Path::new(&output_path).parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -1051,6 +1134,20 @@ async fn export_video(
     config: ExportConfig,
     app: AppHandle,
 ) -> Result<String, String> {
+    // Validate both input and output paths before touching the filesystem.
+    if !is_allowed_path(&config.input_path) {
+        return Err(format!(
+            "Access denied: '{}' is outside the allowed directories.",
+            config.input_path
+        ));
+    }
+    if !is_allowed_path(&config.output_path) {
+        return Err(format!(
+            "Access denied: '{}' is outside the allowed directories.",
+            config.output_path
+        ));
+    }
+
     // Ensure the output directory exists
     if let Some(parent) = std::path::Path::new(&config.output_path).parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -1091,12 +1188,21 @@ async fn export_video(
             // FFmpeg's drawtext filter uses single-quote string delimiters, so any
             // single quote in the text must be escaped as '\'' (end the string,
             // insert an escaped quote, then reopen the string).  Backslashes need
-            // doubling, and colons must be preceded by a backslash because they are
-            // the drawtext option separator.
+            // doubling, colons must be preceded by a backslash (option separator),
+            // percent signs must be doubled (%% to avoid FFmpeg's format specifiers
+            // such as %{pts}), and semicolons must be escaped (\;) because they act
+            // as filter chain separators.
+            //
+            // Order is intentional: user-supplied backslashes are doubled FIRST
+            // so that the escape backslashes added by subsequent steps are not
+            // re-doubled.  The `\` characters introduced by `\:`, `\;`, etc. are
+            // new escape markers, not user data, so they must not be doubled again.
             let escaped = tc.text
                 .replace('\\', "\\\\")
                 .replace('\'', "'\\\\''")
-                .replace(':', "\\:");
+                .replace(':', "\\:")
+                .replace('%', "%%")
+                .replace(';', "\\;");
             let color = tc.font_color.trim_start_matches('#');
             let filter = format!(
                 "drawtext=text='{}':x={}:y={}:fontsize={}:fontcolor=0x{}FF:enable='between(t\\,{:.3}\\,{:.3})'",
@@ -1145,7 +1251,6 @@ async fn export_video(
     // Run FFmpeg in a blocking thread-pool thread so we don't block the async
     // Tauri executor (exports can take minutes for long recordings).
     let output_path_clone = config.output_path.clone();
-    let app_clone = app.clone();
 
     let status = tauri::async_runtime::spawn_blocking(move || {
         std::process::Command::new("ffmpeg")
@@ -1166,7 +1271,7 @@ async fn export_video(
         let _ = app.emit("export_complete", &output_path_clone);
         Ok(output_path_clone)
     } else {
-        let _ = app_clone.emit("export_failed", "FFmpeg export failed");
+        let _ = app.emit("export_failed", "FFmpeg export failed");
         Err("Export failed. Check that FFmpeg is installed and the source file is readable.".to_string())
     }
 }
