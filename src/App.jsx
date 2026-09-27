@@ -9,7 +9,7 @@ import { ensureDefaultDirectories } from './utils/fs'
 import { notifyError, notifyWarning } from './utils/notify'
 import { finishRecording, onCountdownFinished, startRecordingFlow } from './utils/captureActions'
 import { useSettingsLoader } from './hooks/useSettingsLoader'
-import { useGlobalShortcuts } from './hooks/useGlobalShortcuts'
+import { useGlobalShortcuts, SHORTCUT_ACTIONS } from './hooks/useGlobalShortcuts'
 import { useTauriEvent } from './hooks/useTauriEvent'
 
 function App() {
@@ -42,6 +42,8 @@ function App() {
   // The countdown window reports when it runs, and when it reaches zero
   useTauriEvent('countdown_state', (payload) => setCountdownActive(!!payload?.active))
   useTauriEvent('countdown_finished', onCountdownFinished)
+  // System tray menu items run the same actions as the global shortcuts
+  useTauriEvent('tray_action', (action) => SHORTCUT_ACTIONS[action]?.())
 
   useEffect(() => {
     if (theme === 'dark') {

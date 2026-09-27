@@ -109,7 +109,8 @@
           "wmctrl",
           "ffmpeg",
           "x11-utils",
-          "x11-xserver-utils"
+          "x11-xserver-utils",
+          "libayatana-appindicator3-1"
         ]
       },
       "rpm": {
@@ -117,7 +118,8 @@
           "wmctrl",
           "ffmpeg",
           "xorg-x11-utils",
-          "xorg-x11-server-utils"
+          "xorg-x11-server-utils",
+          "libappindicator-gtk3"
         ]
       }
     }

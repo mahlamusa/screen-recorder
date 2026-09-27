@@ -7,6 +7,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 
 /// What a recording captures; kept so each segment is started identically.
@@ -992,7 +993,9 @@ async fn start_recording(
     }
     .await;
     end_transition(&state);
-    spawn_watchdog(app.clone(), result?);
+    let session_id = result?;
+    spawn_watchdog(app.clone(), session_id);
+    refresh_tray(&app);
 
     let _ = app.emit("recording_started", &config.output_path);
     Ok(config.output_path)
@@ -1023,6 +1026,7 @@ async fn stop_recording(
         guard.stopping = true;
         (taken.process, taken.segments, taken.output_path)
     };
+    refresh_tray(&app);
 
     let exit_ok = match child {
         Some(child) => finish_segment(child).await,
@@ -1039,6 +1043,7 @@ async fn stop_recording(
     };
 
     end_transition(&state);
+    refresh_tray(&app);
     let _ = app.emit("recording_stopped", RecordingResult::new(output_path, error));
     Ok(())
 }
@@ -1160,6 +1165,7 @@ fn finish_interrupted(app: &AppHandle, taken: RecordingState, reason: String) {
         Err(e) => format!("{}\n{}", reason, e),
     };
     end_transition(&app.state::<Mutex<RecordingState>>());
+    refresh_tray(app);
     let _ = app.emit("recording_stopped", RecordingResult::new(taken.output_path, Some(error)));
 }
 
@@ -1186,6 +1192,7 @@ async fn pause_recording(
         None => true,
     };
     end_transition(&state);
+    refresh_tray(&app);
     if clean {
         Ok(())
     } else {
@@ -1220,6 +1227,7 @@ async fn resume_recording(
         Ok(())
     });
     end_transition(&state);
+    refresh_tray(&app);
     result?;
     let _ = app.emit("recording_resumed", ());
     Ok(())
@@ -1624,6 +1632,101 @@ fn ensure_directories() -> Result<DirectoryPaths, String> {
     })
 }
 
+// ── System tray ──────────────────────────────────────────────────────────────
+//
+// Always-available controls, most importantly while recording (the main
+// window is hidden then). Actions other than Quit are forwarded to the main
+// window as `tray_action` so they behave exactly like the global shortcuts.
+
+struct Tray {
+    icon: tauri::tray::TrayIcon,
+    status: MenuItem<tauri::Wry>,
+    start_stop: MenuItem<tauri::Wry>,
+    pause_resume: MenuItem<tauri::Wry>,
+}
+
+fn setup_tray(app: &AppHandle) -> tauri::Result<Tray> {
+    let status = MenuItem::with_id(app, "status", "Ready", false, None::<&str>)?;
+    let start_stop = MenuItem::with_id(app, "startStop", "Start Recording", true, None::<&str>)?;
+    let pause_resume = MenuItem::with_id(app, "pauseResume", "Pause", false, None::<&str>)?;
+    let screenshot = MenuItem::with_id(app, "screenshot", "Take Screenshot", true, None::<&str>)?;
+    let show_hide = MenuItem::with_id(app, "showHide", "Show / Hide Window", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    let menu = Menu::with_items(
+        app,
+        &[
+            &status,
+            &PredefinedMenuItem::separator(app)?,
+            &start_stop,
+            &pause_resume,
+            &screenshot,
+            &show_hide,
+            &PredefinedMenuItem::separator(app)?,
+            &quit,
+        ],
+    )?;
+
+    let mut builder = tauri::tray::TrayIconBuilder::with_id("main")
+        .menu(&menu)
+        .tooltip("Linux Capture")
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "quit" => {
+                shutdown_recording(app);
+                app.exit(0);
+            }
+            action => {
+                let _ = app.emit("tray_action", action);
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    let icon = builder.build(app)?;
+    Ok(Tray { icon, status, start_stop, pause_resume })
+}
+
+/// Reflect the recording state in the tray menu and tooltip.
+fn refresh_tray(app: &AppHandle) {
+    let Some(tray) = app.try_state::<Tray>() else { return };
+    let state = app.state::<Mutex<RecordingState>>();
+    let Ok(guard) = state.lock() else { return };
+    let (status, tooltip) = if guard.stopping {
+        ("Saving recording…".to_string(), "Linux Capture — saving recording")
+    } else if guard.paused_at.is_some() {
+        ("Recording paused".to_string(), "Linux Capture — recording paused")
+    } else if guard.is_recording() {
+        ("● Recording".to_string(), "Linux Capture — recording")
+    } else {
+        ("Ready".to_string(), "Linux Capture")
+    };
+    let recording = guard.is_recording();
+    let paused = guard.paused_at.is_some();
+    let busy = guard.busy;
+    drop(guard);
+
+    let _ = tray.status.set_text(status);
+    let _ = tray.start_stop.set_text(if recording { "Stop Recording" } else { "Start Recording" });
+    let _ = tray.start_stop.set_enabled(!busy);
+    let _ = tray.pause_resume.set_text(if paused { "Resume" } else { "Pause" });
+    let _ = tray.pause_resume.set_enabled(recording && !busy);
+    let _ = tray.icon.set_tooltip(Some(tooltip));
+}
+
+/// Stop any running recording and keep what was captured (used when the
+/// app quits, so ffmpeg is never orphaned and no hidden parts are left).
+fn shutdown_recording(app: &AppHandle) {
+    let Some(state) = app.try_state::<Mutex<RecordingState>>() else { return };
+    let Ok(mut guard) = state.lock() else { return };
+    let mut taken = std::mem::take(&mut *guard);
+    drop(guard);
+    if let Some(child) = taken.process.take() {
+        finish_segment_blocking(child);
+    }
+    if taken.is_recording() {
+        let _ = join_segments(&taken.segments, &taken.output_path);
+    }
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
@@ -1631,6 +1734,16 @@ fn main() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
             app.manage(Mutex::new(RecordingState::default()));
+            // The tray needs libayatana-appindicator at runtime; without it
+            // the app still works (windows + shortcuts), just without a tray.
+            let handle = app.handle().clone();
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| setup_tray(&handle))) {
+                Ok(Ok(tray)) => {
+                    app.manage(tray);
+                }
+                Ok(Err(e)) => eprintln!("System tray unavailable: {}", e),
+                Err(_) => eprintln!("System tray unavailable: appindicator library not found"),
+            }
             Ok(())
         })
         // Closing the main window quits the app; the hidden helper windows
@@ -1639,19 +1752,7 @@ fn main() {
             if window.label() == "main" {
                 if let tauri::WindowEvent::Destroyed = event {
                     // Don't leave an orphaned ffmpeg behind
-                    if let Some(state) = window.app_handle().try_state::<Mutex<RecordingState>>() {
-                        if let Ok(mut guard) = state.lock() {
-                            if let Some(mut child) = guard.process.take() {
-                                let _ = send_signal(child.id(), libc::SIGTERM);
-                                let _ = child.wait();
-                            }
-                            // Keep what was recorded rather than leaving hidden parts behind
-                            let taken = std::mem::take(&mut *guard);
-                            if taken.is_recording() {
-                                let _ = join_segments(&taken.segments, &taken.output_path);
-                            }
-                        }
-                    }
+                    shutdown_recording(window.app_handle());
                     window.app_handle().exit(0);
                 }
             }
