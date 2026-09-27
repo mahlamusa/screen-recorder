@@ -56,7 +56,7 @@ export function InputDevices() {
     }
   }, [videoDevices, selectedVideoDevice, setSelectedVideoDevice])
 
-  const selectClass = 'w-full bg-slate-800/40 border border-slate-700/50 rounded-lg h-10 px-3 text-sm appearance-none focus:ring-2 focus:ring-primary/50 outline-none transition-all'
+  const selectClass = 'w-full bg-white dark:bg-slate-800/40 border border-slate-300 dark:border-slate-700/50 rounded-lg h-10 px-3 text-sm appearance-none focus:ring-2 focus:ring-primary/50 outline-none transition-all'
 
   return (
     <section className="space-y-4">
@@ -65,7 +65,7 @@ export function InputDevices() {
       <div className="space-y-3">
         {/* Video Source */}
         <div className="flex flex-col gap-1.5">
-          <label className="text-xs font-medium text-slate-300 flex items-center gap-1.5">
+          <label className="text-xs font-medium text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
             <MaterialSymbol icon="videocam" className="text-sm" />
             Video Source
           </label>
@@ -92,14 +92,14 @@ export function InputDevices() {
         {/* Microphone (PulseAudio source used by the recorder) */}
         <div className="flex flex-col gap-1.5">
           <div className="flex items-center justify-between">
-            <label className="text-xs font-medium text-slate-300 flex items-center gap-1.5">
+            <label className="text-xs font-medium text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
               <MaterialSymbol icon="mic" className="text-sm" />
               Microphone
             </label>
             <button
               onClick={refresh}
               disabled={sourcesLoading}
-              className="flex items-center gap-1 px-2 py-0.5 rounded text-xs text-slate-400 hover:text-slate-200 hover:bg-slate-800 transition-colors"
+              className="flex items-center gap-1 px-2 py-0.5 rounded text-xs text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 hover:bg-slate-300 dark:hover:bg-slate-800 transition-colors"
               title="Refresh microphone list"
             >
               <MaterialSymbol icon="refresh" className={`text-sm ${sourcesLoading ? 'animate-spin' : ''}`} />

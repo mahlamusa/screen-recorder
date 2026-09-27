@@ -117,7 +117,7 @@ export function CaptureArea() {
             <button
               onClick={fetchWindows}
               disabled={loadingTargets}
-              className="flex items-center gap-1 px-2 py-1 rounded text-xs text-slate-400 hover:text-slate-200 hover:bg-slate-800 transition-colors"
+              className="flex items-center gap-1 px-2 py-1 rounded text-xs text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 hover:bg-slate-300 dark:hover:bg-slate-800 transition-colors"
               title="Refresh window list"
             >
               <MaterialSymbol icon="refresh" className={`text-sm ${loadingTargets ? 'animate-spin' : ''}`} />
@@ -131,7 +131,7 @@ export function CaptureArea() {
                 const win = windows.find(w => w.id === e.target.value)
                 setSelectedWindow(win || null)
               }}
-              className="w-full bg-slate-800/40 border border-slate-700/50 rounded-lg h-10 px-3 text-sm appearance-none focus:ring-2 focus:ring-primary/50 outline-none transition-all"
+              className="w-full bg-white dark:bg-slate-800/40 border border-slate-300 dark:border-slate-700/50 rounded-lg h-10 px-3 text-sm appearance-none focus:ring-2 focus:ring-primary/50 outline-none transition-all"
             >
               {windows.length === 0 && (
                 <option value="">
@@ -166,7 +166,7 @@ export function CaptureArea() {
             <button
               onClick={fetchScreens}
               disabled={loadingTargets}
-              className="flex items-center gap-1 px-2 py-1 rounded text-xs text-slate-400 hover:text-slate-200 hover:bg-slate-800 transition-colors"
+              className="flex items-center gap-1 px-2 py-1 rounded text-xs text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 hover:bg-slate-300 dark:hover:bg-slate-800 transition-colors"
               title="Refresh screen list"
             >
               <MaterialSymbol icon="refresh" className={`text-sm ${loadingTargets ? 'animate-spin' : ''}`} />
@@ -180,7 +180,7 @@ export function CaptureArea() {
                 const screen = screens.find(s => s.id === e.target.value)
                 setSelectedScreen(screen || null)
               }}
-              className="w-full bg-slate-800/40 border border-slate-700/50 rounded-lg h-10 px-3 text-sm appearance-none focus:ring-2 focus:ring-primary/50 outline-none transition-all"
+              className="w-full bg-white dark:bg-slate-800/40 border border-slate-300 dark:border-slate-700/50 rounded-lg h-10 px-3 text-sm appearance-none focus:ring-2 focus:ring-primary/50 outline-none transition-all"
             >
               {screens.length === 0 && (
                 <option value="">
@@ -207,7 +207,7 @@ export function CaptureArea() {
         <div className="mt-3 space-y-2">
           <p className="text-xs text-slate-400">
             Click <strong className="text-slate-200">"Take Screenshot"</strong> or <strong className="text-slate-200">"Start Recording"</strong> to enter region selection mode.
-            Draw a rectangle, then press <kbd className="px-1 py-0.5 bg-slate-700 rounded text-slate-300 font-mono text-[10px]">Enter</kbd> or double-click to capture.
+            Draw a rectangle, then press <kbd className="px-1 py-0.5 bg-slate-700 rounded text-slate-600 dark:text-slate-300 font-mono text-[10px]">Enter</kbd> or double-click to capture.
           </p>
           {/* Screen picker: choose which monitor overlays the region selector */}
           {screens.length > 1 && (
@@ -217,7 +217,7 @@ export function CaptureArea() {
                 <button
                   onClick={fetchScreens}
                   disabled={loadingTargets}
-                  className="flex items-center gap-1 px-2 py-1 rounded text-xs text-slate-400 hover:text-slate-200 hover:bg-slate-800 transition-colors"
+                  className="flex items-center gap-1 px-2 py-1 rounded text-xs text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 hover:bg-slate-300 dark:hover:bg-slate-800 transition-colors"
                   title="Refresh screen list"
                 >
                   <MaterialSymbol icon="refresh" className={`text-sm ${loadingTargets ? 'animate-spin' : ''}`} />
@@ -231,7 +231,7 @@ export function CaptureArea() {
                     const screen = screens.find(s => s.id === e.target.value)
                     setSelectedScreen(screen || null)
                   }}
-                  className="w-full bg-slate-800/40 border border-slate-700/50 rounded-lg h-10 px-3 text-sm appearance-none focus:ring-2 focus:ring-primary/50 outline-none transition-all"
+                  className="w-full bg-white dark:bg-slate-800/40 border border-slate-300 dark:border-slate-700/50 rounded-lg h-10 px-3 text-sm appearance-none focus:ring-2 focus:ring-primary/50 outline-none transition-all"
                 >
                   {screens.map(s => (
                     <option key={s.id} value={s.id}>{s.name}</option>

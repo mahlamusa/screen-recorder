@@ -9,6 +9,7 @@ export function rawErrorMessage(err) {
     if (err.name === 'NotAllowedError') return 'Permission was denied'
     if (err.name === 'NotFoundError') return 'The requested device was not found'
     if (err.name === 'NotReadableError') return 'The device is already in use or could not be opened'
+    if (err.name === 'OverconstrainedError') return 'The requested device was not found'
   }
   return err.message || String(err)
 }
@@ -62,14 +63,14 @@ const RULES = [
     hint: 'Choose MP4 in Settings → Video Quality and AAC in Settings → Audio, or install a full ffmpeg build.',
   },
   {
-    test: /pulse|pa_context|No such entity|Connection refused.*audio|@DEFAULT_MONITOR@|audio source/i,
-    cause: 'An audio source could not be opened',
-    hint: 'Check Settings → Audio: pick a different microphone/system source, or turn off system audio or set the microphone to "No microphone" to record without it. Make sure PulseAudio or PipeWire is running.',
-  },
-  {
     test: /pactl/i,
     cause: 'PulseAudio tools (pactl) are missing or not responding',
     hint: 'Install them with "sudo apt install pulseaudio-utils" and make sure PulseAudio or PipeWire is running.',
+  },
+  {
+    test: /pulse|pa_context|No such entity|Connection refused.*audio|@DEFAULT_MONITOR@|audio source/i,
+    cause: 'An audio source could not be opened',
+    hint: 'Check Settings → Audio: pick a different microphone/system source, or turn off system audio or set the microphone to "No microphone" to record without it. Make sure PulseAudio or PipeWire is running.',
   },
   {
     test: /wmctrl/i,

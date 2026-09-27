@@ -73,15 +73,19 @@ function selectedTarget(app) {
   return null
 }
 
+// Height of the recording-controls pill plus its margin (see show_webcam_overlay)
+const CONTROLS_CLEARANCE = 120
+
 /** Rectangle for the webcam bubble inside the captured area (mirrors the preview). */
 function webcamRect(area, app) {
-  const width = Math.round(area.width * (app.webcamSize * 2) / 100)
+  const width = Math.round(area.width * app.webcamSize / 100)
   const height = Math.round(width * 3 / 4)
   const pad = Math.round(area.width * 0.02)
   const left = area.x + pad
   const right = area.x + area.width - width - pad
   const top = area.y + pad
-  const bottom = area.y + area.height - height - pad
+  // Leave room above the recording controls, which sit at the bottom of the screen
+  const bottom = area.y + area.height - height - Math.max(pad, CONTROLS_CLEARANCE)
   const pos = {
     tl: [left, top],
     tr: [right, top],
@@ -240,16 +244,17 @@ export async function beginRecording() {
     throw err
   }
 
-  // The controls pill is the only way back while the main window is hidden
+  if (app.webcamEnabled && area) await showWebcamBubble(area, app)
+
+  // The controls pill is the only way back while the main window is hidden;
+  // shown last so it stays above the webcam
   try {
     await invoke('show_webcam_overlay')
   } catch (err) {
     await restoreMainWindow()
     warnAboutError('The floating recording controls could not be shown', err,
-      'Recording is running. Use the Stop button in the main window, or the Start/Stop shortcut.')
+      'Recording is running. Use the Stop button in the main window, the tray icon, or the Start/Stop shortcut.')
   }
-
-  if (app.webcamEnabled && area) await showWebcamBubble(area, app)
 }
 
 /** Called when the countdown window finishes counting. */

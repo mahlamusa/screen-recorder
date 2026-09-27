@@ -24,7 +24,7 @@ export function Toaster() {
   if (toasts.length === 0) return null
 
   return (
-    <div className="fixed bottom-4 right-4 z-[100] flex flex-col gap-2 w-96 max-w-[calc(100vw-2rem)]" role="status" aria-live="polite">
+    <div className="fixed top-12 right-4 z-[100] flex flex-col gap-2 w-96 max-w-[calc(100vw-2rem)]" role="status" aria-live="polite">
       {toasts.map((t) => {
         const style = STYLES[t.type] || STYLES.info
         return (

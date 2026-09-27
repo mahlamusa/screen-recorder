@@ -9,6 +9,7 @@ const cases = [
   ['ffmpeg could not start recording:\n[h264_nvenc @ 0x1] Cannot load libcuda.so.1', /video encoder is not available/],
   ['ffmpeg could not start recording:\n[pulse @ 0x1] pa_context_connect() failed: Connection refused', /audio source could not be opened/],
   ['Could not create save folder /root/x: Permission denied (os error 13)', /permission to write/],
+  ['Could not list audio sources — is pactl installed? (No such file or directory (os error 2))', /pactl\) are missing/],
   ['Could not list windows — install wmctrl (No such file or directory (os error 2))', /wmctrl is not installed/],
   ['Failed to copy image to clipboard. Install xclip or wl-clipboard.', /clipboard/],
   ['The recorder is busy finishing the previous action — try again in a moment', /still finishing/],

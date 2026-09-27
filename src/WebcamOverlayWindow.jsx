@@ -81,13 +81,14 @@ function WebcamOverlayWindow() {
           </span>
         </div>
 
-        {/* Elapsed time, or the error when something failed */}
+        {/* Elapsed time, or the latest message. Fixed width so the buttons
+            never move under the pointer when a message appears or clears */}
         {message ? (
-          <span className={`text-[11px] font-semibold max-w-[140px] truncate ${{ blue: 'text-blue-300', yellow: 'text-yellow-300', red: 'text-red-400' }[tone]}`} data-tauri-drag-region>
+          <span className={`text-[11px] font-semibold w-[140px] truncate ${{ blue: 'text-blue-300', yellow: 'text-yellow-300', red: 'text-red-400' }[tone]}`} data-tauri-drag-region>
             {message.message}
           </span>
         ) : (
-          <span className="text-white/60 text-[11px] font-mono tabular-nums" data-tauri-drag-region>
+          <span className="text-white/60 text-[11px] font-mono tabular-nums w-[140px]" data-tauri-drag-region>
             {formatDuration(elapsed)}
           </span>
         )}

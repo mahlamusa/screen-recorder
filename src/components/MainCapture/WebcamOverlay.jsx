@@ -3,7 +3,7 @@ import { useAppStore } from '../../store/appStore'
 import { MaterialSymbol } from '../ui/MaterialSymbol'
 import { Toggle } from '../ui/Toggle'
 import { webcamShapeClass, webcamBorder } from '../../utils/webcamStyle'
-import { explainErrorShort } from '../../utils/errors'
+import { explainError } from '../../utils/errors'
 
 export function WebcamOverlay() {
   const videoRef = useRef(null)
@@ -56,7 +56,7 @@ export function WebcamOverlay() {
       .catch((err) => {
         console.error('Error accessing webcam:', err)
         if (!cancelled) {
-          setCameraError(explainErrorShort(err))
+          setCameraError(explainError(err).detail.split('\n')[0])
         }
       })
 
@@ -126,7 +126,7 @@ export function WebcamOverlay() {
             className={`absolute bg-slate-800 overflow-hidden shadow-lg ${webcamShapeClass(webcamShape)}`}
             style={{
               ...getPositionStyle(),
-              width: `${webcamSize * 2}%`,
+              width: `${webcamSize}%`,
               aspectRatio: '4/3',
               border: webcamBorder(webcamBorderColor, webcamBorderOpacity),
             }}
@@ -164,7 +164,7 @@ export function WebcamOverlay() {
                   className={`flex-1 size-9 rounded-md border flex items-center justify-center transition-colors ${
                     webcamShape === shape.id
                       ? 'bg-primary border-primary/50 shadow-lg shadow-primary/20'
-                      : 'bg-slate-800 border-slate-700 hover:bg-primary/20'
+                      : 'bg-slate-200 border-slate-300 dark:bg-slate-800 dark:border-slate-700 hover:bg-primary/20'
                   }`}
                 >
                   <MaterialSymbol
@@ -222,7 +222,7 @@ export function WebcamOverlay() {
                   className={`size-9 rounded-md border flex items-center justify-center transition-colors ${
                     webcamPosition === pos.id
                       ? 'bg-primary border-primary/50 shadow-lg shadow-primary/20'
-                      : 'bg-slate-800 border-slate-700 hover:bg-primary/20'
+                      : 'bg-slate-200 border-slate-300 dark:bg-slate-800 dark:border-slate-700 hover:bg-primary/20'
                   }`}
                 >
                   <MaterialSymbol

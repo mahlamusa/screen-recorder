@@ -1,5 +1,9 @@
 @import "tailwindcss";
 
+/* dark: follows the .dark class set by the theme toggle (Tailwind v4 defaults
+   to the OS preference, which made the toggle do nothing) */
+@custom-variant dark (&:where(.dark, .dark *));
+
 @theme {
   --color-primary: #110df2;
   --color-background-light: #f6f5f8;
