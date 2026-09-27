@@ -22,6 +22,11 @@ const RULES = [
     hint: 'This usually means a microphone, camera or audio device was disconnected, the audio server restarted, or the disk filled up. Reconnect the device (or pick another in Settings → Audio) and record again.',
   },
   {
+    test: /stopped automatically because the disk is almost full/i,
+    cause: 'The disk was about to fill up, so the recording was stopped early to keep the file playable',
+    hint: 'Free up space, or choose a save location on a drive with more room in Settings → Storage.',
+  },
+  {
     test: /could not run ffmpeg|ffmpeg is installed|No such file or directory \(os error 2\).*ffmpeg/i,
     cause: 'ffmpeg is not installed',
     hint: 'Install it with "sudo apt install ffmpeg" (or your distribution\'s package manager), then try again.',

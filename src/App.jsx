@@ -6,7 +6,7 @@ import { MainCapture } from './components/MainCapture'
 import { CountdownOverlay } from './components/CountdownOverlay'
 import { Settings } from './components/Settings'
 import { ensureDefaultDirectories } from './utils/fs'
-import { notifyError } from './utils/notify'
+import { notifyError, notifyWarning } from './utils/notify'
 import { finishRecording, onCountdownFinished, startRecordingFlow } from './utils/captureActions'
 import { useSettingsLoader } from './hooks/useSettingsLoader'
 import { useGlobalShortcuts } from './hooks/useGlobalShortcuts'
@@ -30,6 +30,11 @@ function App() {
   // All post-recording work (saving, prompts, errors) happens here, once.
   useTauriEvent('recording_started', () => { setRecording(true); setPaused(false) })
   useTauriEvent('recording_stopped', finishRecording)
+  useTauriEvent('recording_disk_low', (freeMB) => notifyWarning(
+    `Low disk space — ${freeMB} MB left`,
+    'The recording continues, but will be stopped and saved automatically before the disk is full.',
+    'Stop soon, or free up space on the drive holding your save location.'
+  ))
   useTauriEvent('recording_paused', () => setPaused(true))
   useTauriEvent('recording_resumed', () => setPaused(false))
   // The region selector hands back the area to record

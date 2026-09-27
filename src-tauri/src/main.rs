@@ -860,25 +860,24 @@ async fn spawn_segment(session: &CaptureSession, path: &Path) -> Result<std::pro
 /// Ask ffmpeg to finish its file (SIGTERM → trailer written) and wait up to
 /// 15 s. Returns whether it exited cleanly.
 async fn finish_segment(child: std::process::Child) -> bool {
+    blocking(move || Ok(finish_segment_blocking(child))).await.unwrap_or(false)
+}
+
+fn finish_segment_blocking(mut child: std::process::Child) -> bool {
     let _ = send_signal(child.id(), libc::SIGTERM);
-    blocking(move || {
-        let mut child = child;
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            match child.try_wait() {
-                // ffmpeg exits with 255 when interrupted by a signal
-                Ok(Some(status)) => return Ok(status.success() || status.code() == Some(255)),
-                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Ok(false);
-                }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        match child.try_wait() {
+            // ffmpeg exits with 255 when interrupted by a signal
+            Ok(Some(status)) => return status.success() || status.code() == Some(255),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
             }
         }
-    })
-    .await
-    .unwrap_or(false)
+    }
 }
 
 /// Join the recorded segments into the final file and remove them.
@@ -1057,37 +1056,111 @@ fn take_if_crashed(state: &mut RecordingState) -> Option<(RecordingState, std::p
     Some((taken, status))
 }
 
-/// Watch a recording for ffmpeg exiting on its own (device unplugged, audio
-/// server gone, X error...). When that happens, save what was captured and
-/// report it instead of showing "Recording" indefinitely.
-fn spawn_watchdog(app: AppHandle, session_id: u64) {
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(1));
-        let state = app.state::<Mutex<RecordingState>>();
-        let Ok(mut guard) = state.lock() else { return };
-        if guard.session_id != session_id || !guard.is_recording() {
-            return; // stopped normally, or a different recording
-        }
-        let Some((taken, status)) = take_if_crashed(&mut guard) else { continue };
-        drop(guard);
-        let detail = read_ffmpeg_log_tail();
+/// Stop recording automatically below this much free space, so ffmpeg can
+/// still write the file's index. A file cut off by a full disk (e.g. an MP4
+/// without its moov atom) is unplayable in its entirety.
+const DISK_STOP_BYTES: u64 = 150 * 1024 * 1024;
 
-        let reason = if detail.is_empty() {
-            format!("ffmpeg exited unexpectedly ({})", status)
-        } else {
-            detail
-        };
-        let error = match join_segments(&taken.segments, &taken.output_path) {
-            Ok(()) => format!(
-                "The recording stopped unexpectedly: {}\nEverything captured until then was saved to {}",
-                reason, taken.output_path
-            ),
-            Err(e) => format!("The recording stopped unexpectedly: {}\n{}", reason, e),
-        };
-        end_transition(&state);
-        let _ = app.emit("recording_stopped", RecordingResult::new(taken.output_path, Some(error)));
-        return;
+#[derive(Debug, PartialEq)]
+enum DiskAction {
+    Ok,
+    Warn,
+    Stop,
+}
+
+fn disk_action(available: u64, warn_threshold: u64) -> DiskAction {
+    if available < DISK_STOP_BYTES {
+        DiskAction::Stop
+    } else if available < warn_threshold {
+        DiskAction::Warn
+    } else {
+        DiskAction::Ok
+    }
+}
+
+fn mb(bytes: u64) -> u64 {
+    bytes / 1024 / 1024
+}
+
+/// Watch a recording (every second) for ffmpeg exiting on its own — device
+/// unplugged, audio server gone, X error — and (every 5 s) for the disk
+/// filling up. Either way, save what was captured and say why it stopped,
+/// instead of showing "Recording" indefinitely or losing the file.
+fn spawn_watchdog(app: AppHandle, session_id: u64) {
+    std::thread::spawn(move || {
+        let mut tick: u64 = 0;
+        let mut warned = false;
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            tick += 1;
+            let state = app.state::<Mutex<RecordingState>>();
+            let Ok(mut guard) = state.lock() else { return };
+            if guard.session_id != session_id || !guard.is_recording() {
+                return; // stopped normally, or a different recording
+            }
+
+            if let Some((taken, status)) = take_if_crashed(&mut guard) {
+                drop(guard);
+                let detail = read_ffmpeg_log_tail();
+                let reason = if detail.is_empty() {
+                    format!("ffmpeg exited unexpectedly ({})", status)
+                } else {
+                    detail
+                };
+                finish_interrupted(&app, taken, format!("The recording stopped unexpectedly: {}", reason));
+                return;
+            }
+
+            // Disk check every 5 s (skipped while paused or mid-transition)
+            if tick % 5 != 0 || guard.busy || guard.process.is_none() {
+                continue;
+            }
+            let dir = Path::new(&guard.output_path)
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let warn_at = guard
+                .session
+                .as_ref()
+                .map(|s| s.settings.storage.disk_warning_mb as u64 * 1024 * 1024)
+                .unwrap_or(0);
+            let Ok(space) = disk_space(&dir) else { continue };
+            match disk_action(space.available_bytes, warn_at) {
+                DiskAction::Ok => {}
+                DiskAction::Warn => {
+                    if !warned {
+                        warned = true;
+                        let _ = app.emit("recording_disk_low", mb(space.available_bytes));
+                    }
+                }
+                DiskAction::Stop => {
+                    let mut taken = std::mem::take(&mut *guard);
+                    guard.busy = true;
+                    guard.stopping = true;
+                    drop(guard);
+                    if let Some(child) = taken.process.take() {
+                        finish_segment_blocking(child);
+                    }
+                    let reason = format!(
+                        "The recording was stopped automatically because the disk is almost full (only {} MB free).",
+                        mb(space.available_bytes)
+                    );
+                    finish_interrupted(&app, taken, reason);
+                    return;
+                }
+            }
+        }
     });
+}
+
+/// Save the parts of a recording that ended abnormally and report `reason`.
+fn finish_interrupted(app: &AppHandle, taken: RecordingState, reason: String) {
+    let error = match join_segments(&taken.segments, &taken.output_path) {
+        Ok(()) => format!("{}\nEverything captured until then was saved to {}", reason, taken.output_path),
+        Err(e) => format!("{}\n{}", reason, e),
+    };
+    end_transition(&app.state::<Mutex<RecordingState>>());
+    let _ = app.emit("recording_stopped", RecordingResult::new(taken.output_path, Some(error)));
 }
 
 /// Pause by finishing the current segment; nothing is captured until resume.
@@ -1310,7 +1383,11 @@ fn save_settings(app: AppHandle, settings: Settings) -> Result<String, String> {
 /// Free/total space of the filesystem holding `path` (which may not exist yet).
 #[tauri::command]
 async fn get_disk_space(path: String) -> Result<DiskSpaceInfo, String> {
-    let mut p = expand_home(&path);
+    disk_space(&path)
+}
+
+fn disk_space(path: &str) -> Result<DiskSpaceInfo, String> {
+    let mut p = expand_home(path);
     while !p.exists() {
         match p.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => p = parent.to_path_buf(),
@@ -1733,6 +1810,16 @@ mod tests {
         busy.busy = true;
         std::thread::sleep(Duration::from_millis(200));
         assert!(take_if_crashed(&mut busy).is_none());
+    }
+
+    #[test]
+    fn disk_guard_warns_then_stops_before_the_disk_is_full() {
+        let mb = 1024 * 1024;
+        assert_eq!(disk_action(10_000 * mb, 500 * mb), DiskAction::Ok);
+        assert_eq!(disk_action(400 * mb, 500 * mb), DiskAction::Warn);
+        assert_eq!(disk_action(100 * mb, 500 * mb), DiskAction::Stop);
+        // A warning threshold below the stop floor still stops at the floor
+        assert_eq!(disk_action(100 * mb, 50 * mb), DiskAction::Stop);
     }
 
     #[test]
