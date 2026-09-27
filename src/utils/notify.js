@@ -1,6 +1,6 @@
 import { emit } from '@tauri-apps/api/event'
 import { useToastStore } from '../store/toastStore'
-import { explainError, rawErrorMessage } from './errors'
+import { explainError } from './errors'
 
 // Every window loads the same bundle; the ?window= param tells them apart.
 export const windowLabel = new URLSearchParams(window.location.search).get('window') || 'main'
@@ -10,8 +10,6 @@ export const NOTIFICATION_EVENT = 'app_notification'
 // window is hidden (recording controls, screenshot editor) can show it.
 export const NOTIFICATION_MIRROR_EVENT = 'app_notification_shown'
 
-/** Turn anything thrown by invoke()/plugins into a readable string. */
-export const errorMessage = rawErrorMessage
 
 /**
  * Show a toast in the main window. Secondary windows (overlays, editor,

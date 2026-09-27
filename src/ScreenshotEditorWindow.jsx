@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
-import { listen } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
 import { ask } from '@tauri-apps/plugin-dialog'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { MaterialSymbol } from './components/ui/MaterialSymbol'
 import { buildOutputPath } from './utils/fs'
 import { notifyError, NOTIFICATION_MIRROR_EVENT } from './utils/notify'
+import { hideWindow, restoreMainWindow } from './utils/windows'
+import { useTauriEvent } from './hooks/useTauriEvent'
 import { explainErrorShort } from './utils/errors'
 
 // ── Tool definitions ──────────────────────────────────────────────────────────
@@ -457,12 +458,12 @@ function ScreenshotEditorWindow() {
       if (!confirmed) return
     }
     try {
-      await invoke('hide_screenshot_editor')
+      await hideWindow('screenshot-editor')
     } catch (err) {
       showStatus(`Could not close the editor: ${explainErrorShort(err)}`, true)
       return
     }
-    await invoke('show_main_window').catch((err) => notifyError("Couldn't bring back the main window", err, 'Click the app in your taskbar or use the Show/Hide shortcut.'))
+    await restoreMainWindow()
   }, [hasAnnotations, showStatus])
 
   // ── Keyboard shortcuts ────────────────────────────────────────────────────
@@ -489,39 +490,17 @@ function ScreenshotEditorWindow() {
   }, [handleUndo, handleRedo, handleSave, handleCopy, handleDiscard])
 
   // The main window is hidden while the editor is open — surface its problems here
-  useEffect(() => {
-    const unlistenPromise = listen(NOTIFICATION_MIRROR_EVENT, ({ payload }) => {
-      if (payload.type === 'error' || payload.type === 'warning') {
-        showStatus([payload.message, payload.hint].filter(Boolean).join(' — '), true)
-      }
-    })
-    return () => { unlistenPromise.then((fn) => fn()).catch(() => {}) }
-  }, [showStatus])
-
-  // ── Listen for editor open event ──────────────────────────────────────────
-
-  useEffect(() => {
-    // Store the promise so cleanup always removes the listener even if the
-    // component unmounts before the promise resolves (fixes a race under StrictMode)
-    const unlistenPromise = listen('screenshot_editor_opened', () => {
-      const path = localStorage.getItem('linuxCapture_editorImagePath')
-      setImagePath(path)
-      loadImage(path)
-    })
-
-    return () => {
-      unlistenPromise.then((fn) => fn()).catch(() => {})
+  useTauriEvent(NOTIFICATION_MIRROR_EVENT, (payload) => {
+    if (payload.type === 'error' || payload.type === 'warning') {
+      showStatus([payload.message, payload.hint].filter(Boolean).join(' — '), true)
     }
-  }, [loadImage])
+  })
 
-  // Also load on initial mount in case we missed the event
-  useEffect(() => {
-    const path = localStorage.getItem('linuxCapture_editorImagePath')
-    if (path) {
-      setImagePath(path)
-      loadImage(path)
-    }
-  }, [loadImage])
+  // Load the screenshot handed over when the editor is opened
+  useTauriEvent('screenshot_editor_opened', (path) => {
+    setImagePath(path)
+    loadImage(path)
+  })
 
   // ── Cursor style ──────────────────────────────────────────────────────────
 

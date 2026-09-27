@@ -1,168 +1,35 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useAppStore } from '../store/appStore'
 import { useSettingsStore, countdownSeconds } from '../store/settingsStore'
-import { MaterialSymbol } from './ui/MaterialSymbol'
-import { motion, AnimatePresence } from 'framer-motion'
+import { CountdownView, useCountdown } from './CountdownView'
 import { beginRecording } from '../utils/captureActions'
-import { explainError } from '../utils/errors'
+import { notifyError } from '../utils/notify'
 
 // In-app fallback used when the separate countdown window can't be shown.
 export function CountdownOverlay() {
   const setActiveView = useAppStore((s) => s.setActiveView)
   const setCountdownActive = useAppStore((s) => s.setCountdownActive)
-  const settings = useSettingsStore((state) => state.settings)
-  const [currentNumber, setCurrentNumber] = useState(() => countdownSeconds(settings) || 3)
-  const [error, setError] = useState(null)
+  const [seconds] = useState(() => countdownSeconds(useSettingsStore.getState().settings) || 3)
   const [isStarting, setIsStarting] = useState(false)
-  const doneRef = useRef(false)
-
-  const startRecording = async () => {
-    if (doneRef.current) return
-    doneRef.current = true
-    setIsStarting(true)
-    try {
-      await beginRecording()
-      setActiveView('main')
-    } catch (err) {
-      console.error('Failed to start recording:', err)
-      setError(explainError(err))
-    } finally {
-      setIsStarting(false)
-    }
-  }
 
   useEffect(() => {
     setCountdownActive(true)
     return () => setCountdownActive(false)
   }, [setCountdownActive])
 
-  useEffect(() => {
-    const timer = setInterval(() => {
-      setCurrentNumber((prev) => {
-        if (prev <= 1) {
-          clearInterval(timer)
-          startRecording()
-          return 0
-        }
-        return prev - 1
-      })
-    }, 1000)
-
-    return () => clearInterval(timer)
-  }, [])
-
   const handleCancel = () => {
-    if (isStarting) return
-    doneRef.current = true
-    setActiveView('main')
+    if (!isStarting) setActiveView('main')
   }
 
-  const cancelRef = useRef(handleCancel)
-  cancelRef.current = handleCancel
-  useEffect(() => {
-    const onKeyDown = (e) => { if (e.key === 'Escape') cancelRef.current() }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [])
+  const number = useCountdown(seconds, 0, async () => {
+    setIsStarting(true)
+    try {
+      await beginRecording()
+    } catch (err) {
+      notifyError("Couldn't start the recording", err)
+    }
+    setActiveView('main')
+  }, handleCancel)
 
-  return (
-    <div className="fixed inset-0 z-50 flex flex-col items-center justify-between bg-background-dark/80 backdrop-blur-md">
-      {/* Background dimmed desktop */}
-      <div className="absolute inset-0 opacity-20">
-        <div className="grid grid-cols-4 gap-6 p-12">
-          {[1,2,3,4,5,6].map((i) => (
-            <div key={i} className="aspect-video bg-slate-800 rounded-xl border border-slate-700" />
-          ))}
-        </div>
-      </div>
-
-      {/* Top Bar */}
-      <header className="relative z-10 w-full flex items-center justify-between px-8 py-4 bg-background-dark/40 border-b border-slate-800/50 backdrop-blur-sm">
-        <div className="flex items-center gap-3">
-          <div className="size-8 bg-primary rounded-lg flex items-center justify-center text-white">
-            <MaterialSymbol icon="videocam" className="text-xl" />
-          </div>
-          <h2 className="text-slate-100 text-lg font-bold leading-tight tracking-tight">Screen Recorder</h2>
-        </div>
-        <div className="flex items-center gap-3">
-          <div className="flex items-center gap-2 px-3 py-1.5 bg-slate-800/50 rounded-lg border border-slate-700/50">
-            <MaterialSymbol icon="fiber_manual_record" className="text-sm text-red-500" />
-            <span className="text-xs font-medium text-slate-300 uppercase tracking-widest">Ready</span>
-          </div>
-        </div>
-      </header>
-
-      {/* Main Countdown or Error */}
-      <main className="relative z-10 flex flex-col items-center justify-center flex-grow">
-        {error ? (
-          <div className="flex flex-col items-center gap-6 max-w-md text-center px-8">
-            <MaterialSymbol icon="error" className="text-6xl text-red-400" />
-            <p className="text-slate-200 text-lg font-semibold">Couldn't start the recording</p>
-            <p className="text-slate-400 text-sm whitespace-pre-wrap">{error.detail}</p>
-            <p className="text-slate-200 text-sm flex items-start gap-2 text-left">
-              <MaterialSymbol icon="lightbulb" className="text-lg text-yellow-400" />
-              <span>{error.hint}</span>
-            </p>
-            <button
-              onClick={handleCancel}
-              className="px-8 py-3 bg-primary text-white font-bold rounded-xl"
-            >
-              Go Back
-            </button>
-          </div>
-        ) : isStarting ? (
-          <div className="flex flex-col items-center gap-4">
-            <MaterialSymbol icon="progress_activity" className="text-6xl text-white animate-spin" />
-            <p className="text-slate-200 text-lg font-semibold">Starting recording…</p>
-          </div>
-        ) : (
-          <div className="relative flex items-center justify-center">
-            <div className="absolute size-96 rounded-full bg-primary/20 blur-3xl opacity-50" />
-            <AnimatePresence mode="wait">
-              <motion.div
-                key={currentNumber}
-                initial={{ scale: 0.5, opacity: 0 }}
-                animate={{ scale: 1, opacity: 1 }}
-                exit={{ scale: 1.5, opacity: 0 }}
-                transition={{ duration: 0.5 }}
-                className="relative"
-              >
-                <span className="text-[240px] font-black text-white leading-none tracking-tighter drop-shadow-[0_0_40px_rgba(17,13,242,0.4)]">
-                  {currentNumber}
-                </span>
-                <div className="absolute -inset-8 border-4 border-primary/30 rounded-full" />
-                <div className="absolute -inset-16 border-2 border-primary/10 rounded-full" />
-              </motion.div>
-            </AnimatePresence>
-          </div>
-        )}
-        {!error && !isStarting && (
-          <p className="mt-8 text-slate-400 text-lg font-medium tracking-wide uppercase">Recording will start in...</p>
-        )}
-      </main>
-
-      {/* Footer / Cancel */}
-      {!error && (
-        <footer className="relative z-10 w-full flex justify-center pb-16">
-          <div className="flex flex-col items-center gap-6">
-            <button
-              onClick={handleCancel}
-              className="group flex items-center gap-3 px-8 py-4 bg-slate-800/80 hover:bg-red-500/10 border border-slate-700 hover:border-red-500/50 rounded-xl transition-all duration-300"
-            >
-              <MaterialSymbol icon="close" className="text-slate-400 group-hover:text-red-500 transition-colors" />
-              <span className="text-slate-100 font-bold text-lg tracking-wide group-hover:text-red-500 transition-colors">
-                Cancel Recording
-              </span>
-            </button>
-            <div className="flex gap-4 text-slate-500 text-sm">
-              <div className="flex items-center gap-1.5">
-                <MaterialSymbol icon="keyboard" className="text-base" />
-                <span>Press <kbd className="px-1.5 py-0.5 bg-slate-800 rounded text-slate-300 font-mono">ESC</kbd> to cancel</span>
-              </div>
-            </div>
-          </div>
-        </footer>
-      )}
-    </div>
-  )
+  return <CountdownView number={number} isStarting={isStarting} onCancel={handleCancel} />
 }

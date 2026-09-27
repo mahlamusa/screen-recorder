@@ -1,5 +1,6 @@
 import { useSettingsStore } from '../../store/settingsStore'
 import { MaterialSymbol } from '../ui/MaterialSymbol'
+import { Toggle } from '../ui/Toggle'
 import { SettingsFooter } from './SettingsFooter'
 
 export function VideoQuality() {
@@ -152,14 +153,7 @@ export function VideoQuality() {
               </p>
             </div>
           </div>
-          <button
-            onClick={() => updateVideo('smartOptimize', !settings.video.smartOptimize)}
-            role="switch"
-            aria-checked={settings.video.smartOptimize}
-            className={`relative w-14 h-8 flex-shrink-0 rounded-full transition-colors ${settings.video.smartOptimize ? 'bg-primary' : 'bg-slate-400'}`}
-          >
-            <span className={`absolute top-1 w-6 h-6 bg-white rounded-full shadow-md transition-transform ${settings.video.smartOptimize ? 'translate-x-7' : 'translate-x-1'}`} />
-          </button>
+          <Toggle checked={settings.video.smartOptimize} onChange={(on) => updateVideo('smartOptimize', on)} />
         </div>
       </div>
 

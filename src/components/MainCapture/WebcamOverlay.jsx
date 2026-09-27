@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect } from 'react'
 import { useAppStore } from '../../store/appStore'
 import { MaterialSymbol } from '../ui/MaterialSymbol'
+import { Toggle } from '../ui/Toggle'
 import { webcamShapeClass, webcamBorder } from '../../utils/webcamStyle'
 import { explainErrorShort } from '../../utils/errors'
 
@@ -103,15 +104,12 @@ export function WebcamOverlay() {
     <section className="space-y-4">
       <div className="flex items-center justify-between">
         <h3 className="text-xs font-semibold text-slate-400 uppercase tracking-widest">Webcam Overlay</h3>
-        <button
-          onClick={toggleWebcamEnabled}
-          role="switch"
-          aria-checked={webcamEnabled}
+        <Toggle
+          size="sm"
+          checked={webcamEnabled}
+          onChange={toggleWebcamEnabled}
           title={webcamEnabled ? 'Webcam is shown in recordings — click to turn off' : 'Webcam is off — click to show it in recordings'}
-          className={`relative w-10 h-6 rounded-full transition-colors ${webcamEnabled ? 'bg-primary' : 'bg-slate-600'}`}
-        >
-          <span className={`absolute top-1 w-4 h-4 bg-white rounded-full shadow transition-transform ${webcamEnabled ? 'translate-x-5' : 'translate-x-1'}`} />
-        </button>
+        />
       </div>
 
       {/* Preview Container */}

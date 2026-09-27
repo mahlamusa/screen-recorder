@@ -9,7 +9,7 @@ export function webcamShapeClass(shape) {
   }
 }
 
-export function hexToRgba(hex, alpha) {
+function hexToRgba(hex, alpha) {
   const h = hex.replace('#', '')
   const r = parseInt(h.slice(0, 2), 16)
   const g = parseInt(h.slice(2, 4), 16)

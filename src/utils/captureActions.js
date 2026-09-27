@@ -1,32 +1,22 @@
 // Capture actions shared by the main window UI, global shortcuts and the
 // overlay windows. Every action reports failures to the user via notify().
+// Recording is only ever started and finished from the main window; other
+// windows ask it to via events.
 import { invoke } from '@tauri-apps/api/core'
 import { emit } from '@tauri-apps/api/event'
 import { save as saveDialog } from '@tauri-apps/plugin-dialog'
 import { useAppStore } from '../store/appStore'
-import { countdownSeconds } from '../store/settingsStore'
+import { countdownSeconds, useSettingsStore } from '../store/settingsStore'
 import { buildOutputPath, currentSettings } from './fs'
-import { notifyError, notifyInfo, notifySuccess, notifyWarning, warnAboutError, windowLabel } from './notify'
+import { notifyError, notifyInfo, notifySuccess, notifyWarning, warnAboutError } from './notify'
+import { rawErrorMessage } from './errors'
+import { hideWindow, restoreMainWindow } from './windows'
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
-// Keys shared with the countdown / region-selector windows via localStorage
-export const STORAGE_KEYS = {
-  captureTarget: 'linuxCapture_captureTarget',
-  countdownSeconds: 'linuxCapture_countdownSeconds',
-  recordingStartedAt: 'linuxCapture_recordingStartedAt',
-  regionPurpose: 'linuxCapture_regionPurpose',
-  regionScreenX: 'linuxCapture_regionScreenX',
-  regionScreenY: 'linuxCapture_regionScreenY',
-  editorImagePath: 'linuxCapture_editorImagePath',
-}
-
 let busy = false // guards against double-clicks / repeated shortcuts
-
-async function currentAppState() {
-  if (windowLabel !== 'main') await useAppStore.persist.rehydrate()
-  return useAppStore.getState()
-}
+// What the current/next recording captures: { region, area } (main window only)
+let captureTarget = null
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
@@ -67,24 +57,20 @@ async function fullScreenArea() {
 }
 
 /**
- * Work out what to record from the selected capture mode.
- * Returns { region, area } where region is null for "whole X screen"
- * and area is always the on-screen rectangle being captured.
+ * The rectangle for the selected window/screen mode, or null for the whole
+ * X screen. Throws a user-facing error when the mode needs a selection.
  */
-async function resolveRecordingTarget(app, regionOverride) {
-  if (regionOverride) return { region: regionOverride, area: regionOverride }
-  const { captureMode, selectedWindow, selectedScreen } = app
+function selectedTarget(app) {
   const pick = (t) => ({ x: t.x, y: t.y, width: t.width, height: t.height })
-
-  if (captureMode === 'window') {
-    if (!selectedWindow) throw new Error('No window selected. Pick a window under Capture Area (requires wmctrl) or choose another mode.')
-    return { region: pick(selectedWindow), area: pick(selectedWindow) }
+  if (app.captureMode === 'window') {
+    if (!app.selectedWindow) throw new Error('No window selected. Pick a window under Capture Area (requires wmctrl) or choose another mode.')
+    return pick(app.selectedWindow)
   }
-  if (captureMode === 'screen') {
-    if (!selectedScreen) throw new Error('No screen selected. Pick a screen under Capture Area (requires xrandr) or choose "All Screens".')
-    return { region: pick(selectedScreen), area: pick(selectedScreen) }
+  if (app.captureMode === 'screen') {
+    if (!app.selectedScreen) throw new Error('No screen selected. Pick a screen under Capture Area (requires xrandr) or choose "All Screens".')
+    return pick(app.selectedScreen)
   }
-  return { region: null, area: await fullScreenArea() }
+  return null
 }
 
 /** Rectangle for the webcam bubble inside the captured area (mirrors the preview). */
@@ -123,41 +109,28 @@ export async function takeScreenshot() {
   try {
     const settings = await currentSettings()
     checkDiskSpace(settings)
+
     if (app.captureMode === 'region') {
       await openRegionSelector(app, 'screenshot')
       return
     }
 
+    const target = selectedTarget(app)
     const drawMouse = settings.recording.showCursor !== 'Hidden'
-    const target = app.captureMode === 'window' ? app.selectedWindow
-      : app.captureMode === 'screen' ? app.selectedScreen
-      : null
-    if (app.captureMode === 'window' && !target) {
-      throw new Error('No window selected. Pick a window under Capture Area (requires wmctrl) or choose another mode.')
-    }
-    if (app.captureMode === 'screen' && !target) {
-      throw new Error('No screen selected. Pick a screen under Capture Area (requires xrandr) or choose "All Screens".')
-    }
-
     const filePath = await buildOutputPath('png', settings)
-    await invoke('hide_main_window')
+    await hideWindow('main')
     await delay(300) // let the window disappear before grabbing the screen
 
     if (target) {
-      await invoke('take_screenshot_region', {
-        x: target.x, y: target.y, width: target.width, height: target.height,
-        outputPath: filePath, drawMouse,
-      })
+      await invoke('take_screenshot_region', { ...target, outputPath: filePath, drawMouse })
     } else {
       await invoke('take_screenshot', { outputPath: filePath, drawMouse })
     }
 
-    // Hand the captured image to the annotation editor
-    localStorage.setItem(STORAGE_KEYS.editorImagePath, filePath)
     notifySuccess('Screenshot saved', filePath)
-    await invoke('show_screenshot_editor')
+    await invoke('show_screenshot_editor', { path: filePath })
   } catch (err) {
-    await invoke('show_main_window').catch(() => {})
+    await restoreMainWindow()
     notifyError("Couldn't take the screenshot", err)
   } finally {
     busy = false
@@ -167,25 +140,17 @@ export async function takeScreenshot() {
 /** Open the interactive region selector for a screenshot or a recording. */
 async function openRegionSelector(app, purpose) {
   const screen = app.selectedScreen
-  localStorage.setItem(STORAGE_KEYS.regionPurpose, purpose)
-  // The selector translates window-relative pointer coords into absolute
-  // x11grab coordinates using the chosen monitor's origin.
-  if (screen) {
-    localStorage.setItem(STORAGE_KEYS.regionScreenX, String(screen.x))
-    localStorage.setItem(STORAGE_KEYS.regionScreenY, String(screen.y))
-  } else {
-    localStorage.removeItem(STORAGE_KEYS.regionScreenX)
-    localStorage.removeItem(STORAGE_KEYS.regionScreenY)
-  }
   try {
-    await invoke('hide_main_window')
+    await hideWindow('main')
     await delay(300)
+    // The selector gets the monitor origin back in its open event, to turn
+    // window-relative pointer coords into absolute x11grab coordinates.
     await invoke('show_region_selector', screen ? {
-      screenX: screen.x, screenY: screen.y, screenWidth: screen.width, screenHeight: screen.height,
-    } : {})
+      purpose, screenX: screen.x, screenY: screen.y, screenWidth: screen.width, screenHeight: screen.height,
+    } : { purpose })
   } catch (err) {
-    await invoke('show_main_window').catch(() => {})
-    throw new Error(`The region selector could not be opened: ${err?.message || err}`)
+    await restoreMainWindow()
+    throw new Error(`The region selector could not be opened: ${rawErrorMessage(err)}`)
   }
 }
 
@@ -213,19 +178,19 @@ export async function startRecordingFlow(regionOverride = null) {
       return // the selector calls back with the chosen region
     }
 
-    const settings = await currentSettings()
-    const { region, area } = await resolveRecordingTarget(app, regionOverride)
-    localStorage.setItem(STORAGE_KEYS.captureTarget, JSON.stringify({ region, area }))
-    await checkDiskSpace(settings)
+    const settings = useSettingsStore.getState().settings
+    const region = regionOverride || selectedTarget(app)
+    captureTarget = { region, area: region || await fullScreenArea() }
+    checkDiskSpace(settings)
 
-    const secs = countdownSeconds(settings)
-    if (secs > 0) {
-      localStorage.setItem(STORAGE_KEYS.countdownSeconds, String(secs))
+    const seconds = countdownSeconds(settings)
+    if (seconds > 0) {
       try {
-        await invoke('show_countdown_window')
+        // The countdown window emits countdown_finished → beginRecording()
+        await invoke('show_countdown_window', { seconds })
       } catch (err) {
         console.error('Countdown window unavailable, using in-app countdown:', err)
-        await invoke('show_main_window').catch(() => {})
+        await restoreMainWindow()
         useAppStore.getState().setActiveView('countdown')
       }
       return
@@ -233,7 +198,7 @@ export async function startRecordingFlow(regionOverride = null) {
 
     await beginRecording()
   } catch (err) {
-    await invoke('show_main_window').catch(() => {})
+    await restoreMainWindow()
     notifyError("Couldn't start the recording", err)
   } finally {
     busy = false
@@ -241,24 +206,24 @@ export async function startRecordingFlow(regionOverride = null) {
 }
 
 /**
- * Actually start ffmpeg and swap the UI to recording mode. Called from the
- * main window (no countdown) or the countdown windows. Throws on failure so
- * the caller can show the error in place.
+ * Actually start ffmpeg and swap the UI to recording mode (main window).
+ * Throws on failure, after bringing the main window back.
  */
 export async function beginRecording() {
-  const settings = await currentSettings()
-  const app = await currentAppState()
-  const { region, area } = JSON.parse(localStorage.getItem(STORAGE_KEYS.captureTarget) || '{}')
+  const settings = useSettingsStore.getState().settings
+  const app = useAppStore.getState()
+  const { region, area } = captureTarget || { region: null, area: await fullScreenArea() }
 
   const outputPath = await buildOutputPath(settings.video.format, settings)
 
   // Get our own windows off screen before ffmpeg starts grabbing it
-  await invoke('hide_countdown_window').catch(() => {})
-  await invoke('hide_main_window').catch((err) => warnAboutError('The main window could not be hidden, so it may appear in the recording', err,
-    'Minimize the window manually, or use a Window/Region capture that excludes it.'))
+  await Promise.all([
+    hideWindow('countdown-overlay').catch(() => {}),
+    hideWindow('main').catch((err) => warnAboutError('The main window could not be hidden, so it may appear in the recording', err,
+      'Minimize the window manually, or use a Window/Region capture that excludes it.')),
+  ])
   await delay(200)
 
-  localStorage.setItem(STORAGE_KEYS.recordingStartedAt, String(Date.now()))
   try {
     await invoke('start_recording', {
       config: {
@@ -271,8 +236,7 @@ export async function beginRecording() {
       settings,
     })
   } catch (err) {
-    // Bring the UI back so the error is visible
-    await invoke('show_main_window').catch(() => {})
+    await restoreMainWindow()
     throw err
   }
 
@@ -280,18 +244,26 @@ export async function beginRecording() {
   try {
     await invoke('show_webcam_overlay')
   } catch (err) {
-    await invoke('show_main_window').catch(() => {})
+    await restoreMainWindow()
     warnAboutError('The floating recording controls could not be shown', err,
       'Recording is running. Use the Stop button in the main window, or the Start/Stop shortcut.')
   }
 
   if (app.webcamEnabled && area) await showWebcamBubble(area, app)
-  return outputPath
 }
 
-let stopping = false
+/** Called when the countdown window finishes counting. */
+export async function onCountdownFinished() {
+  useAppStore.getState().setCountdownActive(false)
+  try {
+    await beginRecording()
+  } catch (err) {
+    await hideWindow('countdown-overlay').catch(() => {})
+    await restoreMainWindow()
+    notifyError("Couldn't start the recording", err)
+  }
+}
 
-/** Stop, save (prompting if auto-save is off) and reveal the recording. */
 /** Abort a running pre-recording countdown (separate window or in-app). */
 export async function cancelCountdown() {
   const app = useAppStore.getState()
@@ -301,27 +273,35 @@ export async function cancelCountdown() {
   notifyInfo('Recording cancelled')
 }
 
+/**
+ * Ask the backend to stop. Any window may call this; the outcome arrives
+ * as `recording_stopped` and is handled once by finishRecording().
+ */
 export async function stopRecording() {
-  if (stopping) return
-  stopping = true
-  let path
   try {
-    path = await invoke('stop_recording')
+    await invoke('stop_recording')
   } catch (err) {
-    notifyError('The recording could not be saved', err)
+    notifyError("Couldn't stop the recording", err)
   }
+}
 
-  await invoke('hide_webcam_bubble').catch(() => {})
-  await invoke('hide_webcam_overlay').catch(() => {})
-  await invoke('show_main_window').catch((err) => notifyError("Couldn't bring back the main window", err,
-    'Use the Show/Hide shortcut or click the app in your taskbar.'))
+/** Main window: clean up, save (prompting if auto-save is off) and reveal. */
+export async function finishRecording({ path, error }) {
   const app = useAppStore.getState()
   app.setRecording(false)
   app.setPaused(false)
-  stopping = false
-  if (!path) return
+  captureTarget = null
+  await Promise.all([
+    hideWindow('webcam-bubble').catch(() => {}),
+    hideWindow('webcam-overlay').catch(() => {}),
+    restoreMainWindow(),
+  ])
+  if (error) {
+    notifyError('The recording could not be saved', error)
+    return
+  }
 
-  const settings = await currentSettings()
+  const settings = useSettingsStore.getState().settings
   let finalPath = path
   if (!settings.storage.autoSave) {
     try {
@@ -368,10 +348,9 @@ export async function toggleWebcam() {
   const enabled = !app.webcamEnabled
   if (app.isRecording) {
     if (enabled) {
-      const { area } = JSON.parse(localStorage.getItem(STORAGE_KEYS.captureTarget) || '{}')
-      if (area) await showWebcamBubble(area, useAppStore.getState())
+      if (captureTarget?.area) await showWebcamBubble(captureTarget.area, useAppStore.getState())
     } else {
-      await invoke('hide_webcam_bubble').catch((err) => notifyError("Couldn't hide the webcam overlay", err))
+      await hideWindow('webcam-bubble').catch((err) => notifyError("Couldn't hide the webcam overlay", err))
     }
   }
   notifyInfo(enabled ? 'Webcam overlay on' : 'Webcam overlay off')

@@ -1,8 +1,8 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { useAppStore } from '../../store/appStore'
 import { MaterialSymbol } from '../ui/MaterialSymbol'
-import { explainErrorShort as errorMessage } from '../../utils/errors'
+import { explainErrorShort } from '../../utils/errors'
 
 export function CaptureArea() {
   const captureMode = useAppStore((state) => state.captureMode)
@@ -44,40 +44,29 @@ export function CaptureArea() {
     { id: 'all', icon: 'grid_view', label: 'All Screens' },
   ]
 
-  const fetchWindows = useCallback(async () => {
+  // Load a target list and keep the selection valid (auto-select the first
+  // entry when nothing — or something that no longer exists — is selected)
+  const fetchTargets = async (command, setList, selected, setSelected, emptyMessage) => {
     setLoadingTargets(true)
     try {
-      const list = await invoke('get_open_windows')
-      setWindows(list)
-      setTargetError(list.length === 0 ? 'No windows found. Open the window you want to capture, then click Refresh.' : null)
-      // Auto-select first if nothing selected or current selection is stale
-      if (list.length > 0 && (!selectedWindow || !list.find(w => w.id === selectedWindow.id))) {
-        setSelectedWindow(list[0])
+      const list = await invoke(command)
+      setList(list)
+      setTargetError(list.length === 0 ? emptyMessage : null)
+      if (list.length > 0 && !list.find((t) => t.id === selected?.id)) {
+        setSelected(list[0])
       }
     } catch (err) {
-      setWindows([])
-      setTargetError(errorMessage(err))
+      setList([])
+      setTargetError(explainErrorShort(err))
     } finally {
       setLoadingTargets(false)
     }
-  }, [selectedWindow, setSelectedWindow])
+  }
 
-  const fetchScreens = useCallback(async () => {
-    setLoadingTargets(true)
-    try {
-      const list = await invoke('get_screens')
-      setScreens(list)
-      setTargetError(list.length === 0 ? 'No screens detected. Click Refresh, or use All Screens instead.' : null)
-      if (list.length > 0 && (!selectedScreen || !list.find(s => s.id === selectedScreen.id))) {
-        setSelectedScreen(list[0])
-      }
-    } catch (err) {
-      setScreens([])
-      setTargetError(errorMessage(err))
-    } finally {
-      setLoadingTargets(false)
-    }
-  }, [selectedScreen, setSelectedScreen])
+  const fetchWindows = () => fetchTargets('get_open_windows', setWindows, selectedWindow, setSelectedWindow,
+    'No windows found. Open the window you want to capture, then click Refresh.')
+  const fetchScreens = () => fetchTargets('get_screens', setScreens, selectedScreen, setSelectedScreen,
+    'No screens detected. Click Refresh, or use All Screens instead.')
 
   useEffect(() => {
     setTargetError(null)

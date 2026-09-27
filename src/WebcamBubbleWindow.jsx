@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { listen } from '@tauri-apps/api/event'
+import { useTauriEvent } from './hooks/useTauriEvent'
 import { useAppStore } from './store/appStore'
 import { webcamShapeClass, webcamBorder } from './utils/webcamStyle'
 import { notifyError } from './utils/notify'
@@ -50,15 +50,11 @@ function WebcamBubbleWindow() {
   useEffect(() => {
     document.documentElement.style.background = 'transparent'
     document.body.style.background = 'transparent'
-    const unlisteners = [
-      listen('webcam_bubble_opened', startStream),
-      listen('webcam_bubble_closed', stopStream),
-    ]
-    return () => {
-      stopStream()
-      unlisteners.forEach((p) => p.then((fn) => fn()).catch(() => {}))
-    }
+    return stopStream
   }, [])
+
+  useTauriEvent('webcam_bubble_opened', startStream)
+  useTauriEvent('window_hidden', (label) => { if (label === 'webcam-bubble') stopStream() })
 
   return (
     <div

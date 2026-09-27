@@ -3,6 +3,7 @@ import { register, unregisterAll } from '@tauri-apps/plugin-global-shortcut'
 import { useSettingsStore } from '../store/settingsStore'
 import { useAppStore } from '../store/appStore'
 import { notify } from '../utils/notify'
+import { rawErrorMessage } from '../utils/errors'
 import {
   startRecordingFlow, stopRecording, cancelCountdown, togglePause, takeScreenshot,
   toggleWebcam, toggleMicMute, toggleMainWindow,
@@ -24,7 +25,8 @@ export const SHORTCUT_ACTIONS = {
 
 /** Register the configured global shortcuts; re-register whenever they change. */
 export function useGlobalShortcuts() {
-  const shortcuts = useSettingsStore((s) => s.settings.shortcuts)
+  // Serialised so reloading identical settings doesn't re-register everything
+  const shortcutsKey = useSettingsStore((s) => JSON.stringify(s.settings.shortcuts))
   const suspended = useAppStore((s) => s.capturingShortcut)
 
   useEffect(() => {
@@ -37,6 +39,7 @@ export function useGlobalShortcuts() {
         console.error('Could not clear global shortcuts:', err)
       }
       if (suspended) return
+      const shortcuts = JSON.parse(shortcutsKey)
       const failures = []
       for (const [id, action] of Object.entries(SHORTCUT_ACTIONS)) {
         const combo = shortcuts[id]
@@ -47,7 +50,7 @@ export function useGlobalShortcuts() {
             action()
           })
         } catch (err) {
-          failures.push(`${combo}: ${err?.message || err}`)
+          failures.push(`${combo}: ${rawErrorMessage(err)}`)
         }
       }
       if (failures.length > 0 && !cancelled) {
@@ -62,7 +65,7 @@ export function useGlobalShortcuts() {
 
     apply()
     return () => { cancelled = true }
-  }, [shortcuts, suspended])
+  }, [shortcutsKey, suspended])
 
   useEffect(() => () => { unregisterAll().catch(() => {}) }, [])
 }

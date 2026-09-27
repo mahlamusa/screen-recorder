@@ -8,7 +8,6 @@ export const useAppStore = create(
       activeView: 'main', // 'main' | 'settings' | 'countdown'
       isRecording: false,
       isPaused: false,
-      recordingElapsed: 0,
       selectedWindow: null,  // { id, name, x, y, width, height } | null
       selectedScreen: null,  // { id, name, x, y, width, height } | null
       countdownActive: false,       // a pre-recording countdown is running
@@ -37,8 +36,6 @@ export const useAppStore = create(
       toggleTheme: () => set((state) => ({ theme: state.theme === 'dark' ? 'light' : 'dark' })),
       setRecording: (isRecording) => set({ isRecording }),
       setPaused: (isPaused) => set({ isPaused }),
-      incrementRecordingElapsed: () => set((state) => ({ recordingElapsed: state.recordingElapsed + 1 })),
-      resetRecordingElapsed: () => set({ recordingElapsed: 0 }),
       setCaptureMode: (mode) => set({ captureMode: mode }),
       setActiveTab: (tab) => set({ activeTab: tab }),
       setSelectedVideoDevice: (device) => set({ selectedVideoDevice: device }),

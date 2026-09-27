@@ -1,5 +1,4 @@
 import { useEffect } from 'react'
-import { listen } from '@tauri-apps/api/event'
 import { useAppStore } from './store/appStore'
 import { TitleBar } from './components/ui/TitleBar'
 import { Toaster } from './components/ui/Toaster'
@@ -8,16 +7,17 @@ import { CountdownOverlay } from './components/CountdownOverlay'
 import { Settings } from './components/Settings'
 import { ensureDefaultDirectories } from './utils/fs'
 import { notifyError } from './utils/notify'
-import { startRecordingFlow, stopRecording } from './utils/captureActions'
+import { finishRecording, onCountdownFinished, startRecordingFlow } from './utils/captureActions'
 import { useSettingsLoader } from './hooks/useSettingsLoader'
 import { useGlobalShortcuts } from './hooks/useGlobalShortcuts'
+import { useTauriEvent } from './hooks/useTauriEvent'
 
 function App() {
   const activeView = useAppStore((state) => state.activeView)
   const theme = useAppStore((state) => state.theme)
   const setRecording = useAppStore((state) => state.setRecording)
   const setPaused = useAppStore((state) => state.setPaused)
-  const resetRecordingElapsed = useAppStore((state) => state.resetRecordingElapsed)
+  const setCountdownActive = useAppStore((state) => state.setCountdownActive)
 
   useSettingsLoader()
   useGlobalShortcuts()
@@ -26,22 +26,17 @@ function App() {
     ensureDefaultDirectories().catch((err) => notifyError("Couldn't create the default capture folders (~/Videos/Captures, ~/Videos/Screenshots)", err))
   }, [])
 
-  // Keep recording state in sync with the backend and the overlay windows
-  useEffect(() => {
-    const unlisteners = [
-      listen('recording_started', () => { setRecording(true); setPaused(false); resetRecordingElapsed() }),
-      listen('recording_stopped', () => { setRecording(false); setPaused(false) }),
-      listen('recording_paused', () => setPaused(true)),
-      listen('recording_resumed', () => setPaused(false)),
-      // The controls pill asks the main window to stop so saving/prompting happens in one place
-      listen('request_stop_recording', () => stopRecording()),
-      // The region selector hands back the area to record
-      listen('region_selected_for_recording', (event) => startRecordingFlow(event.payload)),
-      // The countdown window reports when it runs so Start/Stop can cancel it
-      listen('countdown_state', (event) => useAppStore.getState().setCountdownActive(!!event.payload?.active)),
-    ]
-    return () => { unlisteners.forEach((p) => p.then((fn) => fn()).catch(() => {})) }
-  }, [setRecording, setPaused, resetRecordingElapsed])
+  // Keep recording state in sync with the backend, whichever window acted.
+  // All post-recording work (saving, prompts, errors) happens here, once.
+  useTauriEvent('recording_started', () => { setRecording(true); setPaused(false) })
+  useTauriEvent('recording_stopped', finishRecording)
+  useTauriEvent('recording_paused', () => setPaused(true))
+  useTauriEvent('recording_resumed', () => setPaused(false))
+  // The region selector hands back the area to record
+  useTauriEvent('region_selected_for_recording', startRecordingFlow)
+  // The countdown window reports when it runs, and when it reaches zero
+  useTauriEvent('countdown_state', (payload) => setCountdownActive(!!payload?.active))
+  useTauriEvent('countdown_finished', onCountdownFinished)
 
   useEffect(() => {
     if (theme === 'dark') {

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { useAppStore } from '../../store/appStore'
 import { useSettingsStore } from '../../store/settingsStore'
@@ -8,6 +8,8 @@ import { InputDevices } from './InputDevices'
 import { WebcamOverlay } from './WebcamOverlay'
 import { useDiskSpace, formatBytes } from '../../hooks/useDiskSpace'
 import { notifyError } from '../../utils/notify'
+import { hideWindow } from '../../utils/windows'
+import { useRecordingClock, formatDuration } from '../../hooks/useRecordingClock'
 import {
   takeScreenshot, startRecordingFlow, stopRecording, togglePause, openRecordingsFolder,
 } from '../../utils/captureActions'
@@ -25,30 +27,16 @@ export function MainCapture() {
   const countdownTimer = useSettingsStore((state) => state.settings.recording.countdownTimer)
   const updateRecording = useSettingsStore((state) => state.updateRecording)
 
-  const {
-    activeTab,
-    setActiveTab,
-    isRecording,
-    isPaused,
-    recordingElapsed,
-    incrementRecordingElapsed,
-  } = useAppStore()
+  const activeTab = useAppStore((s) => s.activeTab)
+  const setActiveTab = useAppStore((s) => s.setActiveTab)
+  const isRecording = useAppStore((s) => s.isRecording)
+  const isPaused = useAppStore((s) => s.isPaused)
+  const elapsed = useRecordingClock(isRecording)
 
   // Which action is in flight, so buttons can show progress and ignore repeat clicks
   const [pending, setPending] = useState(null) // 'capture' | 'stop' | 'pause' | null
   const { info: disk, error: diskError } = useDiskSpace(savePath, isRecording)
   const lowDisk = disk && disk.availableBytes < diskWarningMB * 1024 * 1024
-
-  // Timer for recording elapsed time
-  useEffect(() => {
-    let interval
-    if (isRecording && !isPaused) {
-      interval = setInterval(() => {
-        incrementRecordingElapsed()
-      }, 1000)
-    }
-    return () => clearInterval(interval)
-  }, [isRecording, isPaused, incrementRecordingElapsed])
 
   const run = (name, action) => async () => {
     if (pending) return
@@ -66,17 +54,12 @@ export function MainCapture() {
 
   const handleHideToOverlay = async () => {
     try {
-      await invoke('hide_and_show_overlay')
+      await invoke('show_webcam_overlay')
+      await hideWindow('main')
     } catch (err) {
       notifyError("Couldn't switch to the floating recording controls", err,
         'The recording is still running. Use Stop in this window instead.')
     }
-  }
-
-  const formatTime = (seconds) => {
-    const mins = Math.floor(seconds / 60)
-    const secs = seconds % 60
-    return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`
   }
 
   const spinner = <MaterialSymbol icon="progress_activity" className="text-2xl animate-spin" />
@@ -91,7 +74,7 @@ export function MainCapture() {
               <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-red-400 opacity-75"></span>
               <span className="relative inline-flex rounded-full h-2 w-2 bg-red-500"></span>
             </span>
-            <span className="text-sm font-semibold text-red-400">Recording {formatTime(recordingElapsed)}</span>
+            <span className="text-sm font-semibold text-red-400">Recording {formatDuration(elapsed)}</span>
             {isPaused && <span className="text-xs text-yellow-400 ml-2">(PAUSED)</span>}
           </div>
           <div className="flex items-center gap-2">
@@ -190,7 +173,7 @@ export function MainCapture() {
 
             <div className="w-[120px] text-right">
               <div className="text-xs text-slate-500 font-mono">ELAPSED</div>
-              <div className="text-sm font-bold text-red-400">{formatTime(recordingElapsed)}</div>
+              <div className="text-sm font-bold text-red-400">{formatDuration(elapsed)}</div>
             </div>
           </div>
         ) : (

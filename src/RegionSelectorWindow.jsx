@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
-import { emit, listen } from '@tauri-apps/api/event'
+import { emit } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
 import { buildOutputPath, currentSettings } from './utils/fs'
-import { STORAGE_KEYS } from './utils/captureActions'
+import { hideWindow, restoreMainWindow } from './utils/windows'
+import { useTauriEvent } from './hooks/useTauriEvent'
 import { notifyError } from './utils/notify'
-import { explainErrorShort } from './utils/errors'
 
 const HANDLE_RADIUS = 6
 
@@ -22,7 +22,10 @@ function RegionSelectorWindow() {
   const busyRef = useRef(false)
   const [hint, setHint] = useState(null)       // feedback for invalid actions
   const [isCapturing, setIsCapturing] = useState(false)
-  const [purpose, setPurpose] = useState(() => localStorage.getItem(STORAGE_KEYS.regionPurpose) || 'screenshot')
+  // Set by the region_selector_opened event: what the region is for and the
+  // chosen monitor's origin (to convert to absolute screen coordinates)
+  const [purpose, setPurpose] = useState('screenshot')
+  const screenOriginRef = useRef({ x: 0, y: 0 })
 
   // ── Drawing helpers ────────────────────────────────────────────────────────
 
@@ -231,8 +234,7 @@ function RegionSelectorWindow() {
     // x11grab uses absolute physical screen pixels, so scale by the device
     // pixel ratio and add the monitor's origin.
     const dpr = dprRef.current
-    const screenOffsetX = parseInt(localStorage.getItem(STORAGE_KEYS.regionScreenX) || '0', 10)
-    const screenOffsetY = parseInt(localStorage.getItem(STORAGE_KEYS.regionScreenY) || '0', 10)
+    const { x: screenOffsetX, y: screenOffsetY } = screenOriginRef.current
     const region = {
       x: Math.round(selection.x * dpr) + screenOffsetX,
       y: Math.round(selection.y * dpr) + screenOffsetY,
@@ -244,7 +246,7 @@ function RegionSelectorWindow() {
 
     try {
       if (purpose === 'record') {
-        await invoke('hide_region_selector')
+        await hideWindow('region-selector')
         // The main window runs the countdown / starts ffmpeg and reports errors
         await emit('region_selected_for_recording', region)
         return
@@ -254,7 +256,7 @@ function RegionSelectorWindow() {
       const filePath = await buildOutputPath('png', settings)
 
       // Hide the selector first so it doesn't appear in the screenshot
-      await invoke('hide_region_selector')
+      await hideWindow('region-selector')
       await new Promise((r) => setTimeout(r, 200))
 
       await invoke('take_screenshot_region', {
@@ -263,15 +265,12 @@ function RegionSelectorWindow() {
         drawMouse: settings.recording.showCursor !== 'Hidden',
       })
 
-      // Pass the path to the editor window
-      localStorage.setItem(STORAGE_KEYS.editorImagePath, filePath)
-      await invoke('show_screenshot_editor')
+      await invoke('show_screenshot_editor', { path: filePath })
     } catch (err) {
       // Show the main window so the user is not stuck, and say what went wrong
-      await invoke('hide_region_selector').catch(() => {})
-      await invoke('show_main_window').catch(() => {})
+      await hideWindow('region-selector').catch(() => {})
+      await restoreMainWindow()
       notifyError(purpose === 'record' ? "Couldn't start recording the selected region" : "Couldn't capture the selected region", err)
-      setHint(explainErrorShort(err))
     } finally {
       busyRef.current = false
       setIsCapturing(false)
@@ -280,8 +279,8 @@ function RegionSelectorWindow() {
 
   const handleCancel = useCallback(async () => {
     if (busyRef.current) return
-    await invoke('hide_region_selector').catch(() => {})
-    await invoke('show_main_window').catch((err) => notifyError("Couldn't bring back the main window", err, 'Click the app in your taskbar or use the Show/Hide shortcut.'))
+    await hideWindow('region-selector').catch(() => {})
+    await restoreMainWindow()
   }, [])
 
   // ── Canvas init / resize ───────────────────────────────────────────────────
@@ -323,27 +322,20 @@ function RegionSelectorWindow() {
 
   // ── Reset when the selector window is opened ──────────────────────────────
 
-  useEffect(() => {
-    // Store the promise so cleanup always removes the listener even if the
-    // component unmounts before the promise resolves (fixes a race under StrictMode)
-    const unlistenPromise = listen('region_selector_opened', () => {
-      setPurpose(localStorage.getItem(STORAGE_KEYS.regionPurpose) || 'screenshot')
-      setHint(null)
-      setSelection(null)
-      setCoords({ x: 0, y: 0 })
-      const canvas = canvasRef.current
-      if (canvas) {
-        dprRef.current = window.devicePixelRatio || 1
-        canvas.width = window.innerWidth
-        canvas.height = window.innerHeight
-        drawOverlay(canvas, null)
-      }
-    })
-
-    return () => {
-      unlistenPromise.then((fn) => fn()).catch(() => {})
+  useTauriEvent('region_selector_opened', (payload) => {
+    setPurpose(payload?.purpose || 'screenshot')
+    screenOriginRef.current = { x: payload?.screenX || 0, y: payload?.screenY || 0 }
+    setHint(null)
+    setSelection(null)
+    setCoords({ x: 0, y: 0 })
+    const canvas = canvasRef.current
+    if (canvas) {
+      dprRef.current = window.devicePixelRatio || 1
+      canvas.width = window.innerWidth
+      canvas.height = window.innerHeight
+      drawOverlay(canvas, null)
     }
-  }, [drawOverlay])
+  })
 
   return (
     <div className="fixed inset-0 overflow-hidden">

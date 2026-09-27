@@ -43,7 +43,7 @@ export function MicLevelMeter({ deviceId }) {
 }
 
 export function InputDevices() {
-  const { videoDevices, audioDevices, error: deviceError } = useMediaDevices()
+  const { videoDevices, audioDevices, isLoading: devicesLoading, error: deviceError } = useMediaDevices()
   const { microphones, error: sourcesError, isLoading: sourcesLoading, refresh } = useAudioSources()
   const { selectedVideoDevice, setSelectedVideoDevice } = useAppStore()
   const micSource = useSettingsStore((s) => s.settings.audio.micSource)
@@ -126,7 +126,10 @@ export function InputDevices() {
         </div>
       </div>
 
-      <MicLevelMeter deviceId={browserMicFor(micSource, microphones, audioDevices)} />
+      {/* Wait for both device lists so the meter opens the mic only once */}
+      {!sourcesLoading && !devicesLoading && (
+        <MicLevelMeter deviceId={browserMicFor(micSource, microphones, audioDevices)} />
+      )}
     </section>
   )
 }

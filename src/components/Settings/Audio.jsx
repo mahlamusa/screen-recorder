@@ -1,5 +1,6 @@
 import { useSettingsStore } from '../../store/settingsStore'
 import { MaterialSymbol } from '../ui/MaterialSymbol'
+import { Toggle } from '../ui/Toggle'
 import { SettingsFooter } from './SettingsFooter'
 import { useAudioSources } from '../../hooks/useAudioSources'
 import { useMediaDevices } from '../../hooks/useMediaDevices'
@@ -35,7 +36,7 @@ function effectiveCodecNote(videoFormat, audioFormat) {
 export function Audio() {
   const { settings, updateAudio } = useSettingsStore()
   const { microphones, monitors, error: sourcesError, isLoading, refresh } = useAudioSources()
-  const { audioDevices } = useMediaDevices()
+  const { audioDevices, isLoading: devicesLoading } = useMediaDevices({ video: false })
   const audio = settings.audio
   const codecNote = effectiveCodecNote(settings.video.format, audio.outputFormat)
   const noAudio = audio.muteSystemAudio && audio.micSource === 'none'
@@ -97,21 +98,11 @@ export function Audio() {
                   <option value={audio.systemSource}>{audio.systemSource} (not connected)</option>
                 )}
               </select>
-              <button
-                onClick={() => updateAudio('muteSystemAudio', !audio.muteSystemAudio)}
-                role="switch"
-                aria-checked={!audio.muteSystemAudio}
+              <Toggle
+                checked={!audio.muteSystemAudio}
+                onChange={(on) => updateAudio('muteSystemAudio', !on)}
                 title={audio.muteSystemAudio ? 'System audio is not recorded' : 'System audio is recorded'}
-                className={`relative w-14 h-8 flex-shrink-0 rounded-full transition-colors ${
-                  !audio.muteSystemAudio ? 'bg-primary' : 'bg-slate-400'
-                }`}
-              >
-                <span
-                  className={`absolute top-1 w-6 h-6 bg-white rounded-full shadow-md transition-transform ${
-                    !audio.muteSystemAudio ? 'translate-x-7' : 'translate-x-1'
-                  }`}
-                />
-              </button>
+              />
             </div>
           </div>
 
@@ -139,7 +130,9 @@ export function Audio() {
                 The selected microphone is not connected — recording will fail to start. Plug it in or choose another microphone.
               </p>
             )}
-            <MicLevelMeter deviceId={browserMicFor(audio.micSource, microphones, audioDevices)} />
+            {!isLoading && !devicesLoading && (
+              <MicLevelMeter deviceId={browserMicFor(audio.micSource, microphones, audioDevices)} />
+            )}
           </div>
 
           {noAudio && (

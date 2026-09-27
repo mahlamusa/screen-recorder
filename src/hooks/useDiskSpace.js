@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
-import { explainErrorShort as errorMessage } from '../utils/errors'
+import { explainErrorShort } from '../utils/errors'
 
 export function formatBytes(bytes) {
   if (!bytes) return '0 B'
@@ -10,8 +10,11 @@ export function formatBytes(bytes) {
   return `${(bytes / Math.pow(k, i)).toFixed(1)} ${sizes[i]}`
 }
 
-/** Free/total space for the filesystem holding `path`; refreshes periodically. */
-export function useDiskSpace(path, refreshKey) {
+/**
+ * Free/total space for the filesystem holding `path`. Refreshed when the
+ * window regains focus, and polled only while `poll` is true (recording).
+ */
+export function useDiskSpace(path, poll = false) {
   const [info, setInfo] = useState(null)
   const [error, setError] = useState(null)
 
@@ -19,11 +22,16 @@ export function useDiskSpace(path, refreshKey) {
     let cancelled = false
     const load = () => invoke('get_disk_space', { path })
       .then((res) => { if (!cancelled) { setInfo(res); setError(null) } })
-      .catch((err) => { if (!cancelled) setError(errorMessage(err)) })
+      .catch((err) => { if (!cancelled) setError(explainErrorShort(err)) })
     load()
-    const interval = setInterval(load, 30000)
-    return () => { cancelled = true; clearInterval(interval) }
-  }, [path, refreshKey])
+    window.addEventListener('focus', load)
+    const interval = poll ? setInterval(load, 30000) : null
+    return () => {
+      cancelled = true
+      window.removeEventListener('focus', load)
+      clearInterval(interval)
+    }
+  }, [path, poll])
 
   return { info, error }
 }
