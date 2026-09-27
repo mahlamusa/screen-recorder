@@ -31,7 +31,8 @@ function CountdownWindow() {
 
   // Let the main window know, so the Start/Stop shortcut cancels instead of restarting
   useEffect(() => {
-    emit('countdown_state', { active: !!run && !isStarting }).catch(() => {})
+    // Still active while the recording is being started
+    emit('countdown_state', { active: !!run }).catch(() => {})
   }, [run, isStarting])
 
   // The main window hides this window once ffmpeg is starting

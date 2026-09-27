@@ -8,8 +8,8 @@ export function formatDuration(totalSeconds) {
 }
 
 /**
- * Elapsed recording time (pauses excluded) from the backend's clock, so the
- * main window and the floating controls always agree.
+ * Elapsed recording seconds (pauses excluded) and pause state, from the
+ * backend's clock, so the main window and the floating controls agree.
  */
 export function useRecordingClock(active = true) {
   const [sync, setSync] = useState({ elapsedMs: 0, isPaused: false, at: Date.now() })
@@ -34,7 +34,7 @@ export function useRecordingClock(active = true) {
   useTauriEvent('recording_resumed', refresh)
   useTauriEvent('recording_controls_opened', refresh)
 
-  if (!active) return 0
+  if (!active) return { elapsed: 0, isPaused: false }
   const elapsedMs = sync.elapsedMs + (sync.isPaused ? 0 : Math.max(0, now - sync.at))
-  return Math.floor(elapsedMs / 1000)
+  return { elapsed: Math.floor(elapsedMs / 1000), isPaused: sync.isPaused }
 }

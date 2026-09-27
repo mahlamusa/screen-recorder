@@ -17,6 +17,8 @@ struct RecordingState {
     started_at: Option<Instant>,
     paused_at: Option<Instant>,
     paused_total: Duration,
+    // ffmpeg is being finalised after a stop request
+    stopping: bool,
 }
 
 impl RecordingState {
@@ -787,8 +789,14 @@ async fn start_recording(
     state: State<'_, Mutex<RecordingState>>,
     app: AppHandle,
 ) -> Result<String, String> {
-    if state.lock().map_err(|e| e.to_string())?.is_recording() {
-        return Err("A recording is already in progress".to_string());
+    {
+        let guard = state.lock().map_err(|e| e.to_string())?;
+        if guard.is_recording() {
+            return Err("A recording is already in progress".to_string());
+        }
+        if guard.stopping {
+            return Err("The previous recording is still being saved — try again in a moment".to_string());
+        }
     }
 
     if let Some(parent) = Path::new(&config.output_path).parent() {
@@ -832,7 +840,7 @@ async fn start_recording(
     }
 
     let mut guard = state.lock().map_err(|e| e.to_string())?;
-    if guard.is_recording() {
+    if guard.is_recording() || guard.stopping {
         let _ = child.kill();
         return Err("A recording is already in progress".to_string());
     }
@@ -859,9 +867,13 @@ async fn stop_recording(
     // Take the child out of the mutex so we can drop the lock before waiting
     let (child, output_path) = {
         let mut guard = state.lock().map_err(|e| e.to_string())?;
+        if guard.stopping {
+            // Already stopping (e.g. Stop pressed twice); the result is on its way
+            return Ok(());
+        }
         let child = guard.process.take().ok_or("No recording is in progress")?;
         let path = std::mem::take(&mut guard.output_path);
-        *guard = RecordingState::default();
+        *guard = RecordingState { stopping: true, ..Default::default() };
         (child, path)
     };
 
@@ -902,6 +914,9 @@ async fn stop_recording(
         None
     };
 
+    if let Ok(mut guard) = state.lock() {
+        guard.stopping = false;
+    }
     let _ = app.emit("recording_stopped", RecordingResult { path: output_path, error });
     Ok(())
 }

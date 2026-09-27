@@ -9,20 +9,18 @@ import { useRecordingClock, formatDuration } from './hooks/useRecordingClock'
 
 // Floating recording-controls pill shown while recording.
 function WebcamOverlayWindow() {
-  const [isPaused, setIsPaused] = useState(false)
   const [pending, setPending] = useState(null) // 'pause' | 'stop' | null
   const [message, setMessage] = useState(null) // { type, message, detail }
   const messageTimer = useRef(null)
-  const elapsed = useRecordingClock()
+  const { elapsed, isPaused } = useRecordingClock()
 
   useEffect(() => {
     getCurrentWindow().setAlwaysOnTop(true).catch(console.error)
   }, [])
 
-  // Stay in sync with pauses/stops triggered elsewhere (main window, shortcuts)
-  useTauriEvent('recording_controls_opened', () => { setIsPaused(false); setPending(null); setMessage(null) })
-  useTauriEvent('recording_paused', () => setIsPaused(true))
-  useTauriEvent('recording_resumed', () => setIsPaused(false))
+  // Pause state comes from the backend clock, so pauses from the main
+  // window or shortcuts are reflected here too
+  useTauriEvent('recording_controls_opened', () => { setPending(null); setMessage(null) })
   useTauriEvent('recording_stopped', () => setPending(null))
 
   // The main window is hidden while recording, so show its messages here

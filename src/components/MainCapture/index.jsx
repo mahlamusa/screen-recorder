@@ -31,7 +31,7 @@ export function MainCapture() {
   const setActiveTab = useAppStore((s) => s.setActiveTab)
   const isRecording = useAppStore((s) => s.isRecording)
   const isPaused = useAppStore((s) => s.isPaused)
-  const elapsed = useRecordingClock(isRecording)
+  const { elapsed } = useRecordingClock(isRecording)
 
   // Which action is in flight, so buttons can show progress and ignore repeat clicks
   const [pending, setPending] = useState(null) // 'capture' | 'stop' | 'pause' | null

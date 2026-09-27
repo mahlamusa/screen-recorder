@@ -106,6 +106,11 @@ const RULES = [
     hint: 'Stop the current recording first (the red button in the floating controls or the main window).',
   },
   {
+    test: /still being saved/i,
+    cause: 'The previous recording is still being finalised',
+    hint: 'Wait a few seconds for the "Recording saved" message, then start again.',
+  },
+  {
     test: /No recording is in progress|Not recording/i,
     cause: 'No recording is running',
     hint: 'The recording may already have stopped. Check the save folder for the file.',

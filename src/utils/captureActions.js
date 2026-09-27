@@ -254,18 +254,26 @@ export async function beginRecording() {
 
 /** Called when the countdown window finishes counting. */
 export async function onCountdownFinished() {
-  useAppStore.getState().setCountdownActive(false)
+  // Block Start/Stop until ffmpeg is running (or has failed)
+  busy = true
   try {
     await beginRecording()
   } catch (err) {
     await hideWindow('countdown-overlay').catch(() => {})
     await restoreMainWindow()
     notifyError("Couldn't start the recording", err)
+  } finally {
+    busy = false
+    useAppStore.getState().setCountdownActive(false)
   }
 }
 
 /** Abort a running pre-recording countdown (separate window or in-app). */
 export async function cancelCountdown() {
+  if (busy) {
+    notifyInfo('The recording is already starting')
+    return
+  }
   const app = useAppStore.getState()
   if (app.activeView === 'countdown') app.setActiveView('main')
   await emit('cancel_countdown').catch(() => {})
