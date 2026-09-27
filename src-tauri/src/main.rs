@@ -903,22 +903,87 @@ fn get_audio_sources() -> Result<Vec<AudioSource>, String> {
     Ok(sources)
 }
 
-/// Toggle mute on the default input and report the new state.
+/// Toggle mute on the microphone being recorded and report the new state.
 #[tauri::command]
-fn toggle_mic_mute() -> Result<bool, String> {
-    let status = Command::new("pactl")
-        .args(["set-source-mute", "@DEFAULT_SOURCE@", "toggle"])
-        .status()
+fn toggle_mic_mute(source: Option<String>) -> Result<bool, String> {
+    let source = match source.as_deref() {
+        Some("none") => return Err("No microphone is being recorded (Microphone is set to \"No microphone\")".to_string()),
+        Some(s) if !s.is_empty() && s != "default" => s.to_string(),
+        _ => "@DEFAULT_SOURCE@".to_string(),
+    };
+    let out = Command::new("pactl")
+        .args(["set-source-mute", &source, "toggle"])
+        .env("LC_ALL", "C")
+        .output()
         .map_err(|e| format!("Could not run pactl: {}", e))?;
-    if !status.success() {
-        return Err("pactl could not toggle the microphone".to_string());
+    if !out.status.success() {
+        return Err(format!(
+            "pactl could not toggle audio source {}: {}",
+            source,
+            tail_lines(&String::from_utf8_lossy(&out.stderr), 2)
+        ));
     }
     let out = Command::new("pactl")
-        .args(["get-source-mute", "@DEFAULT_SOURCE@"])
+        .args(["get-source-mute", &source])
         .env("LC_ALL", "C")
         .output()
         .map_err(|e| format!("Could not run pactl: {}", e))?;
     Ok(String::from_utf8_lossy(&out.stdout).contains("yes"))
+}
+
+// ── Image files for the screenshot editor ───────────────────────────────────
+//
+// The editor reads/writes through these commands rather than the fs plugin so
+// any save location the user picks works (the plugin's scope can't match
+// hidden folders or paths outside $HOME). Bytes travel as raw IPC bodies.
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+            if let Some(b) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(b);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+#[tauri::command]
+fn read_image_file(path: String) -> Result<tauri::ipc::Response, String> {
+    let data = std::fs::read(expand_home(&path)).map_err(|e| format!("Could not read {}: {}", path, e))?;
+    Ok(tauri::ipc::Response::new(data))
+}
+
+/// Body: raw PNG bytes. Header `x-path`: URI-encoded destination path.
+/// An empty path writes to the clipboard temp file. Returns the path written.
+#[tauri::command]
+fn write_image_file(request: tauri::ipc::Request<'_>) -> Result<String, String> {
+    let tauri::ipc::InvokeBody::Raw(data) = request.body() else {
+        return Err("Expected raw image bytes".to_string());
+    };
+    let encoded = request
+        .headers()
+        .get("x-path")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let path = if encoded.is_empty() {
+        std::env::temp_dir().join("linux-capture-clipboard.png")
+    } else {
+        expand_home(&percent_decode(encoded))
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Could not create {}: {}", parent.display(), e))?;
+    }
+    std::fs::write(&path, data).map_err(|e| format!("Could not write {}: {}", path.display(), e))?;
+    Ok(path.to_string_lossy().to_string())
 }
 
 // ── Settings persistence ─────────────────────────────────────────────────────
@@ -1302,7 +1367,6 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
             app.manage(Mutex::new(RecordingState {
@@ -1349,6 +1413,8 @@ fn main() {
             resume_recording,
             get_audio_sources,
             toggle_mic_mute,
+            read_image_file,
+            write_image_file,
             get_open_windows,
             get_screens,
             load_settings,
@@ -1428,6 +1494,13 @@ mod tests {
         assert!(webm.contains("libopus"));
         assert!(webm.contains("amix=inputs=2"));
         assert!(webm.contains("volume=1.50"));
+    }
+
+    #[test]
+    fn percent_decode_handles_unicode_and_spaces() {
+        assert_eq!(percent_decode("%2Fhome%2Fme%2FMy%20Shots%2F%C3%A9.png"), "/home/me/My Shots/é.png");
+        assert_eq!(percent_decode("plain%"), "plain%");
+        assert_eq!(percent_decode("%é%zz"), "%é%zz");
     }
 
     #[test]

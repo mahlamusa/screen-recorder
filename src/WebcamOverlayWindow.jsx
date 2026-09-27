@@ -4,7 +4,7 @@ import { emit, listen } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
 import { MaterialSymbol } from './components/ui/MaterialSymbol'
 import { STORAGE_KEYS } from './utils/captureActions'
-import { notifyError } from './utils/notify'
+import { notifyError, NOTIFICATION_MIRROR_EVENT } from './utils/notify'
 import { explainErrorShort } from './utils/errors'
 
 // Floating recording-controls pill shown while recording.
@@ -58,6 +58,11 @@ function WebcamOverlayWindow() {
         setIsPaused(false)
       }),
       listen('recording_stopped', () => setPending(null)),
+      // The main window is hidden while recording — show its messages here
+      listen(NOTIFICATION_MIRROR_EVENT, ({ payload }) => {
+        if (payload.type === 'success') return
+        showMessage(payload.type, payload.message, [payload.detail, payload.hint].filter(Boolean).join(' '))
+      }),
     ]
 
     getCurrentWindow().setAlwaysOnTop(true).catch(console.error)
@@ -67,10 +72,16 @@ function WebcamOverlayWindow() {
 
   // Show a short inline error (hover for the cause and fix); the full
   // explanation is also sent to the main window's notifications
+  const messageTimer = useRef(null)
+  const showMessage = (type, message, detail) => {
+    clearTimeout(messageTimer.current)
+    setError({ type, message, detail })
+    messageTimer.current = setTimeout(() => setError(null), type === 'info' ? 3000 : 8000)
+  }
   const fail = (message, err, hint) => {
-    setError({ message, detail: hint ? `${explainErrorShort(err)} ${hint}` : explainErrorShort(err) })
+    // notifyError is mirrored back here via the main window
+    showMessage('error', message, hint ? `${explainErrorShort(err)} ${hint}` : explainErrorShort(err))
     notifyError(message, err, hint)
-    setTimeout(() => setError(null), 8000)
   }
 
   const formatTime = (s) => {
@@ -128,7 +139,7 @@ function WebcamOverlayWindow() {
         data-tauri-drag-region
         title={error ? `${error.message}: ${error.detail}` : undefined}
         className={`flex items-center gap-2 px-4 h-12 bg-black/85 backdrop-blur-md rounded-full border shadow-2xl shadow-black/50 transition-colors ${
-          error ? 'border-red-500/70' : 'border-white/10'
+          !error ? 'border-white/10' : error.type === 'info' ? 'border-blue-400/60' : error.type === 'warning' ? 'border-yellow-400/70' : 'border-red-500/70'
         }`}
       >
         {/* REC / PAUSED indicator */}
@@ -141,7 +152,7 @@ function WebcamOverlayWindow() {
 
         {/* Elapsed time, or the error when something failed */}
         {error ? (
-          <span className="text-red-400 text-[11px] font-semibold max-w-[140px] truncate" data-tauri-drag-region>
+          <span className={`text-[11px] font-semibold max-w-[140px] truncate ${error.type === 'info' ? 'text-blue-300' : error.type === 'warning' ? 'text-yellow-300' : 'text-red-400'}`} data-tauri-drag-region>
             {error.message}
           </span>
         ) : (

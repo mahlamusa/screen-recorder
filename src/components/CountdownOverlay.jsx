@@ -9,6 +9,7 @@ import { explainError } from '../utils/errors'
 // In-app fallback used when the separate countdown window can't be shown.
 export function CountdownOverlay() {
   const setActiveView = useAppStore((s) => s.setActiveView)
+  const setCountdownActive = useAppStore((s) => s.setCountdownActive)
   const settings = useSettingsStore((state) => state.settings)
   const [currentNumber, setCurrentNumber] = useState(() => countdownSeconds(settings) || 3)
   const [error, setError] = useState(null)
@@ -29,6 +30,11 @@ export function CountdownOverlay() {
       setIsStarting(false)
     }
   }
+
+  useEffect(() => {
+    setCountdownActive(true)
+    return () => setCountdownActive(false)
+  }, [setCountdownActive])
 
   useEffect(() => {
     const timer = setInterval(() => {

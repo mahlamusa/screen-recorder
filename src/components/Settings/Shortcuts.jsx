@@ -1,5 +1,6 @@
 import { useSettingsStore } from '../../store/settingsStore'
 import { MaterialSymbol } from '../ui/MaterialSymbol'
+import { useAppStore } from '../../store/appStore'
 import { SettingsFooter } from './SettingsFooter'
 import { useEffect, useState } from 'react'
 
@@ -56,6 +57,14 @@ export function Shortcuts() {
   const parseKeys = (shortcutString) => {
     return (shortcutString || '').split('+').map(k => k.trim()).filter(Boolean)
   }
+
+  // Global shortcuts are suspended while capturing, otherwise an existing
+  // combination would trigger its action instead of reaching this page
+  const setCapturingShortcut = useAppStore((s) => s.setCapturingShortcut)
+  useEffect(() => {
+    setCapturingShortcut(!!recordingShortcut)
+    return () => setCapturingShortcut(false)
+  }, [recordingShortcut, setCapturingShortcut])
 
   // While "Change" is active, the next key combination becomes the shortcut
   useEffect(() => {

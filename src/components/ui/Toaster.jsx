@@ -1,7 +1,7 @@
 import { useEffect } from 'react'
 import { listen } from '@tauri-apps/api/event'
 import { useToastStore } from '../../store/toastStore'
-import { NOTIFICATION_EVENT } from '../../utils/notify'
+import { NOTIFICATION_EVENT, showInMainWindow } from '../../utils/notify'
 import { MaterialSymbol } from './MaterialSymbol'
 
 const STYLES = {
@@ -14,13 +14,12 @@ const STYLES = {
 /** Toast stack for the main window; also receives notifications from other windows. */
 export function Toaster() {
   const toasts = useToastStore((s) => s.toasts)
-  const push = useToastStore((s) => s.push)
   const dismiss = useToastStore((s) => s.dismiss)
 
   useEffect(() => {
-    const unlisten = listen(NOTIFICATION_EVENT, (event) => push(event.payload))
+    const unlisten = listen(NOTIFICATION_EVENT, (event) => showInMainWindow(event.payload))
     return () => { unlisten.then((fn) => fn()).catch(() => {}) }
-  }, [push])
+  }, [])
 
   if (toasts.length === 0) return null
 

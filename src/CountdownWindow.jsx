@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { listen } from '@tauri-apps/api/event'
+import { emit, listen } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
 import { MaterialSymbol } from './components/ui/MaterialSymbol'
 import { motion, AnimatePresence } from 'framer-motion'
@@ -42,6 +42,11 @@ function CountdownWindow() {
     return () => { unlistenPromise.then((fn) => fn()).catch(() => {}) }
   }, [])
 
+  // Let the main window know, so the Start/Stop shortcut cancels instead of restarting
+  useEffect(() => {
+    emit('countdown_state', { active: isActive || isStarting }).catch(() => {})
+  }, [isActive, isStarting])
+
   // Countdown timer
   useEffect(() => {
     if (!isActive) return
@@ -69,13 +74,17 @@ function CountdownWindow() {
     await invoke('show_main_window').catch((err) => notifyError("Couldn't bring back the main window", err, 'Click the app in your taskbar or use the Show/Hide shortcut.'))
   }
 
-  // Keep the latest handler in a ref so the key listener never goes stale
+  // Keep the latest handler in a ref so the listeners never go stale
   const cancelRef = useRef(handleCancel)
   cancelRef.current = handleCancel
   useEffect(() => {
     const onKeyDown = (e) => { if (e.key === 'Escape') cancelRef.current() }
     window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
+    const unlistenPromise = listen('cancel_countdown', () => cancelRef.current())
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+      unlistenPromise.then((fn) => fn()).catch(() => {})
+    }
   }, [])
 
   // Show nothing when not active (window is hidden anyway)

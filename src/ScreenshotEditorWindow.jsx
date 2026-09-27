@@ -1,13 +1,11 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
 import { listen } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
-import { homeDir } from '@tauri-apps/api/path'
-import { readFile, writeFile } from '@tauri-apps/plugin-fs'
 import { ask } from '@tauri-apps/plugin-dialog'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { MaterialSymbol } from './components/ui/MaterialSymbol'
 import { buildOutputPath } from './utils/fs'
-import { notifyError } from './utils/notify'
+import { notifyError, NOTIFICATION_MIRROR_EVENT } from './utils/notify'
 import { explainErrorShort } from './utils/errors'
 
 // ── Tool definitions ──────────────────────────────────────────────────────────
@@ -41,6 +39,14 @@ function drawArrow(ctx, x1, y1, x2, y2) {
   ctx.lineTo(x2 - headLen * Math.cos(angle + Math.PI / 6), y2 - headLen * Math.sin(angle + Math.PI / 6))
   ctx.closePath()
   ctx.fill()
+}
+
+// Write PNG bytes via the backend (raw IPC body; works for any save folder).
+// An empty path writes the clipboard temp file. Resolves to the path written.
+function writeImage(path, arrayBuffer) {
+  return invoke('write_image_file', new Uint8Array(arrayBuffer), {
+    headers: { 'x-path': encodeURIComponent(path) },
+  })
 }
 
 // ── Main component ────────────────────────────────────────────────────────────
@@ -156,7 +162,7 @@ function ScreenshotEditorWindow() {
     if (!path) return
     setLoadError(null)
     try {
-      const data = await readFile(path)
+      const data = new Uint8Array(await invoke('read_image_file', { path }))
       const blob = new Blob([data], { type: 'image/png' })
       const url = URL.createObjectURL(blob)
 
@@ -387,7 +393,7 @@ function ScreenshotEditorWindow() {
         return
       }
       const arrayBuffer = await blob.arrayBuffer()
-      await writeFile(savePath, new Uint8Array(arrayBuffer))
+      await writeImage(savePath, arrayBuffer)
       setImagePath(savePath)
       setHasAnnotations(false)
       showStatus(`Saved to ${savePath}`)
@@ -420,15 +426,13 @@ function ScreenshotEditorWindow() {
 
     try {
       // Save to a temp file and use xclip / wl-clipboard via Rust
-      const home = await homeDir()
-      const tmpPath = `${home}/.cache/linux-capture-clipboard.png`
       const blob = await new Promise((res) => canvas.toBlob(res, 'image/png'))
       if (!blob) {
         showStatus('Copy failed — the image could not be encoded (it may be too large). Save it instead.', true)
         return
       }
       const arrayBuffer = await blob.arrayBuffer()
-      await writeFile(tmpPath, new Uint8Array(arrayBuffer))
+      const tmpPath = await writeImage('', arrayBuffer)
       await invoke('copy_image_to_clipboard', { path: tmpPath })
       showStatus('Copied to clipboard ✓')
     } catch (err) {
@@ -483,6 +487,16 @@ function ScreenshotEditorWindow() {
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [handleUndo, handleRedo, handleSave, handleCopy, handleDiscard])
+
+  // The main window is hidden while the editor is open — surface its problems here
+  useEffect(() => {
+    const unlistenPromise = listen(NOTIFICATION_MIRROR_EVENT, ({ payload }) => {
+      if (payload.type === 'error' || payload.type === 'warning') {
+        showStatus([payload.message, payload.hint].filter(Boolean).join(' — '), true)
+      }
+    })
+    return () => { unlistenPromise.then((fn) => fn()).catch(() => {}) }
+  }, [showStatus])
 
   // ── Listen for editor open event ──────────────────────────────────────────
 

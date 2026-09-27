@@ -1,6 +1,7 @@
 // Capture actions shared by the main window UI, global shortcuts and the
 // overlay windows. Every action reports failures to the user via notify().
 import { invoke } from '@tauri-apps/api/core'
+import { emit } from '@tauri-apps/api/event'
 import { save as saveDialog } from '@tauri-apps/plugin-dialog'
 import { useAppStore } from '../store/appStore'
 import { countdownSeconds } from '../store/settingsStore'
@@ -200,6 +201,10 @@ export async function startRecordingFlow(regionOverride = null) {
     notifyInfo('A recording is already in progress')
     return
   }
+  if (app.countdownActive) {
+    notifyInfo('The countdown is already running', 'Press Start/Stop again or Esc to cancel it.')
+    return
+  }
   if (busy) return
   busy = true
   try {
@@ -246,23 +251,30 @@ export async function beginRecording() {
   const { region, area } = JSON.parse(localStorage.getItem(STORAGE_KEYS.captureTarget) || '{}')
 
   const outputPath = await buildOutputPath(settings.video.format, settings)
-  localStorage.setItem(STORAGE_KEYS.recordingStartedAt, String(Date.now()))
 
-  await invoke('start_recording', {
-    config: {
-      width: region?.width || 0,
-      height: region?.height || 0,
-      captureX: region?.x,
-      captureY: region?.y,
-      outputPath,
-    },
-    settings,
-  })
-
+  // Get our own windows off screen before ffmpeg starts grabbing it
   await invoke('hide_countdown_window').catch(() => {})
-  await delay(150)
   await invoke('hide_main_window').catch((err) => warnAboutError('The main window could not be hidden, so it may appear in the recording', err,
     'Minimize the window manually, or use a Window/Region capture that excludes it.'))
+  await delay(200)
+
+  localStorage.setItem(STORAGE_KEYS.recordingStartedAt, String(Date.now()))
+  try {
+    await invoke('start_recording', {
+      config: {
+        width: region?.width || 0,
+        height: region?.height || 0,
+        captureX: region?.x,
+        captureY: region?.y,
+        outputPath,
+      },
+      settings,
+    })
+  } catch (err) {
+    // Bring the UI back so the error is visible
+    await invoke('show_main_window').catch(() => {})
+    throw err
+  }
 
   // The controls pill is the only way back while the main window is hidden
   try {
@@ -280,6 +292,15 @@ export async function beginRecording() {
 let stopping = false
 
 /** Stop, save (prompting if auto-save is off) and reveal the recording. */
+/** Abort a running pre-recording countdown (separate window or in-app). */
+export async function cancelCountdown() {
+  const app = useAppStore.getState()
+  if (app.activeView === 'countdown') app.setActiveView('main')
+  await emit('cancel_countdown').catch(() => {})
+  app.setCountdownActive(false)
+  notifyInfo('Recording cancelled')
+}
+
 export async function stopRecording() {
   if (stopping) return
   stopping = true
@@ -358,7 +379,8 @@ export async function toggleWebcam() {
 
 export async function toggleMicMute() {
   try {
-    const muted = await invoke('toggle_mic_mute')
+    const settings = await currentSettings()
+    const muted = await invoke('toggle_mic_mute', { source: settings.audio.micSource })
     notifyInfo(muted ? 'Microphone muted' : 'Microphone unmuted')
   } catch (err) {
     notifyError("Couldn't mute or unmute the microphone", err)

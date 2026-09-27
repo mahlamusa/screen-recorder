@@ -6,6 +6,9 @@ import { explainError, rawErrorMessage } from './errors'
 export const windowLabel = new URLSearchParams(window.location.search).get('window') || 'main'
 
 export const NOTIFICATION_EVENT = 'app_notification'
+// Re-broadcast of every toast so windows that are on screen while the main
+// window is hidden (recording controls, screenshot editor) can show it.
+export const NOTIFICATION_MIRROR_EVENT = 'app_notification_shown'
 
 /** Turn anything thrown by invoke()/plugins into a readable string. */
 export const errorMessage = rawErrorMessage
@@ -19,10 +22,16 @@ export function notify(type, message, detail, hint) {
   const payload = { type, message, detail: detail || undefined, hint: hint || undefined }
   if (type === 'error') console.error(message, detail || '', hint || '')
   if (windowLabel === 'main') {
-    useToastStore.getState().push(payload)
+    showInMainWindow(payload)
   } else {
     emit(NOTIFICATION_EVENT, payload).catch((err) => console.error('Could not deliver notification:', err))
   }
+}
+
+/** Add a toast in the main window and mirror it to the helper windows. */
+export function showInMainWindow(payload) {
+  useToastStore.getState().push(payload)
+  emit(NOTIFICATION_MIRROR_EVENT, payload).catch(() => {})
 }
 
 export const notifySuccess = (message, detail) => notify('success', message, detail)

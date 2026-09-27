@@ -9,10 +9,14 @@ import { notifyError } from './utils/notify'
 function WebcamBubbleWindow() {
   const videoRef = useRef(null)
   const streamRef = useRef(null)
+  // Bumped on every open/close so a camera request that resolves after the
+  // bubble was closed (or reopened) is discarded instead of left running
+  const generationRef = useRef(0)
   const [style, setStyle] = useState(() => useAppStore.getState())
   const [error, setError] = useState(null)
 
   const stopStream = () => {
+    generationRef.current += 1
     streamRef.current?.getTracks().forEach((t) => t.stop())
     streamRef.current = null
     if (videoRef.current) videoRef.current.srcObject = null
@@ -20,6 +24,7 @@ function WebcamBubbleWindow() {
 
   const startStream = async () => {
     stopStream()
+    const generation = generationRef.current
     setError(null)
     // Pick up the webcam settings chosen in the main window
     await useAppStore.persist.rehydrate()
@@ -29,9 +34,14 @@ function WebcamBubbleWindow() {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: app.selectedVideoDevice ? { deviceId: { ideal: app.selectedVideoDevice } } : true,
       })
+      if (generation !== generationRef.current) {
+        stream.getTracks().forEach((t) => t.stop())
+        return
+      }
       streamRef.current = stream
       if (videoRef.current) videoRef.current.srcObject = stream
     } catch (err) {
+      if (generation !== generationRef.current) return
       setError('Camera unavailable')
       notifyError("The webcam couldn't be started — the recording continues without it", err)
     }

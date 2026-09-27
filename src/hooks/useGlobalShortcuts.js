@@ -4,12 +4,17 @@ import { useSettingsStore } from '../store/settingsStore'
 import { useAppStore } from '../store/appStore'
 import { notify } from '../utils/notify'
 import {
-  startRecordingFlow, stopRecording, togglePause, takeScreenshot,
+  startRecordingFlow, stopRecording, cancelCountdown, togglePause, takeScreenshot,
   toggleWebcam, toggleMicMute, toggleMainWindow,
 } from '../utils/captureActions'
 
 export const SHORTCUT_ACTIONS = {
-  startStop: () => (useAppStore.getState().isRecording ? stopRecording() : startRecordingFlow()),
+  startStop: () => {
+    const { isRecording, countdownActive } = useAppStore.getState()
+    if (isRecording) return stopRecording()
+    if (countdownActive) return cancelCountdown()
+    return startRecordingFlow()
+  },
   pauseResume: togglePause,
   screenshot: takeScreenshot,
   toggleWebcam,
@@ -20,6 +25,7 @@ export const SHORTCUT_ACTIONS = {
 /** Register the configured global shortcuts; re-register whenever they change. */
 export function useGlobalShortcuts() {
   const shortcuts = useSettingsStore((s) => s.settings.shortcuts)
+  const suspended = useAppStore((s) => s.capturingShortcut)
 
   useEffect(() => {
     let cancelled = false
@@ -30,6 +36,7 @@ export function useGlobalShortcuts() {
       } catch (err) {
         console.error('Could not clear global shortcuts:', err)
       }
+      if (suspended) return
       const failures = []
       for (const [id, action] of Object.entries(SHORTCUT_ACTIONS)) {
         const combo = shortcuts[id]
@@ -55,7 +62,7 @@ export function useGlobalShortcuts() {
 
     apply()
     return () => { cancelled = true }
-  }, [shortcuts])
+  }, [shortcuts, suspended])
 
   useEffect(() => () => { unregisterAll().catch(() => {}) }, [])
 }

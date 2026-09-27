@@ -11,6 +11,8 @@ export const useAppStore = create(
       recordingElapsed: 0,
       selectedWindow: null,  // { id, name, x, y, width, height } | null
       selectedScreen: null,  // { id, name, x, y, width, height } | null
+      countdownActive: false,       // a pre-recording countdown is running
+      capturingShortcut: false,     // Settings → Shortcuts is recording a key combo
 
       // ── Persisted preferences ────────────────────────────────────────────
       theme: 'dark',
@@ -42,6 +44,8 @@ export const useAppStore = create(
       setSelectedVideoDevice: (device) => set({ selectedVideoDevice: device }),
       setSelectedWindow: (win) => set({ selectedWindow: win }),
       setSelectedScreen: (screen) => set({ selectedScreen: screen }),
+      setCountdownActive: (countdownActive) => set({ countdownActive }),
+      setCapturingShortcut: (capturingShortcut) => set({ capturingShortcut }),
       setWebcamEnabled: (enabled) => set({ webcamEnabled: enabled }),
       setWebcamShape: (shape) => set({ webcamShape: shape }),
       setWebcamPosition: (position) => set({ webcamPosition: position }),

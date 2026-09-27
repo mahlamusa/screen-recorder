@@ -37,6 +37,8 @@ function App() {
       listen('request_stop_recording', () => stopRecording()),
       // The region selector hands back the area to record
       listen('region_selected_for_recording', (event) => startRecordingFlow(event.payload)),
+      // The countdown window reports when it runs so Start/Stop can cancel it
+      listen('countdown_state', (event) => useAppStore.getState().setCountdownActive(!!event.payload?.active)),
     ]
     return () => { unlisteners.forEach((p) => p.then((fn) => fn()).catch(() => {})) }
   }, [setRecording, setPaused, resetRecordingElapsed])
