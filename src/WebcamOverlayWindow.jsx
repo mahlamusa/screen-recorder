@@ -1,77 +1,64 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { getCurrentWindow } from '@tauri-apps/api/window'
-import { listen } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
-import { open } from '@tauri-apps/plugin-shell'
 import { MaterialSymbol } from './components/ui/MaterialSymbol'
+import { notifyError, NOTIFICATION_MIRROR_EVENT } from './utils/notify'
+import { hideWindow, restoreMainWindow } from './utils/windows'
+import { useTauriEvent } from './hooks/useTauriEvent'
+import { useRecordingClock, formatDuration } from './hooks/useRecordingClock'
 
+// Floating recording-controls pill shown while recording.
 function WebcamOverlayWindow() {
-  const [isPaused, setIsPaused] = useState(false)
-  const [elapsed, setElapsed] = useState(0)
+  const [pending, setPending] = useState(null) // 'pause' | 'stop' | null
+  const [message, setMessage] = useState(null) // { type, message, detail }
+  const messageTimer = useRef(null)
+  const { elapsed, isPaused } = useRecordingClock()
 
-  // Elapsed timer — derived from the timestamp saved before recording started
   useEffect(() => {
-    const startedAt = parseInt(localStorage.getItem('linuxCapture_recordingStartedAt') || String(Date.now()), 10)
-
-    const tick = () => {
-      if (!isPaused) {
-        setElapsed(Math.floor((Date.now() - startedAt) / 1000))
-      }
-    }
-
-    tick()
-    const interval = setInterval(tick, 1000)
-    return () => clearInterval(interval)
-  }, [isPaused])
-
-  // Listen for pause/resume events from the main window
-  useEffect(() => {
-    let unlistenPaused, unlistenResumed
-
-    listen('recording_paused', () => setIsPaused(true)).then(fn => { unlistenPaused = fn })
-    listen('recording_resumed', () => setIsPaused(false)).then(fn => { unlistenResumed = fn })
-
     getCurrentWindow().setAlwaysOnTop(true).catch(console.error)
-
-    return () => {
-      unlistenPaused?.()
-      unlistenResumed?.()
-    }
   }, [])
 
-  const formatTime = (s) => {
-    const m = Math.floor(s / 60)
-    return `${String(m).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`
-  }
+  // Pause state comes from the backend clock, so pauses from the main
+  // window or shortcuts are reflected here too
+  useTauriEvent('recording_controls_opened', () => { setPending(null); setMessage(null) })
+  useTauriEvent('recording_stopped', () => setPending(null))
 
-  const handleStopRecording = async () => {
-    try {
-      const outputPath = await invoke('stop_recording')
-      if (outputPath) {
-        const dir = outputPath.substring(0, outputPath.lastIndexOf('/'))
-        await open(dir)
-      }
-    } catch (err) {
-      console.error('Failed to stop recording:', err)
-    }
-    try { await invoke('show_and_hide_overlay') } catch (_) {}
-  }
+  // The main window is hidden while recording, so show its messages here
+  // (including failures reported by this window). Hover for the full text.
+  useTauriEvent(NOTIFICATION_MIRROR_EVENT, (payload) => {
+    if (payload.type === 'success') return
+    clearTimeout(messageTimer.current)
+    setMessage({ ...payload, detail: [payload.detail, payload.hint].filter(Boolean).join(' ') })
+    messageTimer.current = setTimeout(() => setMessage(null), payload.type === 'info' ? 3000 : 8000)
+  })
 
-  const handlePauseResume = async () => {
+  const act = (name, action, failure, hint) => async () => {
+    if (pending) return
+    setPending(name)
     try {
-      if (isPaused) {
-        await invoke('resume_recording')
-      } else {
-        await invoke('pause_recording')
-      }
+      await action()
     } catch (err) {
-      console.error('Failed to pause/resume:', err)
+      notifyError(failure, err, hint)
+    } finally {
+      // 'stop' stays pending until recording_stopped arrives
+      if (name !== 'stop') setPending(null)
     }
   }
+
+  const handlePauseResume = act('pause',
+    () => invoke(isPaused ? 'resume_recording' : 'pause_recording'),
+    isPaused ? "Couldn't resume" : "Couldn't pause")
+
+  const handleStopRecording = act('stop',
+    () => invoke('stop_recording').catch((err) => { setPending(null); throw err }),
+    "Couldn't stop", 'Open the main window (expand button) and press Stop Recording there.')
 
   const handleShowMainWindow = async () => {
-    try { await invoke('show_and_hide_overlay') } catch (_) {}
+    await hideWindow('webcam-overlay').catch(() => {})
+    await restoreMainWindow()
   }
+
+  const tone = message?.type === 'info' ? 'blue' : message?.type === 'warning' ? 'yellow' : 'red'
 
   return (
     <div
@@ -81,20 +68,29 @@ function WebcamOverlayWindow() {
       {/* Pill-shaped recording bar — draggable */}
       <div
         data-tauri-drag-region
-        className="flex items-center gap-2 px-4 h-12 bg-black/85 backdrop-blur-md rounded-full border border-white/10 shadow-2xl shadow-black/50"
+        title={message ? `${message.message}: ${message.detail}` : undefined}
+        className={`flex items-center gap-2 px-4 h-12 bg-black/85 backdrop-blur-md rounded-full border shadow-2xl shadow-black/50 transition-colors ${
+          !message ? 'border-white/10' : { blue: 'border-blue-400/60', yellow: 'border-yellow-400/70', red: 'border-red-500/70' }[tone]
+        }`}
       >
         {/* REC / PAUSED indicator */}
         <div className="flex items-center gap-1.5 select-none" data-tauri-drag-region>
           <div className={`size-2 rounded-full flex-shrink-0 ${isPaused ? 'bg-yellow-400' : 'bg-red-500 animate-pulse'}`} />
           <span className="text-white text-[11px] font-bold tracking-widest w-14" data-tauri-drag-region>
-            {isPaused ? 'PAUSED' : 'REC'}
+            {pending === 'stop' ? 'SAVING' : isPaused ? 'PAUSED' : 'REC'}
           </span>
         </div>
 
-        {/* Elapsed time */}
-        <span className="text-white/60 text-[11px] font-mono tabular-nums" data-tauri-drag-region>
-          {formatTime(elapsed)}
-        </span>
+        {/* Elapsed time, or the error when something failed */}
+        {message ? (
+          <span className={`text-[11px] font-semibold max-w-[140px] truncate ${{ blue: 'text-blue-300', yellow: 'text-yellow-300', red: 'text-red-400' }[tone]}`} data-tauri-drag-region>
+            {message.message}
+          </span>
+        ) : (
+          <span className="text-white/60 text-[11px] font-mono tabular-nums" data-tauri-drag-region>
+            {formatDuration(elapsed)}
+          </span>
+        )}
 
         {/* Divider */}
         <div className="w-px h-4 bg-white/15 mx-1 flex-shrink-0" data-tauri-drag-region />
@@ -102,10 +98,14 @@ function WebcamOverlayWindow() {
         {/* Pause / Resume */}
         <button
           onClick={handlePauseResume}
-          className="size-7 flex items-center justify-center rounded-full hover:bg-white/15 text-white/70 hover:text-white transition-colors"
+          disabled={!!pending}
+          className="size-7 flex items-center justify-center rounded-full hover:bg-white/15 text-white/70 hover:text-white transition-colors disabled:opacity-40"
           title={isPaused ? 'Resume' : 'Pause'}
         >
-          <MaterialSymbol icon={isPaused ? 'play_arrow' : 'pause'} className="text-sm" />
+          <MaterialSymbol
+            icon={pending === 'pause' ? 'progress_activity' : isPaused ? 'play_arrow' : 'pause'}
+            className={`text-sm ${pending === 'pause' ? 'animate-spin' : ''}`}
+          />
         </button>
 
         {/* Show main window */}
@@ -120,10 +120,14 @@ function WebcamOverlayWindow() {
         {/* Stop recording */}
         <button
           onClick={handleStopRecording}
-          className="size-7 flex items-center justify-center rounded-full bg-red-500/80 hover:bg-red-500 text-white transition-colors"
+          disabled={!!pending}
+          className="size-7 flex items-center justify-center rounded-full bg-red-500/80 hover:bg-red-500 text-white transition-colors disabled:opacity-60"
           title="Stop Recording"
         >
-          <MaterialSymbol icon="stop" className="text-sm" />
+          <MaterialSymbol
+            icon={pending === 'stop' ? 'progress_activity' : 'stop'}
+            className={`text-sm ${pending === 'stop' ? 'animate-spin' : ''}`}
+          />
         </button>
       </div>
     </div>

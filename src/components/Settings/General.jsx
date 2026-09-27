@@ -1,18 +1,20 @@
 import { useSettingsStore } from '../../store/settingsStore'
 import { MaterialSymbol } from '../ui/MaterialSymbol'
-import { useState } from 'react'
+import { SettingsFooter } from './SettingsFooter'
 
 export function General() {
-  const { settings, updateVideo, updateRecording, saveSettings, resetToDefaults } = useSettingsStore()
-  const [saveStatus, setSaveStatus] = useState(null) // 'saved' | 'error' | null
+  const { settings, updateVideo, updateRecording } = useSettingsStore()
 
   const resolutions = [
+    { value: 'native', label: 'Native (capture size)' },
     { value: '3840x2160', label: '4K (3840 x 2160)' },
+    { value: '2560x1440', label: '1440p (2560 x 1440)' },
     { value: '1920x1080', label: '1080p (1920 x 1080)' },
     { value: '1280x720', label: '720p (1280 x 720)' },
   ]
 
   const frameRates = [
+    { value: 120, label: '120 fps' },
     { value: 60, label: '60 fps' },
     { value: 30, label: '30 fps' },
     { value: 24, label: '24 fps' },
@@ -27,17 +29,17 @@ export function General() {
 
   const cursorOptions = [
     { value: 'Always', label: 'Always Visible' },
-    { value: 'OnClick', label: 'Only when clicking' },
     { value: 'Hidden', label: 'Hidden' },
   ]
 
   const shortcuts = [
-    { icon: 'fiber_manual_record', label: 'Start/Stop Recording', keys: ['Ctrl', 'Alt', 'R'] },
-    { icon: 'pause', label: 'Pause/Resume Recording', keys: ['Ctrl', 'Alt', 'P'] },
-    { icon: 'screenshot_region', label: 'Take Screenshot', keys: ['Ctrl', 'P'] },
-    { icon: 'person_pin_circle', label: 'Toggle Webcam', keys: ['Ctrl', 'Alt', 'W'] },
-    { icon: 'mic_off', label: 'Mute Microphone', keys: ['Ctrl', 'Alt', 'M'] },
-  ]
+    { id: 'startStop', icon: 'fiber_manual_record', label: 'Start/Stop Recording' },
+    { id: 'pauseResume', icon: 'pause', label: 'Pause/Resume Recording' },
+    { id: 'screenshot', icon: 'screenshot_region', label: 'Take Screenshot' },
+    { id: 'toggleWebcam', icon: 'person_pin_circle', label: 'Toggle Webcam' },
+    { id: 'muteMic', icon: 'mic_off', label: 'Mute Microphone' },
+    { id: 'showHide', icon: 'visibility', label: 'Show/Hide App' },
+  ].map((s) => ({ ...s, keys: (settings.shortcuts[s.id] || '').split('+').map((k) => k.trim()).filter(Boolean) }))
 
   return (
     <div className="p-8 max-w-4xl mx-auto">
@@ -117,7 +119,10 @@ export function General() {
 
         {/* Shortcuts Summary */}
         <section className="space-y-6">
-          <h3 className="text-xl font-bold tracking-tight">Keyboard Shortcuts</h3>
+          <div className="flex items-center justify-between">
+            <h3 className="text-xl font-bold tracking-tight">Keyboard Shortcuts</h3>
+            <span className="text-xs text-slate-500">Change them under Settings → Shortcuts</span>
+          </div>
           <div className="space-y-3">
             {shortcuts.map((shortcut) => (
               <div
@@ -131,6 +136,7 @@ export function General() {
                   <span className="font-medium">{shortcut.label}</span>
                 </div>
                 <div className="flex gap-2">
+                  {shortcut.keys.length === 0 && <span className="text-xs text-slate-500">Not set</span>}
                   {shortcut.keys.map((key, i) => (
                     <kbd
                       key={i}
@@ -150,43 +156,7 @@ export function General() {
         </section>
       </div>
 
-      {/* Footer Actions */}
-      <div className="flex items-center justify-between pt-8 mt-8 border-t border-slate-200 dark:border-slate-800">
-        {saveStatus === 'saved' && (
-          <span className="text-sm text-green-500 flex items-center gap-1">
-            <MaterialSymbol icon="check_circle" className="text-sm" />
-            Settings saved successfully
-          </span>
-        )}
-        {saveStatus === 'error' && (
-          <span className="text-sm text-red-500 flex items-center gap-1">
-            <MaterialSymbol icon="error" className="text-sm" />
-            Failed to save settings
-          </span>
-        )}
-        {saveStatus === null && <span />}
-        <div className="flex items-center justify-end gap-4">
-          <button
-            onClick={() => {
-              resetToDefaults()
-              setSaveStatus(null)
-            }}
-            className="px-6 py-2.5 rounded-lg font-semibold text-sm hover:bg-slate-200 dark:hover:bg-slate-800 transition-colors"
-          >
-            Reset to Defaults
-          </button>
-          <button
-            onClick={async () => {
-              const success = await saveSettings()
-              setSaveStatus(success ? 'saved' : 'error')
-              setTimeout(() => setSaveStatus(null), 3000)
-            }}
-            className="px-8 py-2.5 rounded-lg bg-primary text-white font-semibold text-sm hover:opacity-90 transition-opacity shadow-lg shadow-primary/25"
-          >
-            Save Changes
-          </button>
-        </div>
-      </div>
+      <SettingsFooter />
     </div>
   )
 }

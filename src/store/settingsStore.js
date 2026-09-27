@@ -2,21 +2,23 @@ import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
 import { invoke } from '@tauri-apps/api/core'
 
-const defaultSettings = {
+// Keep in sync with the Settings struct in src-tauri/src/main.rs
+export const defaultSettings = {
   video: {
-    resolution: '1920x1080',
+    resolution: '1920x1080', // 'native' or 'WxH'
     fps: 60,
-    bitrate: 25,
-    format: 'mp4',
-    encoder: 'libx264',
-    smartOptimize: true,
+    bitrate: 25,             // Mbps
+    format: 'mp4',           // mp4 | webm | mov | avi
+    encoder: 'libx264',      // used for MP4 only
+    smartOptimize: true,     // never upscale captures smaller than the resolution
   },
   audio: {
-    systemSource: 'default',
-    micSource: 'default',
+    systemSource: 'default', // PulseAudio monitor source
+    micSource: 'default',    // PulseAudio source, or 'none'
     micGain: 50,
-    outputFormat: 'aac',
+    outputFormat: 'aac',     // aac | mp3 | flac
     muteSystemAudio: false,
+    bitrate: 256,            // kbps (ignored for FLAC)
   },
   storage: {
     savePath: '~/Videos/Captures',
@@ -33,15 +35,35 @@ const defaultSettings = {
     showHide: 'Ctrl+Alt+H',
   },
   recording: {
-    countdownTimer: 'Off',
-    showCursor: 'Always',
+    countdownTimer: 'Off', // Off | 3s | 5s | 10s
+    showCursor: 'Always',  // Always | Hidden
   },
 }
+
+/** Fill in missing keys from defaults and migrate retired values. */
+export function normalizeSettings(raw) {
+  const merged = {}
+  for (const section of Object.keys(defaultSettings)) {
+    merged[section] = { ...defaultSettings[section], ...(raw?.[section] || {}) }
+  }
+  if (!['Always', 'Hidden'].includes(merged.recording.showCursor)) merged.recording.showCursor = 'Always'
+  if (!['Off', '3s', '5s', '10s'].includes(merged.recording.countdownTimer)) merged.recording.countdownTimer = 'Off'
+  return merged
+}
+
+/** 'Off' → 0, '5s' → 5 */
+export function countdownSeconds(settings) {
+  return parseInt(settings.recording.countdownTimer, 10) || 0
+}
+
+const snapshot = (settings) => JSON.stringify(settings)
 
 export const useSettingsStore = create(
   persist(
     (set, get) => ({
       settings: defaultSettings,
+      // JSON of the settings as last written to disk; differs → unsaved changes
+      savedSnapshot: null,
 
       updateVideo: (key, value) => set((state) => ({
         settings: { ...state.settings, video: { ...state.settings.video, [key]: value } }
@@ -65,33 +87,41 @@ export const useSettingsStore = create(
 
       resetToDefaults: () => set({ settings: defaultSettings }),
 
+      /** Write settings to disk. Throws with a readable message on failure. */
       saveSettings: async () => {
         const { settings } = get()
-        try {
-          await invoke('save_settings', { settings })
-          return true
-        } catch (err) {
-          console.error('Failed to save settings:', err)
-          return false
-        }
+        const path = await invoke('save_settings', { settings })
+        set({ savedSnapshot: snapshot(settings) })
+        return path
       },
 
+      /**
+       * Load settings from disk. Returns false when nothing has been saved
+       * yet (the locally persisted copy stays in use). Throws on failure.
+       */
       loadSettings: async () => {
-        try {
-          const loadedSettings = await invoke('load_settings')
-          if (loadedSettings) {
-            set({ settings: loadedSettings })
-          }
-          return loadedSettings
-        } catch (err) {
-          console.error('Failed to load settings:', err)
-          return null
+        const loaded = await invoke('load_settings')
+        if (!loaded) {
+          set({ savedSnapshot: snapshot(get().settings) })
+          return false
         }
+        const settings = normalizeSettings(loaded)
+        set({ settings, savedSnapshot: snapshot(settings) })
+        return true
       },
     }),
     {
       name: 'screen-recorder-settings',
-      partialize: (state) => ({ settings: state.settings }),
+      partialize: (state) => ({ settings: state.settings, savedSnapshot: state.savedSnapshot }),
+      merge: (persisted, current) => ({
+        ...current,
+        ...(persisted || {}),
+        settings: normalizeSettings(persisted?.settings),
+      }),
     }
   )
 )
+
+/** True when the in-memory settings differ from what was last saved to disk. */
+export const useHasUnsavedChanges = () =>
+  useSettingsStore((s) => s.savedSnapshot !== null && snapshot(s.settings) !== s.savedSnapshot)

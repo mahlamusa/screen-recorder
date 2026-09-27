@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react'
+import { explainErrorShort } from '../utils/errors'
 
 async function tryGetPermission(constraints) {
   try {
@@ -10,10 +11,12 @@ async function tryGetPermission(constraints) {
   }
 }
 
-export function useMediaDevices() {
+/** Pass { video: false } to list microphones without switching the camera on. */
+export function useMediaDevices({ video = true } = {}) {
   const [videoDevices, setVideoDevices] = useState([])
   const [audioDevices, setAudioDevices] = useState([])
   const [isLoading, setIsLoading] = useState(true)
+  const [error, setError] = useState(null)
 
   useEffect(() => {
     let mounted = true
@@ -21,8 +24,8 @@ export function useMediaDevices() {
     const getDevices = async () => {
       try {
         // Request permissions separately so a missing mic doesn't block camera labels
-        const gotBoth = await tryGetPermission({ video: true, audio: true })
-        if (!gotBoth) {
+        const gotAll = await tryGetPermission({ video, audio: true })
+        if (!gotAll && video) {
           await tryGetPermission({ video: true })
           await tryGetPermission({ audio: true })
         }
@@ -35,6 +38,7 @@ export function useMediaDevices() {
         }
       } catch (err) {
         console.error('Error enumerating media devices:', err)
+        if (mounted) setError(`Cameras couldn't be listed: ${explainErrorShort(err)}`)
       } finally {
         if (mounted) setIsLoading(false)
       }
@@ -42,7 +46,7 @@ export function useMediaDevices() {
 
     getDevices()
     return () => { mounted = false }
-  }, [])
+  }, [video])
 
-  return { videoDevices, audioDevices, isLoading }
+  return { videoDevices, audioDevices, isLoading, error }
 }

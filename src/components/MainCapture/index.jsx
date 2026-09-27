@@ -1,234 +1,68 @@
-import { useEffect } from 'react'
+import { useState } from 'react'
+import { invoke } from '@tauri-apps/api/core'
 import { useAppStore } from '../../store/appStore'
 import { useSettingsStore } from '../../store/settingsStore'
 import { MaterialSymbol } from '../ui/MaterialSymbol'
 import { CaptureArea } from './CaptureArea'
 import { InputDevices } from './InputDevices'
 import { WebcamOverlay } from './WebcamOverlay'
-import { homeDir } from '@tauri-apps/api/path'
-import { invoke } from '@tauri-apps/api/core'
-import { mkdir } from '@tauri-apps/plugin-fs'
-import { generateScreenshotFilename } from '../../utils/fs'
+import { useDiskSpace, formatBytes } from '../../hooks/useDiskSpace'
+import { notifyError } from '../../utils/notify'
+import { hideWindow } from '../../utils/windows'
+import { useRecordingClock, formatDuration } from '../../hooks/useRecordingClock'
+import {
+  takeScreenshot, startRecordingFlow, stopRecording, togglePause, openRecordingsFolder,
+} from '../../utils/captureActions'
 
-const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms))
+const countdownOptions = [
+  { value: 'Off', label: 'Delay: Off' },
+  { value: '3s', label: 'Delay: 3s' },
+  { value: '5s', label: 'Delay: 5s' },
+  { value: '10s', label: 'Delay: 10s' },
+]
 
 export function MainCapture() {
   const savePath = useSettingsStore((state) => state.settings.storage.savePath)
+  const diskWarningMB = useSettingsStore((state) => state.settings.storage.diskWarningMB)
+  const countdownTimer = useSettingsStore((state) => state.settings.recording.countdownTimer)
+  const updateRecording = useSettingsStore((state) => state.updateRecording)
 
-  const {
-    setActiveView,
-    activeTab,
-    setActiveTab,
-    delaySeconds,
-    setDelaySeconds,
-    setCountdownValue,
-    isRecording,
-    setRecording,
-    isPaused,
-    setPaused,
-    recordingElapsed,
-    incrementRecordingElapsed,
-    resetRecordingElapsed,
-    webcamEnabled,
-    captureMode,
-    selectedWindow,
-    selectedScreen,
-  } = useAppStore()
+  const activeTab = useAppStore((s) => s.activeTab)
+  const setActiveTab = useAppStore((s) => s.setActiveTab)
+  const isRecording = useAppStore((s) => s.isRecording)
+  const isPaused = useAppStore((s) => s.isPaused)
+  const { elapsed } = useRecordingClock(isRecording)
 
-  // Timer for recording elapsed time
-  useEffect(() => {
-    let interval
-    if (isRecording && !isPaused) {
-      interval = setInterval(() => {
-        incrementRecordingElapsed()
-      }, 1000)
-    }
-    return () => clearInterval(interval)
-  }, [isRecording, isPaused, incrementRecordingElapsed])
+  // Which action is in flight, so buttons can show progress and ignore repeat clicks
+  const [pending, setPending] = useState(null) // 'capture' | 'stop' | 'pause' | null
+  const { info: disk, error: diskError } = useDiskSpace(savePath, isRecording)
+  const lowDisk = disk && disk.availableBytes < diskWarningMB * 1024 * 1024
 
-  // Resolve the configured save path, expanding a leading ~ to the home directory
-  const resolvedSavePath = async () => {
-    if (savePath && !savePath.startsWith('~')) return savePath
-    const home = await homeDir()
-    return savePath ? savePath.replace(/^~/, home) : `${home}/Videos/Captures`
-  }
-
-  // ── Screenshot ────────────────────────────────────────────────────────────
-  const handleTakeScreenshot = async () => {
-    if (captureMode === 'region') {
-      // Open the interactive region selector; it handles capturing,
-      // opening the editor, and restoring the main window on cancel.
-      try {
-        // Write the screen origin so RegionSelectorWindow can translate
-        // window-relative pointer coords into absolute x11grab coordinates.
-        if (selectedScreen) {
-          localStorage.setItem('linuxCapture_regionScreenX', String(selectedScreen.x))
-          localStorage.setItem('linuxCapture_regionScreenY', String(selectedScreen.y))
-        } else {
-          localStorage.removeItem('linuxCapture_regionScreenX')
-          localStorage.removeItem('linuxCapture_regionScreenY')
-        }
-
-        await invoke('hide_main_window')
-        await delay(300)
-        // Pass the selected screen bounds so the Rust side can move the
-        // overlay window to the correct monitor instead of always using maximize().
-        await invoke('show_region_selector', selectedScreen ? {
-          screenX: selectedScreen.x,
-          screenY: selectedScreen.y,
-          screenWidth: selectedScreen.width,
-          screenHeight: selectedScreen.height,
-        } : {})
-      } catch (err) {
-        console.error('Failed to open region selector:', err)
-        await invoke('show_main_window').catch(() => {})
-      }
-      return
-    }
-
-    // Window / Screen / All Screens modes: capture then open the editor
+  const run = (name, action) => async () => {
+    if (pending) return
+    setPending(name)
     try {
-      await invoke('hide_main_window')
-      await delay(300)
-
-      const dir = await resolvedSavePath()
-      await mkdir(dir, { recursive: true })
-      const filePath = `${dir}/${generateScreenshotFilename()}`
-
-      if (captureMode === 'window' && selectedWindow) {
-        await invoke('take_screenshot_region', {
-          x: selectedWindow.x,
-          y: selectedWindow.y,
-          width: selectedWindow.width,
-          height: selectedWindow.height,
-          outputPath: filePath,
-        })
-      } else if (captureMode === 'screen' && selectedScreen) {
-        await invoke('take_screenshot_region', {
-          x: selectedScreen.x,
-          y: selectedScreen.y,
-          width: selectedScreen.width,
-          height: selectedScreen.height,
-          outputPath: filePath,
-        })
-      } else {
-        // 'all' mode (or no window/screen selected): full-screen capture
-        await invoke('take_screenshot', { outputPath: filePath })
-      }
-
-      // Hand the captured image to the annotation editor
-      localStorage.setItem('linuxCapture_editorImagePath', filePath)
-      await invoke('show_screenshot_editor')
-    } catch (err) {
-      console.error('Screenshot failed:', err)
-      await invoke('show_main_window').catch(() => {})
+      await action()
+    } finally {
+      setPending(null)
     }
   }
 
-  // ── Recording ─────────────────────────────────────────────────────────────
-  const handleStartRecording = async () => {
-    if (activeTab === 'screenshot') {
-      handleTakeScreenshot()
-      return
-    }
-
-    const countdownSecs = delaySeconds > 0 ? delaySeconds : 3
-
-    // Save config to localStorage for the countdown window to read
-    localStorage.setItem('linuxCapture_countdownSeconds', String(countdownSecs))
-    localStorage.setItem('linuxCapture_webcamEnabled', String(webcamEnabled))
-
-    // Save capture region based on selected mode
-    localStorage.removeItem('linuxCapture_captureX')
-    localStorage.removeItem('linuxCapture_captureY')
-    localStorage.setItem('linuxCapture_captureWidth', '0')
-    localStorage.setItem('linuxCapture_captureHeight', '0')
-
-    if (captureMode === 'window' && selectedWindow) {
-      localStorage.setItem('linuxCapture_captureX', String(selectedWindow.x))
-      localStorage.setItem('linuxCapture_captureY', String(selectedWindow.y))
-      localStorage.setItem('linuxCapture_captureWidth', String(selectedWindow.width))
-      localStorage.setItem('linuxCapture_captureHeight', String(selectedWindow.height))
-    } else if (captureMode === 'screen' && selectedScreen) {
-      localStorage.setItem('linuxCapture_captureX', String(selectedScreen.x))
-      localStorage.setItem('linuxCapture_captureY', String(selectedScreen.y))
-      localStorage.setItem('linuxCapture_captureWidth', String(selectedScreen.width))
-      localStorage.setItem('linuxCapture_captureHeight', String(selectedScreen.height))
-    }
-
-    resetRecordingElapsed()
-
-    try {
-      await invoke('show_countdown_window')
-    } catch (err) {
-      console.error('Failed to show countdown window, using in-app fallback:', err)
-      // Fallback: use the in-app countdown overlay
-      setCountdownValue(countdownSecs)
-      setActiveView('countdown')
-    }
-  }
-
-  const handleStopRecording = async () => {
-    // Update UI state immediately
-    setRecording(false)
-    setPaused(false)
-
-    try {
-      await invoke('stop_recording')
-    } catch (err) {
-      console.error('Failed to stop recording:', err)
-    }
-
-    // Hide overlay and make sure the main window is visible
-    try { await invoke('hide_webcam_overlay') } catch (_) {}
-    try { await invoke('show_main_window') } catch (_) {}
-
-    // Open the recordings folder
-    try {
-      const dir = await resolvedSavePath()
-      await invoke('open_folder', { path: dir })
-    } catch (err) {
-      console.error('Failed to open recordings folder:', err)
-    }
-  }
-
-  const handlePauseResume = async () => {
-    try {
-      if (isPaused) {
-        await invoke('resume_recording')
-        setPaused(false)
-      } else {
-        await invoke('pause_recording')
-        setPaused(true)
-      }
-    } catch (err) {
-      console.error('Failed to pause/resume recording:', err)
-    }
-  }
-
-  const formatTime = (seconds) => {
-    const mins = Math.floor(seconds / 60)
-    const secs = seconds % 60
-    return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`
-  }
-
-  const handleOpenRecordings = async () => {
-    try {
-      const dir = await resolvedSavePath()
-      await mkdir(dir, { recursive: true })
-      await invoke('open_folder', { path: dir })
-    } catch (err) {
-      console.error('Failed to open recordings folder:', err)
-    }
-  }
+  const handleCapture = run('capture', () => (activeTab === 'screenshot' ? takeScreenshot() : startRecordingFlow()))
+  const handleStopRecording = run('stop', stopRecording)
+  const handlePauseResume = run('pause', togglePause)
 
   const handleHideToOverlay = async () => {
     try {
-      await invoke('hide_and_show_overlay')
+      await invoke('show_webcam_overlay')
+      await hideWindow('main')
     } catch (err) {
-      console.error('Failed to hide to overlay:', err)
+      notifyError("Couldn't switch to the floating recording controls", err,
+        'The recording is still running. Use Stop in this window instead.')
     }
   }
+
+  const spinner = <MaterialSymbol icon="progress_activity" className="text-2xl animate-spin" />
 
   return (
     <div className="w-full max-w-5xl mx-auto glass-panel shadow-2xl overflow-hidden flex flex-col h-full max-h-full">
@@ -240,13 +74,14 @@ export function MainCapture() {
               <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-red-400 opacity-75"></span>
               <span className="relative inline-flex rounded-full h-2 w-2 bg-red-500"></span>
             </span>
-            <span className="text-sm font-semibold text-red-400">Recording {formatTime(recordingElapsed)}</span>
+            <span className="text-sm font-semibold text-red-400">Recording {formatDuration(elapsed)}</span>
             {isPaused && <span className="text-xs text-yellow-400 ml-2">(PAUSED)</span>}
           </div>
           <div className="flex items-center gap-2">
             <button
               onClick={handlePauseResume}
-              className="px-3 py-1.5 text-sm font-medium rounded bg-slate-800 text-slate-300 hover:bg-slate-700 transition-colors"
+              disabled={!!pending}
+              className="px-3 py-1.5 text-sm font-medium rounded bg-slate-800 text-slate-300 hover:bg-slate-700 transition-colors disabled:opacity-50"
             >
               {isPaused ? 'Resume' : 'Pause'}
             </button>
@@ -307,7 +142,7 @@ export function MainCapture() {
         {isRecording ? (
           <div className="flex items-center justify-between gap-6">
             <div className="flex gap-4">
-              <button onClick={handleOpenRecordings} className="flex items-center gap-2 px-4 py-2 rounded-lg bg-slate-800/60 hover:bg-slate-800 text-slate-300 transition-all">
+              <button onClick={openRecordingsFolder} className="flex items-center gap-2 px-4 py-2 rounded-lg bg-slate-800/60 hover:bg-slate-800 text-slate-300 transition-all">
                 <MaterialSymbol icon="folder_open" className="text-lg" />
                 <span className="text-sm font-medium">Recordings</span>
               </button>
@@ -316,47 +151,49 @@ export function MainCapture() {
             <div className="flex gap-4">
               <button
                 onClick={handlePauseResume}
-                className={`flex items-center gap-3 px-8 h-14 rounded-xl font-bold text-lg transition-all ${
+                disabled={!!pending}
+                className={`flex items-center gap-3 px-8 h-14 rounded-xl font-bold text-lg transition-all disabled:opacity-60 ${
                   isPaused
                     ? 'bg-yellow-500 hover:bg-yellow-500/90 text-white shadow-lg shadow-yellow-500/20'
                     : 'bg-slate-700 hover:bg-slate-600 text-slate-300'
                 }`}
               >
-                <MaterialSymbol icon={isPaused ? "play_arrow" : "pause"} className="text-2xl" />
+                {pending === 'pause' ? spinner : <MaterialSymbol icon={isPaused ? 'play_arrow' : 'pause'} className="text-2xl" />}
                 {isPaused ? 'Resume' : 'Pause'}
               </button>
               <button
                 onClick={handleStopRecording}
-                className="flex items-center gap-3 px-8 h-14 bg-red-500 hover:bg-red-400 rounded-xl text-white font-bold text-lg shadow-2xl shadow-red-500/30 transition-all transform hover:scale-[1.02] active:scale-[0.98]"
+                disabled={!!pending}
+                className="flex items-center gap-3 px-8 h-14 bg-red-500 hover:bg-red-400 rounded-xl text-white font-bold text-lg shadow-2xl shadow-red-500/30 transition-all transform hover:scale-[1.02] active:scale-[0.98] disabled:opacity-60 disabled:hover:scale-100"
               >
-                <MaterialSymbol icon="stop" className="text-2xl" />
-                Stop Recording
+                {pending === 'stop' ? spinner : <MaterialSymbol icon="stop" className="text-2xl" />}
+                {pending === 'stop' ? 'Stopping…' : 'Stop Recording'}
               </button>
             </div>
 
             <div className="w-[120px] text-right">
               <div className="text-xs text-slate-500 font-mono">ELAPSED</div>
-              <div className="text-sm font-bold text-red-400">{formatTime(recordingElapsed)}</div>
+              <div className="text-sm font-bold text-red-400">{formatDuration(elapsed)}</div>
             </div>
           </div>
         ) : (
           <div className="flex items-center justify-between gap-6">
             <div className="flex gap-4">
-              <button onClick={handleOpenRecordings} className="flex items-center gap-2 px-4 py-2 rounded-lg bg-slate-800/60 hover:bg-slate-800 text-slate-300 transition-all">
+              <button onClick={openRecordingsFolder} className="flex items-center gap-2 px-4 py-2 rounded-lg bg-slate-800/60 hover:bg-slate-800 text-slate-300 transition-all">
                 <MaterialSymbol icon="folder_open" className="text-lg" />
                 <span className="text-sm font-medium">Recordings</span>
               </button>
               {activeTab === 'recording' && (
                 <div className="relative">
                   <select
-                    value={delaySeconds}
-                    onChange={(e) => setDelaySeconds(Number(e.target.value))}
+                    value={countdownTimer}
+                    onChange={(e) => updateRecording('countdownTimer', e.target.value)}
+                    title="Countdown before recording starts (also in Settings → General)"
                     className="bg-slate-800/40 border border-slate-700/50 rounded-lg h-10 px-3 pr-8 text-sm appearance-none focus:ring-2 focus:ring-primary/50 outline-none transition-all text-slate-300 cursor-pointer"
                   >
-                    <option value={0}>Delay: Off</option>
-                    <option value={3}>Delay: 3s</option>
-                    <option value={5}>Delay: 5s</option>
-                    <option value={10}>Delay: 10s</option>
+                    {countdownOptions.map((opt) => (
+                      <option key={opt.value} value={opt.value}>{opt.label}</option>
+                    ))}
                   </select>
                   <MaterialSymbol icon="expand_more" className="absolute right-2 top-2.5 pointer-events-none text-slate-500 text-sm" />
                 </div>
@@ -364,16 +201,24 @@ export function MainCapture() {
             </div>
 
             <button
-              onClick={handleStartRecording}
-              className="flex-1 max-w-md h-14 bg-primary hover:bg-primary/90 rounded-xl flex items-center justify-center gap-3 text-white font-bold text-lg shadow-2xl shadow-primary/30 transition-all transform hover:scale-[1.02] active:scale-[0.98]"
+              onClick={handleCapture}
+              disabled={!!pending}
+              className="flex-1 max-w-md h-14 bg-primary hover:bg-primary/90 rounded-xl flex items-center justify-center gap-3 text-white font-bold text-lg shadow-2xl shadow-primary/30 transition-all transform hover:scale-[1.02] active:scale-[0.98] disabled:opacity-60 disabled:hover:scale-100 disabled:cursor-wait"
             >
-              <MaterialSymbol icon={activeTab === 'screenshot' ? "photo_camera" : "radio_button_checked"} className="animate-pulse" />
-              {activeTab === 'screenshot' ? 'Take Screenshot' : 'Start Recording'}
+              {pending === 'capture'
+                ? spinner
+                : <MaterialSymbol icon={activeTab === 'screenshot' ? 'photo_camera' : 'radio_button_checked'} className="animate-pulse" />}
+              {pending === 'capture'
+                ? (activeTab === 'screenshot' ? 'Capturing…' : 'Starting…')
+                : (activeTab === 'screenshot' ? 'Take Screenshot' : 'Start Recording')}
             </button>
 
-            <div className="w-[120px] text-right">
+            <div className="w-[120px] text-right" title={diskError || (disk ? `${formatBytes(disk.availableBytes)} free of ${formatBytes(disk.totalBytes)}` : '')}>
               <div className="text-xs text-slate-500 font-mono">AVAILABLE SPACE</div>
-              <div className="text-sm font-bold text-slate-300">24.8 GB</div>
+              <div className={`text-sm font-bold ${lowDisk ? 'text-yellow-400' : diskError ? 'text-red-400' : 'text-slate-300'}`}>
+                {disk ? formatBytes(disk.availableBytes) : diskError ? 'Unknown' : '…'}
+                {lowDisk && <MaterialSymbol icon="warning" className="text-sm ml-1 align-middle" />}
+              </div>
             </div>
           </div>
         )}

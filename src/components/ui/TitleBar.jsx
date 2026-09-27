@@ -1,7 +1,11 @@
 import { useState, useEffect } from 'react'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { MaterialSymbol } from './MaterialSymbol'
+import { ask } from '@tauri-apps/plugin-dialog'
 import { useAppStore } from '../../store/appStore'
+import { useHasUnsavedChanges } from '../../store/settingsStore'
+import { notifyError } from '../../utils/notify'
+import { stopRecording } from '../../utils/captureActions'
 
 export function TitleBar() {
   const [isMaximized, setIsMaximized] = useState(false)
@@ -9,12 +13,16 @@ export function TitleBar() {
   const setActiveView = useAppStore((state) => state.setActiveView)
   const theme = useAppStore((state) => state.theme)
   const toggleTheme = useAppStore((state) => state.toggleTheme)
+  const isRecording = useAppStore((state) => state.isRecording)
+  const hasUnsavedChanges = useHasUnsavedChanges()
 
   useEffect(() => {
     const checkMaximized = async () => {
-      const window = getCurrentWindow()
-      const maximized = await window.isMaximized()
-      setIsMaximized(maximized)
+      try {
+        setIsMaximized(await getCurrentWindow().isMaximized())
+      } catch (err) {
+        console.error('Could not read window state:', err)
+      }
     }
     checkMaximized()
 
@@ -23,27 +31,54 @@ export function TitleBar() {
     })
 
     return () => {
-      unlisten.then(fn => fn())
+      unlisten.then(fn => fn()).catch(() => {})
     }
   }, [])
 
   const handleMinimize = async () => {
-    const window = getCurrentWindow()
-    await window.minimize()
+    try {
+      await getCurrentWindow().minimize()
+    } catch (err) {
+      notifyError("Couldn't minimize the window", err, 'Your window manager may not allow it; try its own minimize control.')
+    }
   }
 
   const handleMaximize = async () => {
-    const window = getCurrentWindow()
-    if (isMaximized) {
-      await window.unmaximize()
-    } else {
-      await window.maximize()
+    try {
+      const window = getCurrentWindow()
+      if (isMaximized) {
+        await window.unmaximize()
+      } else {
+        await window.maximize()
+      }
+    } catch (err) {
+      notifyError(isMaximized ? "Couldn't restore the window size" : "Couldn't maximize the window", err,
+        'Resize the window by dragging its edges instead.')
     }
   }
 
   const handleClose = async () => {
-    const window = getCurrentWindow()
-    await window.close()
+    // Closing the main window quits the app — make sure nothing is lost
+    const warnings = []
+    if (isRecording) warnings.push('A recording is in progress. It will be stopped and saved before quitting.')
+    if (hasUnsavedChanges) warnings.push('You have settings changes that are not saved to disk.')
+    if (warnings.length > 0) {
+      let confirmed
+      try {
+        confirmed = await ask(`${warnings.join('\n\n')}\n\nQuit anyway?`, {
+          title: 'Quit Linux Capture?', kind: 'warning', okLabel: 'Quit', cancelLabel: 'Cancel',
+        })
+      } catch {
+        confirmed = window.confirm(`${warnings.join('\n\n')}\n\nQuit anyway?`)
+      }
+      if (!confirmed) return
+    }
+    if (isRecording) await stopRecording()
+    try {
+      await getCurrentWindow().close()
+    } catch (err) {
+      notifyError("Couldn't close the window", err, 'Use your window manager to close it (for example Alt+F4).')
+    }
   }
 
   return (
@@ -115,7 +150,6 @@ export function TitleBar() {
 
         {/* Maximize/Restore */}
         <button
-          onDoubleClick={handleMaximize}
           onClick={handleMaximize}
           className="size-8 flex items-center justify-center hover:bg-slate-800/80 transition-colors text-slate-400 hover:text-slate-200"
           title={isMaximized ? "Restore" : "Maximize"}

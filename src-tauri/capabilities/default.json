@@ -2,7 +2,14 @@
   "$schema": "https://tauri.app/schemas/2.0.0/capability.json",
   "identifier": "default",
   "description": "Default capability for all windows",
-  "windows": ["main", "webcam-overlay", "countdown-overlay", "region-selector", "screenshot-editor"],
+  "windows": [
+    "main",
+    "webcam-overlay",
+    "webcam-bubble",
+    "countdown-overlay",
+    "region-selector",
+    "screenshot-editor"
+  ],
   "permissions": [
     "core:path:default",
     "core:event:default",
@@ -19,17 +26,15 @@
     "core:window:allow-set-focus",
     "shell:allow-open",
     "dialog:allow-open",
-    {
-      "identifier": "fs:allow-write-file",
-      "allow": [{ "path": "$HOME/Videos/**" }, { "path": "$HOME/.cache/**" }]
-    },
-    {
-      "identifier": "fs:allow-mkdir",
-      "allow": [{ "path": "$HOME/Videos/**" }, { "path": "$HOME/.cache/**" }]
-    },
-    {
-      "identifier": "fs:allow-read-file",
-      "allow": [{ "path": "$HOME/Videos/**" }]
-    }
+    "core:app:default",
+    "core:window:allow-unminimize",
+    "core:window:allow-start-dragging",
+    "dialog:allow-ask",
+    "dialog:allow-save",
+    "dialog:allow-message",
+    "global-shortcut:allow-register",
+    "global-shortcut:allow-unregister",
+    "global-shortcut:allow-unregister-all",
+    "global-shortcut:allow-is-registered"
   ]
 }

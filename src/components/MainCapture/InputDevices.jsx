@@ -1,28 +1,62 @@
+import { useEffect } from 'react'
 import { useMediaDevices } from '../../hooks/useMediaDevices'
 import { useMicLevel } from '../../hooks/useMicLevel'
+import { useAudioSources } from '../../hooks/useAudioSources'
 import { useAppStore } from '../../store/appStore'
+import { useSettingsStore } from '../../store/settingsStore'
 import { MaterialSymbol } from '../ui/MaterialSymbol'
-import { useEffect, useState } from 'react'
+
+/**
+ * The recorder captures audio from PulseAudio sources while the level meter
+ * uses the browser's audio API; match them by name where possible.
+ */
+export function browserMicFor(micSource, microphones, audioDevices) {
+  if (micSource === 'none') return null
+  const pulse = microphones.find((m) => m.id === micSource)
+  const match = pulse && audioDevices.find((d) => d.label && (d.label === pulse.name || d.label.includes(pulse.name) || pulse.name.includes(d.label)))
+  return match?.deviceId || 'default'
+}
+
+export function MicLevelMeter({ deviceId }) {
+  const { level, hasPermission, error } = useMicLevel(deviceId)
+  if (!deviceId) return null
+  return (
+    <div className="p-3 rounded-lg bg-primary/5 border border-primary/10 space-y-2">
+      <div className="flex items-center justify-between">
+        <span className="text-xs font-semibold text-primary uppercase">Mic Level</span>
+        {hasPermission && (
+          <span className="text-xs font-mono text-slate-400">{level.toFixed(0)}dB</span>
+        )}
+      </div>
+      {hasPermission ? (
+        <div className="h-1.5 w-full bg-slate-800 rounded-full overflow-hidden">
+          <div
+            className="h-full bg-gradient-to-r from-primary to-blue-400 transition-all duration-75"
+            style={{ width: `${Math.max(0, Math.min(100, level + 60))}%` }}
+          />
+        </div>
+      ) : (
+        <p className="text-xs text-red-400">{error ? `Level meter unavailable: ${error}` : 'Waiting for microphone access…'}</p>
+      )}
+    </div>
+  )
+}
 
 export function InputDevices() {
-  const { videoDevices, audioDevices, isLoading } = useMediaDevices()
-  const {
-    selectedVideoDevice,
-    selectedAudioDevice,
-    setSelectedVideoDevice,
-    setSelectedAudioDevice
-  } = useAppStore()
-  const { level, hasPermission } = useMicLevel(selectedAudioDevice && audioDevices.length > 0 ? selectedAudioDevice : null)
+  const { videoDevices, audioDevices, isLoading: devicesLoading, error: deviceError } = useMediaDevices()
+  const { microphones, error: sourcesError, isLoading: sourcesLoading, refresh } = useAudioSources()
+  const { selectedVideoDevice, setSelectedVideoDevice } = useAppStore()
+  const micSource = useSettingsStore((s) => s.settings.audio.micSource)
+  const updateAudio = useSettingsStore((s) => s.updateAudio)
 
-  // Set default devices when available
+  // Select the first camera when none (or a vanished one) is selected
   useEffect(() => {
-    if (videoDevices.length > 0 && !selectedVideoDevice) {
+    if (videoDevices.length > 0 && !videoDevices.find((d) => d.deviceId === selectedVideoDevice)) {
       setSelectedVideoDevice(videoDevices[0].deviceId)
     }
-    if (audioDevices.length > 0 && !selectedAudioDevice) {
-      setSelectedAudioDevice(audioDevices[0].deviceId)
-    }
-  }, [videoDevices, audioDevices, selectedVideoDevice, selectedAudioDevice, setSelectedVideoDevice, setSelectedAudioDevice])
+  }, [videoDevices, selectedVideoDevice, setSelectedVideoDevice])
+
+  const selectClass = 'w-full bg-slate-800/40 border border-slate-700/50 rounded-lg h-10 px-3 text-sm appearance-none focus:ring-2 focus:ring-primary/50 outline-none transition-all'
 
   return (
     <section className="space-y-4">
@@ -39,7 +73,7 @@ export function InputDevices() {
             <select
               value={selectedVideoDevice}
               onChange={(e) => setSelectedVideoDevice(e.target.value)}
-              className="w-full bg-slate-800/40 border border-slate-700/50 rounded-lg h-10 px-3 text-sm appearance-none focus:ring-2 focus:ring-primary/50 outline-none transition-all"
+              className={selectClass}
             >
               {videoDevices.length === 0 && (
                 <option value="">No video devices found</option>
@@ -52,54 +86,49 @@ export function InputDevices() {
             </select>
             <MaterialSymbol icon="expand_more" className="absolute right-3 top-2.5 pointer-events-none text-slate-500 text-sm" />
           </div>
+          {deviceError && <p className="text-xs text-red-400">{deviceError}</p>}
         </div>
 
-        {/* Audio Source */}
+        {/* Microphone (PulseAudio source used by the recorder) */}
         <div className="flex flex-col gap-1.5">
-          <label className="text-xs font-medium text-slate-300 flex items-center gap-1.5">
-            <MaterialSymbol icon="mic" className="text-sm" />
-            Audio Source
-          </label>
+          <div className="flex items-center justify-between">
+            <label className="text-xs font-medium text-slate-300 flex items-center gap-1.5">
+              <MaterialSymbol icon="mic" className="text-sm" />
+              Microphone
+            </label>
+            <button
+              onClick={refresh}
+              disabled={sourcesLoading}
+              className="flex items-center gap-1 px-2 py-0.5 rounded text-xs text-slate-400 hover:text-slate-200 hover:bg-slate-800 transition-colors"
+              title="Refresh microphone list"
+            >
+              <MaterialSymbol icon="refresh" className={`text-sm ${sourcesLoading ? 'animate-spin' : ''}`} />
+            </button>
+          </div>
           <div className="relative">
             <select
-              value={selectedAudioDevice}
-              onChange={(e) => setSelectedAudioDevice(e.target.value)}
-              className="w-full bg-slate-800/40 border border-slate-700/50 rounded-lg h-10 px-3 text-sm appearance-none focus:ring-2 focus:ring-primary/50 outline-none transition-all"
+              value={micSource}
+              onChange={(e) => updateAudio('micSource', e.target.value)}
+              className={selectClass}
             >
-              {audioDevices.length === 0 && (
-                <option value="">No audio devices found</option>
-              )}
-              {audioDevices.map((device, idx) => (
-                <option key={device.deviceId} value={device.deviceId}>
-                  {device.label || `Microphone ${idx + 1}`}
-                </option>
+              <option value="default">System default microphone</option>
+              <option value="none">No microphone</option>
+              {microphones.map((m) => (
+                <option key={m.id} value={m.id}>{m.name}</option>
               ))}
+              {micSource !== 'default' && micSource !== 'none' && !microphones.find((m) => m.id === micSource) && (
+                <option value={micSource}>{micSource} (not connected)</option>
+              )}
             </select>
             <MaterialSymbol icon="expand_more" className="absolute right-3 top-2.5 pointer-events-none text-slate-500 text-sm" />
           </div>
+          {sourcesError && <p className="text-xs text-red-400">{sourcesError}</p>}
         </div>
       </div>
 
-      {/* Mic Level — only shown when a microphone is available and selected */}
-      {audioDevices.length > 0 && selectedAudioDevice && (
-        <div className="p-3 rounded-lg bg-primary/5 border border-primary/10 space-y-2">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-primary uppercase">Mic Level</span>
-            {hasPermission && (
-              <span className="text-xs font-mono text-slate-400">{level.toFixed(0)}dB</span>
-            )}
-          </div>
-          {hasPermission ? (
-            <div className="h-1.5 w-full bg-slate-800 rounded-full overflow-hidden">
-              <div
-                className="h-full bg-gradient-to-r from-primary to-blue-400 transition-all duration-75"
-                style={{ width: `${Math.max(0, Math.min(100, level + 60))}%` }}
-              />
-            </div>
-          ) : (
-            <p className="text-xs text-slate-500">Microphone access denied</p>
-          )}
-        </div>
+      {/* Wait for both device lists so the meter opens the mic only once */}
+      {!sourcesLoading && !devicesLoading && (
+        <MicLevelMeter deviceId={browserMicFor(micSource, microphones, audioDevices)} />
       )}
     </section>
   )

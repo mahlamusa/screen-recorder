@@ -1,8 +1,27 @@
+import { useEffect, useState } from 'react'
+import { getVersion } from '@tauri-apps/api/app'
+import { open as openUrl } from '@tauri-apps/plugin-shell'
 import { MaterialSymbol } from '../ui/MaterialSymbol'
+import { explainErrorShort } from '../../utils/errors'
+
+const REPO_URL = 'https://github.com/conflated-solutions/screen-recorder'
 
 export function About() {
-  const version = '2.0.0'
-  const buildDate = '2026-03-02'
+  const [version, setVersion] = useState(null)
+  const [linkError, setLinkError] = useState(null)
+
+  useEffect(() => {
+    getVersion().then(setVersion).catch(() => setVersion('unknown'))
+  }, [])
+
+  const openLink = async (url) => {
+    setLinkError(null)
+    try {
+      await openUrl(url)
+    } catch (err) {
+      setLinkError(`Couldn't open ${url} in your browser: ${explainErrorShort(err)} You can copy the address and open it manually.`)
+    }
+  }
 
   const contributors = [
     { name: 'Lindeni Mahlalela', role: 'Lead Developer', avatar: 'LM' },
@@ -13,25 +32,25 @@ export function About() {
       title: 'Documentation',
       description: 'Learn how to use Linux Capture with detailed guides and tutorials.',
       icon: 'description',
-      url: '#',
+      url: `${REPO_URL}#readme`,
     },
     {
       title: 'GitHub Repository',
       description: 'View source code, report issues, and contribute to the project.',
       icon: 'code',
-      url: '#',
+      url: REPO_URL,
     },
     {
       title: 'Release Notes',
       description: 'See what\'s new in this version and previous updates.',
       icon: 'new_releases',
-      url: '#',
+      url: `${REPO_URL}/releases`,
     },
     {
       title: 'Report a Bug',
       description: 'Found an issue? Let us know so we can fix it.',
       icon: 'bug_report',
-      url: '#',
+      url: `${REPO_URL}/issues/new`,
     },
   ]
 
@@ -53,20 +72,20 @@ export function About() {
 
           <div className="mt-6 flex items-center gap-6">
             <div className="text-center">
-              <div className="text-2xl font-bold text-primary">v{version}</div>
+              <div className="text-2xl font-bold text-primary">{version ? `v${version}` : '…'}</div>
               <div className="text-xs text-slate-500 uppercase tracking-widest mt-1">Version</div>
-            </div>
-            <div className="w-px h-12 bg-slate-300 dark:bg-slate-700" />
-            <div className="text-center">
-              <div className="text-2xl font-bold text-slate-900 dark:text-slate-100">{buildDate}</div>
-              <div className="text-xs text-slate-500 uppercase tracking-widest mt-1">Build Date</div>
             </div>
           </div>
 
-          <button className="mt-6 flex items-center gap-2 px-5 py-2.5 bg-primary text-white rounded-lg font-medium text-sm hover:opacity-90 transition-opacity">
+          <button
+            onClick={() => openLink(`${REPO_URL}/releases/latest`)}
+            title="Opens the latest release page in your browser"
+            className="mt-6 flex items-center gap-2 px-5 py-2.5 bg-primary text-white rounded-lg font-medium text-sm hover:opacity-90 transition-opacity"
+          >
             <MaterialSymbol icon="system_update_alt" className="text-lg" />
             Check for Updates
           </button>
+          {linkError && <p className="mt-3 text-sm text-red-500 max-w-md">{linkError}</p>}
         </section>
 
         <hr className="border-slate-200 dark:border-slate-800" />
@@ -100,6 +119,8 @@ export function About() {
               <a
                 key={link.title}
                 href={link.url}
+                onClick={(e) => { e.preventDefault(); openLink(link.url) }}
+                title={link.url}
                 className="group p-5 rounded-xl bg-slate-200/50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-800 hover:border-primary/50 hover:bg-primary/5 transition-all"
               >
                 <div className="flex items-start gap-4">
