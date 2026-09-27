@@ -31,11 +31,31 @@
   border-radius: 10px;
 }
 
-.material-symbols-outlined {
-  font-family: 'Material Symbols Outlined';
-  font-variation-settings: "FILL" 0, "wght" 400, "GRAD" 0, "opsz" 24;
-  font-size: 24px;
-  user-select: none;
+/* Material Symbols icon. Deliberately not Google's `.material-symbols-outlined`
+   class: that rule (from the Google Fonts stylesheet) is unlayered, so it beat
+   Tailwind v4's layered utilities and forced every icon to 24px. Defining our
+   own class in the base layer lets text-sm / text-lg etc. size icons, and
+   line-height/vertical-align keep them centred next to text. */
+@layer base {
+  .icon {
+    font-family: 'Material Symbols Outlined';
+    font-weight: normal;
+    font-style: normal;
+    font-size: 24px;
+    font-variation-settings: "FILL" 0, "wght" 400, "GRAD" 0, "opsz" 24;
+    font-feature-settings: "liga";
+    -webkit-font-smoothing: antialiased;
+    line-height: 1;
+    letter-spacing: normal;
+    text-transform: none;
+    display: inline-block;
+    vertical-align: middle;
+    flex-shrink: 0;
+    white-space: nowrap;
+    word-wrap: normal;
+    direction: ltr;
+    user-select: none;
+  }
 }
 
 /* Hide default scrollbar but keep functionality */

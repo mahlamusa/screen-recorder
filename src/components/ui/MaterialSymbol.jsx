@@ -2,7 +2,7 @@ import React from 'react'
 
 export function MaterialSymbol({ icon, className = '' }) {
   return (
-    <span className={`material-symbols-outlined ${className}`}>
+    <span className={`icon ${className}`} aria-hidden="true">
       {icon}
     </span>
   )
