@@ -106,6 +106,16 @@ const RULES = [
     hint: 'Stop the current recording first (the red button in the floating controls or the main window).',
   },
   {
+    test: /Joining the recorded parts/i,
+    cause: 'The recording was paused, and its parts could not be joined into one file',
+    hint: 'Nothing is lost: the parts are kept in the save folder as hidden ".<name>.partN" files (show hidden files to see them) and can be played individually.',
+  },
+  {
+    test: /recorder is busy/i,
+    cause: 'The recorder is still finishing the previous action',
+    hint: 'Wait a second and try again.',
+  },
+  {
     test: /still being saved/i,
     cause: 'The previous recording is still being finalised',
     hint: 'Wait a few seconds for the "Recording saved" message, then start again.',

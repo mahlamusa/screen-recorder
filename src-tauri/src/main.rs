@@ -9,21 +9,38 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 
-// Recording state. A recording is running while `process` is set.
+/// What a recording captures; kept so each segment is started identically.
+#[derive(Clone)]
+struct CaptureSession {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    settings: Settings,
+}
+
+// Recording state. Pausing ends the current ffmpeg segment and resuming
+// starts a new one, so paused time is not in the file; on stop the
+// segments are joined losslessly into `output_path`.
 #[derive(Default)]
 struct RecordingState {
+    session: Option<CaptureSession>,
+    // Running ffmpeg — None while paused
     process: Option<std::process::Child>,
+    segments: Vec<PathBuf>,
     output_path: String,
     started_at: Option<Instant>,
     paused_at: Option<Instant>,
     paused_total: Duration,
-    // ffmpeg is being finalised after a stop request
+    // A start/pause/resume/stop is in progress (ffmpeg starting or finalising)
+    busy: bool,
+    // The busy transition is a stop (repeated stop requests are no-ops)
     stopping: bool,
 }
 
 impl RecordingState {
     fn is_recording(&self) -> bool {
-        self.process.is_some()
+        self.session.is_some()
     }
 
     /// Recorded time, excluding pauses.
@@ -32,6 +49,18 @@ impl RecordingState {
         let end = self.paused_at.unwrap_or_else(Instant::now);
         end.saturating_duration_since(started).saturating_sub(self.paused_total)
     }
+
+    /// Path for the next segment: a hidden file next to the final output.
+    fn next_segment_path(&self) -> PathBuf {
+        segment_path(&self.output_path, self.segments.len())
+    }
+}
+
+fn segment_path(output_path: &str, index: usize) -> PathBuf {
+    let out = Path::new(output_path);
+    let stem = out.file_stem().map(|s| s.to_string_lossy()).unwrap_or_default();
+    let ext = out.extension().map(|s| s.to_string_lossy()).unwrap_or_default();
+    out.with_file_name(format!(".{}.part{}.{}", stem, index, ext))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -782,37 +811,11 @@ fn build_recording_args(
     args
 }
 
-#[tauri::command]
-async fn start_recording(
-    config: RecordingConfig,
-    settings: Settings,
-    state: State<'_, Mutex<RecordingState>>,
-    app: AppHandle,
-) -> Result<String, String> {
-    {
-        let guard = state.lock().map_err(|e| e.to_string())?;
-        if guard.is_recording() {
-            return Err("A recording is already in progress".to_string());
-        }
-        if guard.stopping {
-            return Err("The previous recording is still being saved — try again in a moment".to_string());
-        }
-    }
-
-    if let Some(parent) = Path::new(&config.output_path).parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create output directory: {}", e))?;
-    }
-
-    let (width, height) = if config.width == 0 || config.height == 0 {
-        get_screen_size()
-    } else {
-        (config.width, config.height)
-    };
-    let x = config.capture_x.unwrap_or(0).max(0);
-    let y = config.capture_y.unwrap_or(0).max(0);
-    let args = build_recording_args(x, y, width, height, &config.output_path, &settings);
-
+/// Spawn ffmpeg for one segment and make sure it didn't fail right away
+/// (bad device/encoder), so we never report a recording that isn't happening.
+async fn spawn_segment(session: &CaptureSession, path: &Path) -> Result<std::process::Child, String> {
+    let path_str = path.to_string_lossy().to_string();
+    let args = build_recording_args(session.x, session.y, session.width, session.height, &path_str, &session.settings);
     // stderr goes to a log file (a pipe could fill up and stall ffmpeg)
     let log = std::fs::File::create(ffmpeg_log_path())
         .map_err(|e| format!("Could not create ffmpeg log file: {}", e))?;
@@ -824,71 +827,35 @@ async fn start_recording(
         .spawn()
         .map_err(ffmpeg_missing)?;
 
-    // ffmpeg fails fast on bad devices/encoders — detect that instead of
-    // reporting a recording that isn't happening.
-    tauri::async_runtime::spawn_blocking(|| std::thread::sleep(Duration::from_millis(800)))
-        .await
-        .ok();
+    blocking(|| {
+        std::thread::sleep(Duration::from_millis(800));
+        Ok(())
+    })
+    .await?;
     if let Ok(Some(status)) = child.try_wait() {
         let detail = read_ffmpeg_log_tail();
-        let _ = std::fs::remove_file(&config.output_path);
+        let _ = std::fs::remove_file(path);
         return Err(if detail.is_empty() {
             format!("ffmpeg stopped immediately ({})", status)
         } else {
             format!("ffmpeg could not start recording:\n{}", detail)
         });
     }
-
-    let mut guard = state.lock().map_err(|e| e.to_string())?;
-    if guard.is_recording() || guard.stopping {
-        let _ = child.kill();
-        return Err("A recording is already in progress".to_string());
-    }
-    *guard = RecordingState {
-        process: Some(child),
-        output_path: config.output_path.clone(),
-        started_at: Some(Instant::now()),
-        ..Default::default()
-    };
-    drop(guard);
-
-    let _ = app.emit("recording_started", &config.output_path);
-    Ok(config.output_path)
+    Ok(child)
 }
 
-/// Stop the recording. The outcome (saved path or what went wrong) is
-/// delivered to every window through the `recording_stopped` event; an
-/// error is returned only when there was nothing to stop.
-#[tauri::command]
-async fn stop_recording(
-    state: State<'_, Mutex<RecordingState>>,
-    app: AppHandle,
-) -> Result<(), String> {
-    // Take the child out of the mutex so we can drop the lock before waiting
-    let (child, output_path) = {
-        let mut guard = state.lock().map_err(|e| e.to_string())?;
-        if guard.stopping {
-            // Already stopping (e.g. Stop pressed twice); the result is on its way
-            return Ok(());
-        }
-        let child = guard.process.take().ok_or("No recording is in progress")?;
-        let path = std::mem::take(&mut guard.output_path);
-        *guard = RecordingState { stopping: true, ..Default::default() };
-        (child, path)
-    };
-
-    let pid = child.id();
-    // A paused (SIGSTOP) process can't handle SIGTERM — resume it first
-    let _ = send_signal(pid, libc::SIGCONT);
-    // SIGTERM → ffmpeg writes the file trailer and exits cleanly
-    let _ = send_signal(pid, libc::SIGTERM);
-    let exit_ok = blocking(move || {
+/// Ask ffmpeg to finish its file (SIGTERM → trailer written) and wait up to
+/// 15 s. Returns whether it exited cleanly.
+async fn finish_segment(child: std::process::Child) -> bool {
+    let _ = send_signal(child.id(), libc::SIGTERM);
+    blocking(move || {
         let mut child = child;
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             match child.try_wait() {
+                // ffmpeg exits with 255 when interrupted by a signal
                 Ok(Some(status)) => return Ok(status.success() || status.code() == Some(255)),
-                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
+                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
                 _ => {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -898,58 +865,228 @@ async fn stop_recording(
         }
     })
     .await
-    .unwrap_or(false);
+    .unwrap_or(false)
+}
 
-    let size = std::fs::metadata(&output_path).map(|m| m.len()).unwrap_or(0);
-    let error = if size == 0 {
-        let detail = read_ffmpeg_log_tail();
-        Some(if detail.is_empty() {
-            "The recording file is empty — ffmpeg did not capture anything".to_string()
-        } else {
-            format!("The recording failed:\n{}", detail)
-        })
-    } else if !exit_ok {
-        Some(format!("ffmpeg did not finish cleanly; the file may be incomplete: {}", output_path))
-    } else {
-        None
+/// Join the recorded segments into the final file and remove them.
+fn join_segments(segments: &[PathBuf], output_path: &str) -> Result<(), String> {
+    let non_empty: Vec<&PathBuf> = segments
+        .iter()
+        .filter(|p| std::fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false))
+        .collect();
+    let result = match non_empty.as_slice() {
+        [] => Err(match read_ffmpeg_log_tail() {
+            d if d.is_empty() => "The recording file is empty — ffmpeg did not capture anything".to_string(),
+            d => format!("The recording failed:\n{}", d),
+        }),
+        [only] => std::fs::rename(only, output_path)
+            .map_err(|e| format!("Could not save the recording to {}: {}", output_path, e)),
+        many => {
+            let list_path = Path::new(output_path).with_extension("concat.txt");
+            // concat demuxer list; single quotes in paths are escaped as '\''
+            let list: String = many
+                .iter()
+                .map(|p| format!("file '{}'\n", p.to_string_lossy().replace('\'', r"'\''")))
+                .collect();
+            std::fs::write(&list_path, list).map_err(|e| format!("Could not write the segment list: {}", e))?;
+            let args: Vec<String> = [
+                "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "concat", "-safe", "0", "-i",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .chain([
+                list_path.to_string_lossy().to_string(),
+                "-c".into(),
+                "copy".into(),
+                output_path.to_string(),
+            ])
+            .collect();
+            let joined = run_ffmpeg_capture(&args, "Joining the recorded parts");
+            let _ = std::fs::remove_file(&list_path);
+            joined
+        }
     };
+    // Keep the parts if joining failed so nothing is lost
+    if result.is_ok() {
+        for p in segments {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+    result
+}
 
+/// Mark the state busy for a transition, failing if another is running.
+fn begin_transition(state: &Mutex<RecordingState>) -> Result<std::sync::MutexGuard<'_, RecordingState>, String> {
+    let mut guard = state.lock().map_err(|e| e.to_string())?;
+    if guard.busy {
+        return Err("The recorder is busy finishing the previous action — try again in a moment".to_string());
+    }
+    guard.busy = true;
+    Ok(guard)
+}
+
+fn end_transition(state: &Mutex<RecordingState>) {
     if let Ok(mut guard) = state.lock() {
+        guard.busy = false;
         guard.stopping = false;
     }
+}
+
+#[tauri::command]
+async fn start_recording(
+    config: RecordingConfig,
+    settings: Settings,
+    state: State<'_, Mutex<RecordingState>>,
+    app: AppHandle,
+) -> Result<String, String> {
+    {
+        let guard = begin_transition(&state)?;
+        if guard.is_recording() {
+            drop(guard);
+            end_transition(&state);
+            return Err("A recording is already in progress".to_string());
+        }
+    }
+    let result = async {
+        create_parent_dir(&config.output_path)?;
+        let (width, height) = if config.width == 0 || config.height == 0 {
+            get_screen_size()
+        } else {
+            (config.width, config.height)
+        };
+        let session = CaptureSession {
+            x: config.capture_x.unwrap_or(0).max(0),
+            y: config.capture_y.unwrap_or(0).max(0),
+            width,
+            height,
+            settings,
+        };
+        let first = segment_path(&config.output_path, 0);
+        let child = spawn_segment(&session, &first).await?;
+        let mut guard = state.lock().map_err(|e| e.to_string())?;
+        *guard = RecordingState {
+            session: Some(session),
+            process: Some(child),
+            segments: vec![first],
+            output_path: config.output_path.clone(),
+            started_at: Some(Instant::now()),
+            busy: true, // cleared by end_transition below
+            ..Default::default()
+        };
+        Ok::<_, String>(())
+    }
+    .await;
+    end_transition(&state);
+    result?;
+
+    let _ = app.emit("recording_started", &config.output_path);
+    Ok(config.output_path)
+}
+
+/// Stop the recording. The outcome (saved path or what went wrong) is
+/// delivered to every window through the `recording_stopped` event; an
+/// error is returned only when there was nothing to stop. A repeated stop
+/// while the file is being finalised is a no-op.
+#[tauri::command]
+async fn stop_recording(
+    state: State<'_, Mutex<RecordingState>>,
+    app: AppHandle,
+) -> Result<(), String> {
+    let (child, segments, output_path) = {
+        let mut guard = state.lock().map_err(|e| e.to_string())?;
+        if guard.stopping {
+            return Ok(()); // already stopping; the result is on its way
+        }
+        if !guard.is_recording() {
+            return Err("No recording is in progress".to_string());
+        }
+        if guard.busy {
+            return Err("The recorder is busy finishing the previous action — try again in a moment".to_string());
+        }
+        let taken = std::mem::take(&mut *guard);
+        guard.busy = true;
+        guard.stopping = true;
+        (taken.process, taken.segments, taken.output_path)
+    };
+
+    let exit_ok = match child {
+        Some(child) => finish_segment(child).await,
+        None => true, // paused: the last segment is already finished
+    };
+
+    let path = output_path.clone();
+    let segs = segments.clone();
+    let joined = blocking(move || join_segments(&segs, &path)).await;
+    let error = match joined {
+        Err(e) => Some(e),
+        Ok(()) if !exit_ok => Some(format!("ffmpeg did not finish cleanly; the file may be incomplete: {}", output_path)),
+        Ok(()) => None,
+    };
+
+    end_transition(&state);
     let _ = app.emit("recording_stopped", RecordingResult { path: output_path, error });
     Ok(())
 }
 
+/// Pause by finishing the current segment; nothing is captured until resume.
 #[tauri::command]
 async fn pause_recording(
     state: State<'_, Mutex<RecordingState>>,
     app: AppHandle,
 ) -> Result<(), String> {
-    let mut guard = state.lock().map_err(|e| e.to_string())?;
-    let pid = guard.process.as_ref().ok_or("No recording is in progress")?.id();
-    if guard.paused_at.is_some() {
-        return Ok(());
-    }
-    // SIGSTOP suspends the process
-    send_signal(pid, libc::SIGSTOP)?;
-    guard.paused_at = Some(Instant::now());
+    let child = {
+        let mut guard = begin_transition(&state)?;
+        if !guard.is_recording() || guard.paused_at.is_some() {
+            let recording = guard.is_recording();
+            drop(guard);
+            end_transition(&state);
+            return if recording { Ok(()) } else { Err("No recording is in progress".to_string()) };
+        }
+        guard.paused_at = Some(Instant::now());
+        guard.process.take()
+    };
     let _ = app.emit("recording_paused", ());
-    Ok(())
+    let clean = match child {
+        Some(child) => finish_segment(child).await,
+        None => true,
+    };
+    end_transition(&state);
+    if clean {
+        Ok(())
+    } else {
+        Err("The recorder did not pause cleanly; the part recorded so far may be incomplete".to_string())
+    }
 }
 
+/// Resume by starting a new segment with the same capture settings.
 #[tauri::command]
 async fn resume_recording(
     state: State<'_, Mutex<RecordingState>>,
     app: AppHandle,
 ) -> Result<(), String> {
-    let mut guard = state.lock().map_err(|e| e.to_string())?;
-    let pid = guard.process.as_ref().ok_or("No recording is in progress")?.id();
-    // SIGCONT resumes a stopped process
-    send_signal(pid, libc::SIGCONT)?;
-    if let Some(paused_at) = guard.paused_at.take() {
-        guard.paused_total += paused_at.elapsed();
-    }
+    let (session, next) = {
+        let guard = begin_transition(&state)?;
+        let (Some(session), Some(_)) = (guard.session.clone(), guard.paused_at) else {
+            let recording = guard.is_recording();
+            drop(guard);
+            end_transition(&state);
+            return if recording { Ok(()) } else { Err("No recording is in progress".to_string()) };
+        };
+        (session, guard.next_segment_path())
+    };
+    let spawned = spawn_segment(&session, &next).await;
+    let result = spawned.and_then(|child| {
+        let mut guard = state.lock().map_err(|e| e.to_string())?;
+        if let Some(paused_at) = guard.paused_at.take() {
+            guard.paused_total += paused_at.elapsed();
+        }
+        guard.process = Some(child);
+        guard.segments.push(next);
+        Ok(())
+    });
+    end_transition(&state);
+    result?;
     let _ = app.emit("recording_resumed", ());
     Ok(())
 }
@@ -1367,9 +1504,13 @@ fn main() {
                     if let Some(state) = window.app_handle().try_state::<Mutex<RecordingState>>() {
                         if let Ok(mut guard) = state.lock() {
                             if let Some(mut child) = guard.process.take() {
-                                let _ = send_signal(child.id(), libc::SIGCONT);
                                 let _ = send_signal(child.id(), libc::SIGTERM);
                                 let _ = child.wait();
+                            }
+                            // Keep what was recorded rather than leaving hidden parts behind
+                            let taken = std::mem::take(&mut *guard);
+                            if taken.is_recording() {
+                                let _ = join_segments(&taken.segments, &taken.output_path);
                             }
                         }
                     }
@@ -1468,6 +1609,40 @@ mod tests {
         assert!(webm.contains("libopus"));
         assert!(webm.contains("amix=inputs=2"));
         assert!(webm.contains("volume=1.50"));
+    }
+
+    /// Records two short segments with a gap between them (as pause/resume
+    /// does) and checks the joined file contains only the recorded time.
+    #[test]
+    fn paused_time_is_not_in_the_joined_recording() {
+        if Command::new("ffmpeg").arg("-version").output().is_err() {
+            eprintln!("ffmpeg not installed; skipping");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("lc-seg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("rec 'quoted'.mp4").to_string_lossy().to_string();
+        let segs: Vec<PathBuf> = (0..2).map(|i| segment_path(&out, i)).collect();
+        for seg in &segs {
+            let status = Command::new("ffmpeg")
+                .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=30:duration=1",
+                       "-c:v", "libx264", "-pix_fmt", "yuv420p"])
+                .arg(seg)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            std::thread::sleep(Duration::from_millis(300)); // the "pause"
+        }
+        join_segments(&segs, &out).unwrap();
+        let probe = Command::new("ffprobe")
+            .args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", &out])
+            .output()
+            .unwrap();
+        let secs: f64 = String::from_utf8_lossy(&probe.stdout).trim().parse().unwrap();
+        assert!((secs - 2.0).abs() < 0.2, "joined duration was {}", secs);
+        assert!(segs.iter().all(|s| !s.exists()), "segment files should be removed");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
