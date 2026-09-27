@@ -1,12 +1,12 @@
 import { useSettingsStore } from '../../store/settingsStore'
 import { MaterialSymbol } from '../ui/MaterialSymbol'
-import { useState } from 'react'
+import { SettingsFooter } from './SettingsFooter'
 
 export function VideoQuality() {
-  const { settings, updateVideo, saveSettings, resetToDefaults } = useSettingsStore()
-  const [saveStatus, setSaveStatus] = useState(null) // 'saved' | 'error' | null
+  const { settings, updateVideo } = useSettingsStore()
 
   const resolutions = [
+    { value: 'native', label: 'Native (capture size)' },
     { value: '3840x2160', label: '4K (3840 x 2160)' },
     { value: '2560x1440', label: '1440p (2560 x 1440)' },
     { value: '1920x1080', label: '1080p (1920 x 1080)' },
@@ -30,8 +30,8 @@ export function VideoQuality() {
   const formats = [
     { value: 'mp4', label: 'MP4 (H.264)' },
     { value: 'webm', label: 'WebM (VP9)' },
-    { value: 'mov', label: 'MOV (ProRes)' },
-    { value: 'avi', label: 'AVI (Xvid)' },
+    { value: 'mov', label: 'MOV (ProRes Proxy)' },
+    { value: 'avi', label: 'AVI (MPEG-4 / Xvid)' },
   ]
 
   const encoders = [
@@ -124,71 +124,46 @@ export function VideoQuality() {
             <select
               value={settings.video.encoder}
               onChange={(e) => updateVideo('encoder', e.target.value)}
-              className="w-full bg-slate-200 dark:bg-slate-800 border-none rounded-lg p-3 pr-10 text-sm focus:ring-2 focus:ring-primary appearance-none cursor-pointer"
+              disabled={settings.video.format !== 'mp4'}
+              className="disabled:opacity-50 disabled:cursor-not-allowed w-full bg-slate-200 dark:bg-slate-800 border-none rounded-lg p-3 pr-10 text-sm focus:ring-2 focus:ring-primary appearance-none cursor-pointer"
             >
               {encoders.map((opt) => (
                 <option key={opt.value} value={opt.value}>{opt.label}</option>
               ))}
             </select>
             <p className="text-xs text-slate-500 mt-1">
-              Hardware encoders (VA-API, NVENC) offer better performance but require compatible GPU.
+              {settings.video.format === 'mp4'
+                ? 'Hardware encoders (VA-API, NVENC) offer better performance but require a compatible GPU and drivers. If recording fails to start, switch back to x264.'
+                : `The encoder only applies to MP4. ${settings.video.format.toUpperCase()} uses its own codec${settings.video.format === 'mov' ? ' (bitrate is fixed by the ProRes profile)' : ''}.`}
             </p>
           </div>
         </section>
 
-        {/* Smart Optimization Notice */}
-        {settings.video.smartOptimize && (
-          <div className="flex items-start gap-4 p-4 rounded-xl bg-primary/5 border border-primary/20">
+        {/* Smart Optimization */}
+        <div className="flex items-start justify-between gap-4 p-4 rounded-xl bg-primary/5 border border-primary/20">
+          <div className="flex items-start gap-4">
             <div className="size-10 rounded-lg bg-primary/10 flex items-center justify-center flex-shrink-0">
               <MaterialSymbol icon="auto_awesome" className="text-primary" />
             </div>
             <div>
-              <h4 className="font-semibold text-sm">Smart Optimization Enabled</h4>
+              <h4 className="font-semibold text-sm">Smart Optimization</h4>
               <p className="text-sm text-slate-600 dark:text-slate-400 mt-1">
-                Video settings will be automatically adjusted based on your screen content and system performance.
+                Never upscale: when the captured window or region is smaller than the chosen resolution, it is recorded at its native size instead of being enlarged.
               </p>
             </div>
           </div>
-        )}
-      </div>
-
-      {/* Footer Actions */}
-      <div className="flex items-center justify-between pt-8 mt-8 border-t border-slate-200 dark:border-slate-800">
-        {saveStatus === 'saved' && (
-          <span className="text-sm text-green-500 flex items-center gap-1">
-            <MaterialSymbol icon="check_circle" className="text-sm" />
-            Settings saved successfully
-          </span>
-        )}
-        {saveStatus === 'error' && (
-          <span className="text-sm text-red-500 flex items-center gap-1">
-            <MaterialSymbol icon="error" className="text-sm" />
-            Failed to save settings
-          </span>
-        )}
-        {saveStatus === null && <span />}
-        <div className="flex items-center justify-end gap-4">
           <button
-            onClick={() => {
-              resetToDefaults()
-              setSaveStatus(null)
-            }}
-            className="px-6 py-2.5 rounded-lg font-semibold text-sm hover:bg-slate-200 dark:hover:bg-slate-800 transition-colors"
+            onClick={() => updateVideo('smartOptimize', !settings.video.smartOptimize)}
+            role="switch"
+            aria-checked={settings.video.smartOptimize}
+            className={`relative w-14 h-8 flex-shrink-0 rounded-full transition-colors ${settings.video.smartOptimize ? 'bg-primary' : 'bg-slate-400'}`}
           >
-            Reset to Defaults
-          </button>
-          <button
-            onClick={async () => {
-              const success = await saveSettings()
-              setSaveStatus(success ? 'saved' : 'error')
-              setTimeout(() => setSaveStatus(null), 3000)
-            }}
-            className="px-8 py-2.5 rounded-lg bg-primary text-white font-semibold text-sm hover:opacity-90 transition-opacity shadow-lg shadow-primary/25"
-          >
-            Save Changes
+            <span className={`absolute top-1 w-6 h-6 bg-white rounded-full shadow-md transition-transform ${settings.video.smartOptimize ? 'translate-x-7' : 'translate-x-1'}`} />
           </button>
         </div>
       </div>
+
+      <SettingsFooter />
     </div>
   )
 }

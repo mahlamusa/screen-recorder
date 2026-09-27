@@ -1,0 +1,170 @@
+// Turn low-level errors (from Rust commands, ffmpeg, Tauri plugins, browser
+// APIs) into something a user can act on: what went wrong, and what to do.
+
+/** Raw text of anything thrown by invoke()/plugins/browser APIs. */
+export function rawErrorMessage(err) {
+  if (!err) return 'Unknown error'
+  if (typeof err === 'string') return err
+  if (err.name && err.message) {
+    if (err.name === 'NotAllowedError') return 'Permission was denied'
+    if (err.name === 'NotFoundError') return 'The requested device was not found'
+    if (err.name === 'NotReadableError') return 'The device is already in use or could not be opened'
+  }
+  return err.message || String(err)
+}
+
+// Ordered: the first matching rule wins.
+const RULES = [
+  {
+    test: /could not run ffmpeg|ffmpeg is installed|No such file or directory \(os error 2\).*ffmpeg/i,
+    cause: 'ffmpeg is not installed',
+    hint: 'Install it with "sudo apt install ffmpeg" (or your distribution\'s package manager), then try again.',
+  },
+  {
+    test: /No window selected/i,
+    cause: 'No window is selected',
+    hint: 'Pick a window under Capture Area (click Refresh if the list is empty), or switch to Screen, All Screens or Region.',
+  },
+  {
+    test: /No screen selected/i,
+    cause: 'No screen is selected',
+    hint: 'Pick a screen under Capture Area (click Refresh if the list is empty), or switch to All Screens.',
+  },
+  {
+    test: /outside the screen area|Invalid argument.*x11grab|capture area .* outside/i,
+    cause: 'The capture area lies outside the visible screen',
+    hint: 'Click Refresh under Capture Area to update window/screen positions, or pick another window, screen or region.',
+  },
+  {
+    test: /cannot open display|x11grab.*(error|failed)|XOpenDisplay|Can't open display/i,
+    cause: 'The screen could not be captured (no X11 display available)',
+    hint: 'Screen capture uses X11. If you are in a Wayland session, log out and choose an "Xorg"/"X11" session at the login screen.',
+  },
+  {
+    test: /Unknown encoder|Encoder not found|Cannot load libcuda|nvenc|No NVENC capable devices|Failed to initialise VAAPI|vaapi|renderD128|No VA display/i,
+    cause: 'The selected video encoder is not available on this system',
+    hint: 'Open Settings → Video Quality and set Video Encoder to "x264 (CPU)", or install the GPU drivers for the hardware encoder.',
+  },
+  {
+    test: /libopus|libvpx|prores|libmp3lame|Unknown decoder|codec not currently supported in container/i,
+    cause: 'This ffmpeg build lacks a codec needed for the chosen format',
+    hint: 'Choose MP4 in Settings → Video Quality and AAC in Settings → Audio, or install a full ffmpeg build.',
+  },
+  {
+    test: /pulse|pa_context|No such entity|Connection refused.*audio|@DEFAULT_MONITOR@|audio source/i,
+    cause: 'An audio source could not be opened',
+    hint: 'Check Settings → Audio: pick a different microphone/system source, or turn off system audio or set the microphone to "No microphone" to record without it. Make sure PulseAudio or PipeWire is running.',
+  },
+  {
+    test: /pactl/i,
+    cause: 'PulseAudio tools (pactl) are missing or not responding',
+    hint: 'Install them with "sudo apt install pulseaudio-utils" and make sure PulseAudio or PipeWire is running.',
+  },
+  {
+    test: /wmctrl/i,
+    cause: 'The window list is unavailable because wmctrl is not installed',
+    hint: 'Install it with "sudo apt install wmctrl", or use Screen, All Screens or Region instead.',
+  },
+  {
+    test: /xrandr/i,
+    cause: 'The screen list is unavailable because xrandr is not installed',
+    hint: 'Install it with "sudo apt install x11-xserver-utils", or use All Screens instead.',
+  },
+  {
+    test: /xclip|wl-copy|wl-clipboard|clipboard/i,
+    cause: 'The image could not be copied to the clipboard',
+    hint: 'Install a clipboard tool: "sudo apt install xclip" (X11) or "sudo apt install wl-clipboard" (Wayland). You can still Save the image.',
+  },
+  {
+    test: /xdg-open|file manager/i,
+    cause: 'No file manager could be launched',
+    hint: 'Install xdg-utils ("sudo apt install xdg-utils") or open the save folder manually.',
+  },
+  {
+    test: /No space left|disk full|ENOSPC/i,
+    cause: 'The disk is full',
+    hint: 'Free up space or choose a save location on another drive in Settings → Storage.',
+  },
+  {
+    test: /forbidden path|not allowed.*path|scope/i,
+    cause: 'The app is not allowed to access that location',
+    hint: 'Choose a save folder inside your home directory in Settings → Storage.',
+  },
+  {
+    test: /Permission denied|EACCES|os error 13|Read-only file system/i,
+    cause: 'The app does not have permission to write there',
+    hint: 'Choose a save folder you own (for example ~/Videos/Captures) in Settings → Storage.',
+  },
+  {
+    test: /save location is empty/i,
+    cause: 'No save location is set',
+    hint: 'Set one in Settings → Storage.',
+  },
+  {
+    test: /already in progress|Already recording/i,
+    cause: 'A recording is already running',
+    hint: 'Stop the current recording first (the red button in the floating controls or the main window).',
+  },
+  {
+    test: /No recording is in progress|Not recording/i,
+    cause: 'No recording is running',
+    hint: 'The recording may already have stopped. Check the save folder for the file.',
+  },
+  {
+    test: /recording file is empty|did not capture anything/i,
+    cause: 'ffmpeg stopped without recording anything',
+    hint: 'Try again with a shorter test. If it keeps happening, switch the encoder to x264 and the format to MP4 in Settings → Video Quality.',
+  },
+  {
+    test: /did not finish cleanly|may be incomplete/i,
+    cause: 'The recorder had to be stopped forcibly',
+    hint: 'The file may not play in every player. Try opening it; if it is broken, record again.',
+  },
+  {
+    test: /Permission was denied|NotAllowedError/i,
+    cause: 'Access to the camera or microphone was denied',
+    hint: 'Allow camera/microphone access for Linux Capture in your system privacy settings, then restart the app.',
+  },
+  {
+    test: /device was not found|already in use|could not be opened/i,
+    cause: 'The camera or microphone is unavailable',
+    hint: 'Check it is plugged in and not being used by another application, then pick it again under Input Devices.',
+  },
+  {
+    test: /window not found/i,
+    cause: 'An application window is missing',
+    hint: 'Restart Linux Capture. If the problem persists, reinstall the app.',
+  },
+  {
+    test: /Settings file .* is invalid/i,
+    cause: 'The saved settings file is corrupted',
+    hint: 'Open Settings, review your choices and click Save Changes to rewrite it.',
+  },
+  {
+    test: /too small/i,
+    cause: 'The selected area is too small',
+    hint: 'Drag out a larger area and try again.',
+  },
+]
+
+const DEFAULT_HINT = 'Try again. If it keeps failing, restart the app; the details above say exactly what went wrong.'
+
+/**
+ * Explain an error. Returns { detail, hint }: `detail` is the specific cause
+ * (including the underlying message) and `hint` tells the user how to recover.
+ */
+export function explainError(err) {
+  const raw = rawErrorMessage(err).trim()
+  const rule = RULES.find((r) => r.test.test(raw))
+  if (!rule) return { detail: raw, hint: DEFAULT_HINT }
+  // Keep the raw message when it adds information beyond the summary
+  const detail = raw && raw.toLowerCase() !== rule.cause.toLowerCase() ? `${rule.cause}.\n${raw}` : rule.cause
+  return { detail, hint: rule.hint }
+}
+
+/** One-line version for small spaces: "cause — what to do". */
+export function explainErrorShort(err) {
+  const raw = rawErrorMessage(err).trim()
+  const rule = RULES.find((r) => r.test.test(raw))
+  return rule ? `${rule.cause}. ${rule.hint}` : `${raw}. ${DEFAULT_HINT}`
+}

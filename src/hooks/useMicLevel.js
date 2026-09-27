@@ -1,8 +1,10 @@
 import { useState, useEffect, useRef } from 'react'
+import { explainErrorShort } from '../utils/errors'
 
 export function useMicLevel(audioDeviceId) {
   const [level, setLevel] = useState(-60)
   const [hasPermission, setHasPermission] = useState(false)
+  const [error, setError] = useState(null)
   const audioContextRef = useRef(null)
   const analyserRef = useRef(null)
   const streamRef = useRef(null)
@@ -56,11 +58,13 @@ export function useMicLevel(audioDeviceId) {
 
         updateLevel()
         setHasPermission(true)
+        setError(null)
       } catch (err) {
         console.error('Error setting up mic level:', err)
         // Set level to -60 (silence) on error
         setLevel(-60)
         setHasPermission(false)
+        if (mounted) setError(explainErrorShort(err))
       }
     }
 
@@ -79,5 +83,5 @@ export function useMicLevel(audioDeviceId) {
     }
   }, [audioDeviceId])
 
-  return { level, hasPermission }
+  return { level, hasPermission, error }
 }

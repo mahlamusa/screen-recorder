@@ -1,16 +1,33 @@
 import { useSettingsStore } from '../../store/settingsStore'
 import { MaterialSymbol } from '../ui/MaterialSymbol'
+import { SettingsFooter } from './SettingsFooter'
 import { useState } from 'react'
+import { useDiskSpace, formatBytes } from '../../hooks/useDiskSpace'
+import { previewFileName } from '../../utils/fs'
+import { explainError } from '../../utils/errors'
 import { open as openDialog } from '@tauri-apps/plugin-dialog'
 
 export function Storage() {
-  const { settings, updateStorage, saveSettings, resetToDefaults } = useSettingsStore()
-  const [saveStatus, setSaveStatus] = useState(null)
+  const { settings, updateStorage } = useSettingsStore()
+
+  const [browseError, setBrowseError] = useState(null)
+  const { info: disk, error: diskError } = useDiskSpace(settings.storage.savePath)
 
   const handleBrowse = async () => {
-    const selected = await openDialog({ directory: true, multiple: false })
-    if (selected) {
-      updateStorage('savePath', selected)
+    setBrowseError(null)
+    try {
+      const selected = await openDialog({
+        directory: true,
+        multiple: false,
+        title: 'Choose where to save captures',
+        defaultPath: settings.storage.savePath.startsWith('~') ? undefined : settings.storage.savePath,
+      })
+      if (selected) {
+        updateStorage('savePath', selected)
+      }
+    } catch (err) {
+      const { detail, hint } = explainError(err)
+      setBrowseError(`Couldn't open the folder picker: ${detail}. ${hint}`)
     }
   }
 
@@ -20,16 +37,9 @@ export function Storage() {
     { id: 'n', label: '{n}', desc: 'Incrementing number' },
   ]
 
-  const formatBytes = (bytes) => {
-    if (bytes === 0) return '0 Bytes'
-    const k = 1024
-    const sizes = ['Bytes', 'KB', 'MB', 'GB']
-    const i = Math.floor(Math.log(bytes) / Math.log(k))
-    return Math.round((bytes / Math.pow(k, i)) * 100) / 100 + ' ' + sizes[i]
-  }
-
-  const currentDiskUsage = 15240000000 // ~15.2 GB (example)
-  const diskSpaceWarning = settings.storage.diskWarningMB * 1024 * 1024
+  const usedPercent = disk ? Math.round((disk.usedBytes / disk.totalBytes) * 100) : 0
+  const lowDisk = disk && disk.availableBytes < settings.storage.diskWarningMB * 1024 * 1024
+  const savePathEmpty = !settings.storage.savePath.trim()
 
   return (
     <div className="p-8 max-w-4xl mx-auto">
@@ -61,8 +71,12 @@ export function Storage() {
               </button>
             </div>
             <p className="text-xs text-slate-500 mt-1">
-              All recordings and screenshots will be saved to this location.
+              All recordings and screenshots will be saved to this location. It is created automatically if it doesn't exist.
             </p>
+            {savePathEmpty && (
+              <p className="text-xs text-red-500">The save location is empty — captures can't be saved until you enter a folder or click Browse.</p>
+            )}
+            {browseError && <p className="text-xs text-red-500">{browseError}</p>}
           </div>
         </section>
 
@@ -75,7 +89,7 @@ export function Storage() {
             <div>
               <h4 className="font-semibold">Automatically Save Recordings</h4>
               <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">
-                Save recordings immediately when stopping. When disabled, you'll be prompted to save.
+                Save recordings to the save location when stopping. When disabled, you'll be asked where to save each recording.
               </p>
             </div>
             <button
@@ -108,9 +122,14 @@ export function Storage() {
               placeholder="Cap_{date}_{time}_{n}"
             />
             <p className="text-xs text-slate-500 mt-1">
-              Example: <code className="px-1.5 py-0.5 bg-slate-300 dark:bg-slate-700 rounded text-xs">
-                Cap_2026-03-02_14-30-45_001.mp4
+              Next file: <code className="px-1.5 py-0.5 bg-slate-300 dark:bg-slate-700 rounded text-xs">
+                {previewFileName(settings.storage.namingPattern, settings.video.format)}
               </code>
+              {!settings.storage.namingPattern.includes('{n}') && !settings.storage.namingPattern.includes('{time}') && (
+                <span className="block mt-1 text-yellow-600 dark:text-yellow-500">
+                  Without {'{time}'} or {'{n}'}, a number is appended automatically so existing files are never overwritten.
+                </span>
+              )}
             </p>
           </div>
 
@@ -141,15 +160,23 @@ export function Storage() {
           {/* Disk Usage Display */}
           <div className="p-5 rounded-xl bg-slate-200/50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-800">
             <div className="flex items-center justify-between mb-3">
-              <span className="text-sm font-medium">Current Disk Usage</span>
-              <span className="text-sm font-bold text-primary">{formatBytes(currentDiskUsage)}</span>
+              <span className="text-sm font-medium">Disk Usage (save location)</span>
+              <span className={`text-sm font-bold ${lowDisk ? 'text-yellow-500' : 'text-primary'}`}>
+                {disk ? `${formatBytes(disk.availableBytes)} free of ${formatBytes(disk.totalBytes)}` : diskError ? 'Unavailable' : 'Checking…'}
+              </span>
             </div>
             <div className="h-2 w-full bg-slate-300 dark:bg-slate-700 rounded-full overflow-hidden">
               <div
-                className="h-full bg-gradient-to-r from-primary to-blue-400 rounded-full"
-                style={{ width: '15%' }}
+                className={`h-full rounded-full ${lowDisk ? 'bg-yellow-500' : 'bg-gradient-to-r from-primary to-blue-400'}`}
+                style={{ width: `${usedPercent}%` }}
               />
             </div>
+            {diskError && <p className="text-xs text-red-500 mt-2">Couldn't read disk usage: {diskError}</p>}
+            {lowDisk && (
+              <p className="text-xs text-yellow-600 dark:text-yellow-500 mt-2">
+                Free space is below your warning threshold. Free up space or choose a save location on another drive.
+              </p>
+            )}
           </div>
 
           {/* Warning Threshold Slider */}
@@ -168,49 +195,13 @@ export function Storage() {
               className="w-full h-2 bg-slate-300 dark:bg-slate-700 rounded-lg appearance-none cursor-pointer accent-primary"
             />
             <p className="text-xs text-slate-500">
-              Show a warning when available disk space falls below this threshold.
+              You'll be warned before capturing when available disk space falls below this threshold.
             </p>
           </div>
         </section>
       </div>
 
-      {/* Footer Actions */}
-      <div className="flex items-center justify-between pt-8 mt-8 border-t border-slate-200 dark:border-slate-800">
-        {saveStatus === 'saved' && (
-          <span className="text-sm text-green-500 flex items-center gap-1">
-            <MaterialSymbol icon="check_circle" className="text-sm" />
-            Settings saved successfully
-          </span>
-        )}
-        {saveStatus === 'error' && (
-          <span className="text-sm text-red-500 flex items-center gap-1">
-            <MaterialSymbol icon="error" className="text-sm" />
-            Failed to save settings
-          </span>
-        )}
-        {saveStatus === null && <span />}
-        <div className="flex items-center justify-end gap-4">
-          <button
-            onClick={() => {
-              resetToDefaults()
-              setSaveStatus(null)
-            }}
-            className="px-6 py-2.5 rounded-lg font-semibold text-sm hover:bg-slate-200 dark:hover:bg-slate-800 transition-colors"
-          >
-            Reset to Defaults
-          </button>
-          <button
-            onClick={async () => {
-              const success = await saveSettings()
-              setSaveStatus(success ? 'saved' : 'error')
-              setTimeout(() => setSaveStatus(null), 3000)
-            }}
-            className="px-8 py-2.5 rounded-lg bg-primary text-white font-semibold text-sm hover:opacity-90 transition-opacity shadow-lg shadow-primary/25"
-          >
-            Save Changes
-          </button>
-        </div>
-      </div>
+      <SettingsFooter />
     </div>
   )
 }

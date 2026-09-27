@@ -1,19 +1,34 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useAppStore } from '../store/appStore'
-import { useSettingsStore } from '../store/settingsStore'
+import { useSettingsStore, countdownSeconds } from '../store/settingsStore'
 import { MaterialSymbol } from './ui/MaterialSymbol'
 import { motion, AnimatePresence } from 'framer-motion'
-import { invoke } from '@tauri-apps/api/core'
-import { homeDir } from '@tauri-apps/api/path'
-import { mkdir } from '@tauri-apps/plugin-fs'
+import { beginRecording } from '../utils/captureActions'
+import { explainError } from '../utils/errors'
 
-const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms))
-
+// In-app fallback used when the separate countdown window can't be shown.
 export function CountdownOverlay() {
-  const { countdownValue, setActiveView, setRecording, webcamEnabled } = useAppStore()
+  const setActiveView = useAppStore((s) => s.setActiveView)
   const settings = useSettingsStore((state) => state.settings)
-  const [currentNumber, setCurrentNumber] = useState(countdownValue)
+  const [currentNumber, setCurrentNumber] = useState(() => countdownSeconds(settings) || 3)
   const [error, setError] = useState(null)
+  const [isStarting, setIsStarting] = useState(false)
+  const doneRef = useRef(false)
+
+  const startRecording = async () => {
+    if (doneRef.current) return
+    doneRef.current = true
+    setIsStarting(true)
+    try {
+      await beginRecording()
+      setActiveView('main')
+    } catch (err) {
+      console.error('Failed to start recording:', err)
+      setError(explainError(err))
+    } finally {
+      setIsStarting(false)
+    }
+  }
 
   useEffect(() => {
     const timer = setInterval(() => {
@@ -30,75 +45,18 @@ export function CountdownOverlay() {
     return () => clearInterval(timer)
   }, [])
 
-  const resolveSavePath = async () => {
-    const raw = settings.storage.savePath
-    if (raw && !raw.startsWith('~')) return raw
-    const home = await homeDir()
-    return raw ? raw.replace(/^~/, home) : `${home}/Videos/Captures`
-  }
-
-  const startRecording = async () => {
-    try {
-      const capturesDir = await resolveSavePath()
-      await mkdir(capturesDir, { recursive: true })
-
-      const now = new Date()
-      const pad = (n) => String(n).padStart(2, '0')
-      const ts = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`
-      const outputPath = `${capturesDir}/recording_${ts}.mp4`
-
-      localStorage.setItem('linuxCapture_recordingStartedAt', String(Date.now()))
-
-      const captureXRaw = localStorage.getItem('linuxCapture_captureX')
-      const captureYRaw = localStorage.getItem('linuxCapture_captureY')
-      const captureWidth = parseInt(localStorage.getItem('linuxCapture_captureWidth') || '0', 10)
-      const captureHeight = parseInt(localStorage.getItem('linuxCapture_captureHeight') || '0', 10)
-
-      await invoke('start_recording', {
-        config: {
-          width: captureWidth,
-          height: captureHeight,
-          fps: settings.video.fps || 30,
-          outputPath,
-          audioEnabled: !settings.audio.muteSystemAudio,
-          captureX: captureXRaw !== null ? parseInt(captureXRaw, 10) : undefined,
-          captureY: captureYRaw !== null ? parseInt(captureYRaw, 10) : undefined,
-        },
-      })
-
-      // Switch view first so the main window is in the right state when restored
-      setRecording(true)
-      setActiveView('main')
-
-      // Hide the main window so it doesn't appear in the recording
-      await delay(150) // let the view switch render
-      await invoke('hide_main_window')
-
-      // Show the webcam overlay if it's enabled
-      if (webcamEnabled) {
-        try {
-          await invoke('show_webcam_overlay')
-        } catch (e) {
-          console.error('Could not show webcam overlay:', e)
-        }
-      }
-    } catch (err) {
-      console.error('Failed to start recording:', err)
-      setError(err?.message || String(err))
-    }
-  }
-
   const handleCancel = () => {
+    if (isStarting) return
+    doneRef.current = true
     setActiveView('main')
   }
 
-  const handleEscape = (e) => {
-    if (e.key === 'Escape') handleCancel()
-  }
-
+  const cancelRef = useRef(handleCancel)
+  cancelRef.current = handleCancel
   useEffect(() => {
-    window.addEventListener('keydown', handleEscape)
-    return () => window.removeEventListener('keydown', handleEscape)
+    const onKeyDown = (e) => { if (e.key === 'Escape') cancelRef.current() }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
   }, [])
 
   return (
@@ -133,14 +91,23 @@ export function CountdownOverlay() {
         {error ? (
           <div className="flex flex-col items-center gap-6 max-w-md text-center px-8">
             <MaterialSymbol icon="error" className="text-6xl text-red-400" />
-            <p className="text-slate-200 text-lg font-semibold">Could not start recording</p>
-            <p className="text-slate-400 text-sm">{error}</p>
+            <p className="text-slate-200 text-lg font-semibold">Couldn't start the recording</p>
+            <p className="text-slate-400 text-sm whitespace-pre-wrap">{error.detail}</p>
+            <p className="text-slate-200 text-sm flex items-start gap-2 text-left">
+              <MaterialSymbol icon="lightbulb" className="text-lg text-yellow-400" />
+              <span>{error.hint}</span>
+            </p>
             <button
               onClick={handleCancel}
               className="px-8 py-3 bg-primary text-white font-bold rounded-xl"
             >
               Go Back
             </button>
+          </div>
+        ) : isStarting ? (
+          <div className="flex flex-col items-center gap-4">
+            <MaterialSymbol icon="progress_activity" className="text-6xl text-white animate-spin" />
+            <p className="text-slate-200 text-lg font-semibold">Starting recording…</p>
           </div>
         ) : (
           <div className="relative flex items-center justify-center">
@@ -163,7 +130,7 @@ export function CountdownOverlay() {
             </AnimatePresence>
           </div>
         )}
-        {!error && (
+        {!error && !isStarting && (
           <p className="mt-8 text-slate-400 text-lg font-medium tracking-wide uppercase">Recording will start in...</p>
         )}
       </main>

@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react'
+import { explainErrorShort } from '../utils/errors'
 
 async function tryGetPermission(constraints) {
   try {
@@ -14,6 +15,7 @@ export function useMediaDevices() {
   const [videoDevices, setVideoDevices] = useState([])
   const [audioDevices, setAudioDevices] = useState([])
   const [isLoading, setIsLoading] = useState(true)
+  const [error, setError] = useState(null)
 
   useEffect(() => {
     let mounted = true
@@ -35,6 +37,7 @@ export function useMediaDevices() {
         }
       } catch (err) {
         console.error('Error enumerating media devices:', err)
+        if (mounted) setError(`Cameras couldn't be listed: ${explainErrorShort(err)}`)
       } finally {
         if (mounted) setIsLoading(false)
       }
@@ -44,5 +47,5 @@ export function useMediaDevices() {
     return () => { mounted = false }
   }, [])
 
-  return { videoDevices, audioDevices, isLoading }
+  return { videoDevices, audioDevices, isLoading, error }
 }

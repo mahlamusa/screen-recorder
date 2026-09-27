@@ -1,10 +1,13 @@
 import { useState, useRef, useEffect } from 'react'
 import { useAppStore } from '../../store/appStore'
 import { MaterialSymbol } from '../ui/MaterialSymbol'
+import { webcamShapeClass, webcamBorder } from '../../utils/webcamStyle'
+import { explainErrorShort } from '../../utils/errors'
 
 export function WebcamOverlay() {
   const videoRef = useRef(null)
   const streamRef = useRef(null)
+  const [cameraError, setCameraError] = useState(null)
 
   const {
     webcamEnabled,
@@ -19,28 +22,21 @@ export function WebcamOverlay() {
     setWebcamBorderColor,
     setWebcamBorderOpacity,
     selectedVideoDevice,
+    isRecording,
+    toggleWebcamEnabled,
   } = useAppStore()
 
-  // Persist the selected device so the overlay window can read it
+  // Start/restart the preview whenever the enabled state or device changes.
+  // The preview is released while recording so the on-screen webcam window
+  // can open the camera.
   useEffect(() => {
-    if (selectedVideoDevice) {
-      localStorage.setItem('linuxCapture_videoDevice', selectedVideoDevice)
-    }
-  }, [selectedVideoDevice])
-
-  // Start/restart webcam stream whenever the enabled state or selected device changes
-  useEffect(() => {
-    // Stop any existing stream first
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach((track) => track.stop())
-      streamRef.current = null
-    }
-
-    if (!webcamEnabled) {
+    setCameraError(null)
+    if (!webcamEnabled || isRecording) {
       if (videoRef.current) videoRef.current.srcObject = null
       return
     }
 
+    let cancelled = false
     const constraints = {
       video: selectedVideoDevice && selectedVideoDevice !== 'default'
         ? { deviceId: { ideal: selectedVideoDevice } }
@@ -49,21 +45,28 @@ export function WebcamOverlay() {
 
     navigator.mediaDevices.getUserMedia(constraints)
       .then((stream) => {
-        if (!videoRef.current) return // component unmounted before promise resolved
+        if (cancelled || !videoRef.current) {
+          stream.getTracks().forEach((track) => track.stop())
+          return
+        }
         streamRef.current = stream
         videoRef.current.srcObject = stream
       })
       .catch((err) => {
         console.error('Error accessing webcam:', err)
+        if (!cancelled) {
+          setCameraError(explainErrorShort(err))
+        }
       })
 
     return () => {
+      cancelled = true
       if (streamRef.current) {
         streamRef.current.getTracks().forEach((track) => track.stop())
         streamRef.current = null
       }
     }
-  }, [webcamEnabled, selectedVideoDevice])
+  }, [webcamEnabled, selectedVideoDevice, isRecording])
 
   const shapes = [
     { id: 'square', icon: 'check_box_outline_blank' },
@@ -85,22 +88,6 @@ export function WebcamOverlay() {
     { color: '#ffffff', name: 'White' },
   ]
 
-  const getShapeClass = () => {
-    switch (webcamShape) {
-      case 'circle': return 'rounded-full'
-      case 'rectangle': return 'rounded-xl'
-      default: return 'rounded-lg'
-    }
-  }
-
-  const hexToRgba = (hex, alpha) => {
-    const h = hex.replace('#', '')
-    const r = parseInt(h.slice(0, 2), 16)
-    const g = parseInt(h.slice(2, 4), 16)
-    const b = parseInt(h.slice(4, 6), 16)
-    return `rgba(${r}, ${g}, ${b}, ${alpha})`
-  }
-
   const getPositionStyle = () => {
     const padding = 16
     const positions = {
@@ -114,23 +101,36 @@ export function WebcamOverlay() {
 
   return (
     <section className="space-y-4">
-      <h3 className="text-xs font-semibold text-slate-400 uppercase tracking-widest">Webcam Overlay</h3>
+      <div className="flex items-center justify-between">
+        <h3 className="text-xs font-semibold text-slate-400 uppercase tracking-widest">Webcam Overlay</h3>
+        <button
+          onClick={toggleWebcamEnabled}
+          role="switch"
+          aria-checked={webcamEnabled}
+          title={webcamEnabled ? 'Webcam is shown in recordings — click to turn off' : 'Webcam is off — click to show it in recordings'}
+          className={`relative w-10 h-6 rounded-full transition-colors ${webcamEnabled ? 'bg-primary' : 'bg-slate-600'}`}
+        >
+          <span className={`absolute top-1 w-4 h-4 bg-white rounded-full shadow transition-transform ${webcamEnabled ? 'translate-x-5' : 'translate-x-1'}`} />
+        </button>
+      </div>
 
       {/* Preview Container */}
       <div className="aspect-video glass-panel rounded-xl relative overflow-hidden bg-slate-900 group shadow-inner">
         <div className="absolute inset-0 flex items-center justify-center opacity-30">
-          <span className="text-xs text-slate-500 uppercase tracking-widest">Preview Area</span>
+          <span className="text-xs text-slate-500 uppercase tracking-widest">
+            {webcamEnabled ? 'Preview Area' : 'Webcam off'}
+          </span>
         </div>
 
         {/* Webcam Frame */}
         {webcamEnabled && (
           <div
-            className={`absolute bg-slate-800 overflow-hidden shadow-lg ${getShapeClass()}`}
+            className={`absolute bg-slate-800 overflow-hidden shadow-lg ${webcamShapeClass(webcamShape)}`}
             style={{
               ...getPositionStyle(),
               width: `${webcamSize * 2}%`,
               aspectRatio: '4/3',
-              border: `4px solid ${hexToRgba(webcamBorderColor, webcamBorderOpacity / 100)}`,
+              border: webcamBorder(webcamBorderColor, webcamBorderOpacity),
             }}
           >
             <video
@@ -140,6 +140,13 @@ export function WebcamOverlay() {
               playsInline
               className="w-full h-full object-cover"
             />
+            {(cameraError || isRecording) && (
+              <div className="absolute inset-0 flex items-center justify-center p-2 text-center">
+                <span className={`text-[10px] leading-tight ${cameraError ? 'text-red-400' : 'text-slate-400'}`}>
+                  {cameraError || 'Camera in use by the recording'}
+                </span>
+              </div>
+            )}
           </div>
         )}
       </div>

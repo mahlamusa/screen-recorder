@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { useAppStore } from '../../store/appStore'
 import { MaterialSymbol } from '../ui/MaterialSymbol'
+import { explainErrorShort as errorMessage } from '../../utils/errors'
 
 export function CaptureArea() {
   const captureMode = useAppStore((state) => state.captureMode)
@@ -34,6 +35,7 @@ export function CaptureArea() {
   const [windows, setWindows] = useState([])
   const [screens, setScreens] = useState([])
   const [loadingTargets, setLoadingTargets] = useState(false)
+  const [targetError, setTargetError] = useState(null)
 
   const modes = [
     { id: 'region', icon: 'crop_free', label: 'Region' },
@@ -47,12 +49,14 @@ export function CaptureArea() {
     try {
       const list = await invoke('get_open_windows')
       setWindows(list)
+      setTargetError(list.length === 0 ? 'No windows found. Open the window you want to capture, then click Refresh.' : null)
       // Auto-select first if nothing selected or current selection is stale
       if (list.length > 0 && (!selectedWindow || !list.find(w => w.id === selectedWindow.id))) {
         setSelectedWindow(list[0])
       }
     } catch (err) {
-      console.error('Failed to get windows:', err)
+      setWindows([])
+      setTargetError(errorMessage(err))
     } finally {
       setLoadingTargets(false)
     }
@@ -63,17 +67,20 @@ export function CaptureArea() {
     try {
       const list = await invoke('get_screens')
       setScreens(list)
+      setTargetError(list.length === 0 ? 'No screens detected. Click Refresh, or use All Screens instead.' : null)
       if (list.length > 0 && (!selectedScreen || !list.find(s => s.id === selectedScreen.id))) {
         setSelectedScreen(list[0])
       }
     } catch (err) {
-      console.error('Failed to get screens:', err)
+      setScreens([])
+      setTargetError(errorMessage(err))
     } finally {
       setLoadingTargets(false)
     }
   }, [selectedScreen, setSelectedScreen])
 
   useEffect(() => {
+    setTargetError(null)
     if (captureMode === 'window') {
       fetchWindows()
     } else if (captureMode === 'screen' || captureMode === 'region') {
@@ -139,7 +146,7 @@ export function CaptureArea() {
             >
               {windows.length === 0 && (
                 <option value="">
-                  {loadingTargets ? 'Loading...' : 'No windows — install wmctrl'}
+                  {loadingTargets ? 'Loading...' : 'No windows available'}
                 </option>
               )}
               {windows.map(w => (
@@ -148,6 +155,12 @@ export function CaptureArea() {
             </select>
             <MaterialSymbol icon="expand_more" className="absolute right-3 top-2.5 pointer-events-none text-slate-500 text-sm" />
           </div>
+          {targetError && !loadingTargets && (
+            <p className="text-xs text-red-400 flex items-start gap-1">
+              <MaterialSymbol icon="error" className="text-sm" />
+              <span>{targetError}</span>
+            </p>
+          )}
           {selectedWindow && (
             <p className="text-xs text-slate-500">
               {selectedWindow.width}×{selectedWindow.height} at ({selectedWindow.x}, {selectedWindow.y})
@@ -191,6 +204,12 @@ export function CaptureArea() {
             </select>
             <MaterialSymbol icon="expand_more" className="absolute right-3 top-2.5 pointer-events-none text-slate-500 text-sm" />
           </div>
+          {targetError && !loadingTargets && (
+            <p className="text-xs text-red-400 flex items-start gap-1">
+              <MaterialSymbol icon="error" className="text-sm" />
+              <span>{targetError}</span>
+            </p>
+          )}
         </div>
       )}
 
@@ -198,7 +217,7 @@ export function CaptureArea() {
       {captureMode === 'region' && (
         <div className="mt-3 space-y-2">
           <p className="text-xs text-slate-400">
-            Click <strong className="text-slate-200">"Take Screenshot"</strong> to enter region selection mode.
+            Click <strong className="text-slate-200">"Take Screenshot"</strong> or <strong className="text-slate-200">"Start Recording"</strong> to enter region selection mode.
             Draw a rectangle, then press <kbd className="px-1 py-0.5 bg-slate-700 rounded text-slate-300 font-mono text-[10px]">Enter</kbd> or double-click to capture.
           </p>
           {/* Screen picker: choose which monitor overlays the region selector */}
@@ -232,6 +251,12 @@ export function CaptureArea() {
                 <MaterialSymbol icon="expand_more" className="absolute right-3 top-2.5 pointer-events-none text-slate-500 text-sm" />
               </div>
             </div>
+          )}
+          {targetError && !loadingTargets && screens.length === 0 && (
+            <p className="text-xs text-red-400 flex items-start gap-1">
+              <MaterialSymbol icon="error" className="text-sm" />
+              <span>{targetError}</span>
+            </p>
           )}
           {lastRegion && (
             <p className="text-xs text-slate-500">

@@ -2,11 +2,15 @@ import { useEffect } from 'react'
 import { listen } from '@tauri-apps/api/event'
 import { useAppStore } from './store/appStore'
 import { TitleBar } from './components/ui/TitleBar'
+import { Toaster } from './components/ui/Toaster'
 import { MainCapture } from './components/MainCapture'
 import { CountdownOverlay } from './components/CountdownOverlay'
 import { Settings } from './components/Settings'
 import { ensureDefaultDirectories } from './utils/fs'
+import { notifyError } from './utils/notify'
+import { startRecordingFlow, stopRecording } from './utils/captureActions'
 import { useSettingsLoader } from './hooks/useSettingsLoader'
+import { useGlobalShortcuts } from './hooks/useGlobalShortcuts'
 
 function App() {
   const activeView = useAppStore((state) => state.activeView)
@@ -16,32 +20,25 @@ function App() {
   const resetRecordingElapsed = useAppStore((state) => state.resetRecordingElapsed)
 
   useSettingsLoader()
+  useGlobalShortcuts()
 
   useEffect(() => {
-    ensureDefaultDirectories().catch(err => {
-      console.error('Failed to initialize directories:', err)
-    })
+    ensureDefaultDirectories().catch((err) => notifyError("Couldn't create the default capture folders (~/Videos/Captures, ~/Videos/Screenshots)", err))
   }, [])
 
-  // Keep recording state in sync with the backend — handles the case where
-  // the user stops recording from the webcam overlay window.
+  // Keep recording state in sync with the backend and the overlay windows
   useEffect(() => {
-    let unlistenStopped, unlistenStarted
-
-    listen('recording_stopped', () => {
-      setRecording(false)
-      setPaused(false)
-    }).then(fn => { unlistenStopped = fn })
-
-    listen('recording_started', () => {
-      setRecording(true)
-      resetRecordingElapsed()
-    }).then(fn => { unlistenStarted = fn })
-
-    return () => {
-      unlistenStopped?.()
-      unlistenStarted?.()
-    }
+    const unlisteners = [
+      listen('recording_started', () => { setRecording(true); setPaused(false); resetRecordingElapsed() }),
+      listen('recording_stopped', () => { setRecording(false); setPaused(false) }),
+      listen('recording_paused', () => setPaused(true)),
+      listen('recording_resumed', () => setPaused(false)),
+      // The controls pill asks the main window to stop so saving/prompting happens in one place
+      listen('request_stop_recording', () => stopRecording()),
+      // The region selector hands back the area to record
+      listen('region_selected_for_recording', (event) => startRecordingFlow(event.payload)),
+    ]
+    return () => { unlisteners.forEach((p) => p.then((fn) => fn()).catch(() => {})) }
   }, [setRecording, setPaused, resetRecordingElapsed])
 
   useEffect(() => {
@@ -60,6 +57,7 @@ function App() {
         {activeView === 'settings' && <Settings />}
         {activeView === 'countdown' && <CountdownOverlay />}
       </div>
+      <Toaster />
     </div>
   )
 }

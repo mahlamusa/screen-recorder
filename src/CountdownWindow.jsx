@@ -1,84 +1,45 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { listen } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
-import { homeDir } from '@tauri-apps/api/path'
-import { mkdir } from '@tauri-apps/plugin-fs'
-import { useSettingsStore } from './store/settingsStore'
 import { MaterialSymbol } from './components/ui/MaterialSymbol'
 import { motion, AnimatePresence } from 'framer-motion'
-
-const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms))
+import { beginRecording, STORAGE_KEYS } from './utils/captureActions'
+import { notifyError } from './utils/notify'
+import { explainError } from './utils/errors'
 
 function CountdownWindow() {
-  const settings = useSettingsStore((state) => state.settings)
   const [isActive, setIsActive] = useState(false)
+  const [isStarting, setIsStarting] = useState(false)
   const [currentNumber, setCurrentNumber] = useState(3)
   const [error, setError] = useState(null)
-
-  const resolveSavePath = async () => {
-    const raw = settings.storage.savePath
-    if (raw && !raw.startsWith('~')) return raw
-    const home = await homeDir()
-    return raw ? raw.replace(/^~/, home) : `${home}/Videos/Captures`
-  }
+  const startedRef = useRef(false)
 
   const startRecording = async () => {
-    setIsActive(false)
+    if (startedRef.current) return
+    startedRef.current = true
+    setIsStarting(true)
     try {
-      const capturesDir = await resolveSavePath()
-      await mkdir(capturesDir, { recursive: true })
-
-      const now = new Date()
-      const pad = (n) => String(n).padStart(2, '0')
-      const ts = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`
-      const outputPath = `${capturesDir}/recording_${ts}.mp4`
-
-      const captureXRaw = localStorage.getItem('linuxCapture_captureX')
-      const captureYRaw = localStorage.getItem('linuxCapture_captureY')
-      const captureWidth = parseInt(localStorage.getItem('linuxCapture_captureWidth') || '0', 10)
-      const captureHeight = parseInt(localStorage.getItem('linuxCapture_captureHeight') || '0', 10)
-
-      localStorage.setItem('linuxCapture_recordingStartedAt', String(Date.now()))
-
-      await invoke('start_recording', {
-        config: {
-          width: captureWidth,
-          height: captureHeight,
-          fps: settings.video.fps || 30,
-          outputPath,
-          audioEnabled: !settings.audio.muteSystemAudio,
-          captureX: captureXRaw !== null ? parseInt(captureXRaw, 10) : undefined,
-          captureY: captureYRaw !== null ? parseInt(captureYRaw, 10) : undefined,
-        },
-      })
-
-      // Hide countdown and main windows
-      await invoke('hide_countdown_window').catch(() => {})
-      await delay(150)
-      await invoke('hide_main_window').catch(() => {})
-
-      // Show webcam overlay if enabled
-      const webcamEnabled = localStorage.getItem('linuxCapture_webcamEnabled') === 'true'
-      if (webcamEnabled) {
-        await invoke('show_webcam_overlay').catch(e => console.error('Could not show webcam overlay:', e))
-      }
+      await beginRecording()
+      setIsActive(false)
     } catch (err) {
       console.error('Failed to start recording:', err)
-      setError(err?.message || String(err))
+      setError(explainError(err))
+      notifyError("Couldn't start the recording", err)
+    } finally {
+      setIsStarting(false)
     }
   }
 
   // Listen for the start_countdown event emitted when the window is shown
   useEffect(() => {
-    let unlisten
-    listen('start_countdown', () => {
-      const seconds = parseInt(localStorage.getItem('linuxCapture_countdownSeconds') || '3', 10)
+    const unlistenPromise = listen('start_countdown', () => {
+      const seconds = parseInt(localStorage.getItem(STORAGE_KEYS.countdownSeconds) || '3', 10)
+      startedRef.current = false
       setCurrentNumber(seconds)
       setError(null)
       setIsActive(true)
-    }).then(fn => { unlisten = fn })
-
-    return () => { unlisten?.() }
+    })
+    return () => { unlistenPromise.then((fn) => fn()).catch(() => {}) }
   }, [])
 
   // Countdown timer
@@ -100,22 +61,25 @@ function CountdownWindow() {
   }, [isActive])
 
   const handleCancel = async () => {
+    if (isStarting) return // ffmpeg is already being launched
     setIsActive(false)
+    setError(null)
+    startedRef.current = true // stop a pending tick from starting the recording
     await invoke('hide_countdown_window').catch(() => {})
-    await invoke('show_main_window').catch(() => {})
+    await invoke('show_main_window').catch((err) => notifyError("Couldn't bring back the main window", err, 'Click the app in your taskbar or use the Show/Hide shortcut.'))
   }
 
-  const handleEscape = (e) => {
-    if (e.key === 'Escape') handleCancel()
-  }
-
+  // Keep the latest handler in a ref so the key listener never goes stale
+  const cancelRef = useRef(handleCancel)
+  cancelRef.current = handleCancel
   useEffect(() => {
-    window.addEventListener('keydown', handleEscape)
-    return () => window.removeEventListener('keydown', handleEscape)
+    const onKeyDown = (e) => { if (e.key === 'Escape') cancelRef.current() }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
   }, [])
 
   // Show nothing when not active (window is hidden anyway)
-  if (!isActive && !error) return null
+  if (!isActive && !error && !isStarting) return null
 
   return (
     <div className="fixed inset-0 z-50 flex flex-col items-center justify-between bg-black/75 backdrop-blur-sm">
@@ -138,14 +102,23 @@ function CountdownWindow() {
         {error ? (
           <div className="flex flex-col items-center gap-6 max-w-md text-center px-8">
             <MaterialSymbol icon="error" className="text-6xl text-red-400" />
-            <p className="text-slate-200 text-lg font-semibold">Could not start recording</p>
-            <p className="text-slate-400 text-sm">{error}</p>
+            <p className="text-slate-200 text-lg font-semibold">Couldn't start the recording</p>
+            <p className="text-slate-400 text-sm whitespace-pre-wrap">{error.detail}</p>
+            <p className="text-slate-200 text-sm flex items-start gap-2 text-left">
+              <MaterialSymbol icon="lightbulb" className="text-lg text-yellow-400" />
+              <span>{error.hint}</span>
+            </p>
             <button
               onClick={handleCancel}
               className="px-8 py-3 bg-primary text-white font-bold rounded-xl"
             >
               Go Back
             </button>
+          </div>
+        ) : isStarting ? (
+          <div className="flex flex-col items-center gap-4">
+            <MaterialSymbol icon="progress_activity" className="text-6xl text-white animate-spin" />
+            <p className="text-slate-200 text-lg font-semibold">Starting recording…</p>
           </div>
         ) : (
           <div className="relative flex items-center justify-center">
@@ -168,7 +141,7 @@ function CountdownWindow() {
             </AnimatePresence>
           </div>
         )}
-        {!error && (
+        {!error && !isStarting && (
           <p className="mt-8 text-slate-400 text-lg font-medium tracking-wide uppercase">
             Recording will start in...
           </p>

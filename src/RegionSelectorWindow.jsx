@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
-import { listen } from '@tauri-apps/api/event'
+import { emit, listen } from '@tauri-apps/api/event'
 import { invoke } from '@tauri-apps/api/core'
-import { mkdir } from '@tauri-apps/plugin-fs'
-import { resolveConfiguredSavePath, generateScreenshotFilename } from './utils/fs'
+import { buildOutputPath, currentSettings } from './utils/fs'
+import { STORAGE_KEYS } from './utils/captureActions'
+import { notifyError } from './utils/notify'
+import { explainErrorShort } from './utils/errors'
 
 const HANDLE_RADIUS = 6
 
@@ -16,6 +18,11 @@ function RegionSelectorWindow() {
   const [selection, setSelection] = useState(null) // { x, y, w, h } in CSS pixels
   const [coords, setCoords] = useState({ x: 0, y: 0 })
   const [resizeHandle, setResizeHandle] = useState(null) // null | 'tl'|'tr'|'bl'|'br'
+  const moveOriginRef = useRef(null) // selection at the start of a move-drag
+  const busyRef = useRef(false)
+  const [hint, setHint] = useState(null)       // feedback for invalid actions
+  const [isCapturing, setIsCapturing] = useState(false)
+  const [purpose, setPurpose] = useState(() => localStorage.getItem(STORAGE_KEYS.regionPurpose) || 'screenshot')
 
   // ── Drawing helpers ────────────────────────────────────────────────────────
 
@@ -125,7 +132,21 @@ function RegionSelectorWindow() {
       return
     }
 
+    // Dragging inside the current selection moves it (and lets a
+    // double-click confirm without starting a new, empty selection)
+    if (selection && selection.w >= 5 && selection.h >= 5 &&
+        pos.x >= selection.x && pos.x <= selection.x + selection.w &&
+        pos.y >= selection.y && pos.y <= selection.y + selection.h) {
+      setResizeHandle(null)
+      moveOriginRef.current = { ...selection }
+      startRef.current = pos
+      isDraggingRef.current = true
+      return
+    }
+
     // Start a new selection
+    moveOriginRef.current = null
+    setHint(null)
     setResizeHandle(null)
     isDraggingRef.current = true
     startRef.current = pos
@@ -141,8 +162,12 @@ function RegionSelectorWindow() {
       const canvas = canvasRef.current
       if (!canvas) return
       const handle = hitTestHandle(selection, pos)
+      const inside = selection && pos.x > selection.x && pos.x < selection.x + selection.w &&
+        pos.y > selection.y && pos.y < selection.y + selection.h
       if (handle) {
         canvas.style.cursor = handle === 'tl' || handle === 'br' ? 'nwse-resize' : 'nesw-resize'
+      } else if (inside) {
+        canvas.style.cursor = 'move'
       } else {
         canvas.style.cursor = 'crosshair'
       }
@@ -150,7 +175,14 @@ function RegionSelectorWindow() {
     }
 
     let newSel
-    if (resizeHandle) {
+    if (moveOriginRef.current) {
+      const o = moveOriginRef.current
+      newSel = {
+        ...o,
+        x: Math.max(0, Math.min(o.x + pos.x - startRef.current.x, window.innerWidth - o.w)),
+        y: Math.max(0, Math.min(o.y + pos.y - startRef.current.y, window.innerHeight - o.h)),
+      }
+    } else if (resizeHandle) {
       // Resize the existing selection by moving the dragged corner
       const cur = { ...selection }
       if (resizeHandle === 'tl') {
@@ -180,56 +212,76 @@ function RegionSelectorWindow() {
 
   const handlePointerUp = useCallback(() => {
     isDraggingRef.current = false
+    moveOriginRef.current = null
     setResizeHandle(null)
   }, [])
 
   // ── Actions ────────────────────────────────────────────────────────────────
 
   const handleConfirm = useCallback(async () => {
-    if (!selection || selection.w < 5 || selection.h < 5) return
+    if (busyRef.current) return
+    if (!selection || selection.w < 5 || selection.h < 5) {
+      setHint('Drag to select an area first (at least 5×5 pixels)')
+      return
+    }
+    busyRef.current = true
+    setIsCapturing(true)
+
+    // CSS clientX/clientY are logical pixels relative to this window.
+    // x11grab uses absolute physical screen pixels, so scale by the device
+    // pixel ratio and add the monitor's origin.
+    const dpr = dprRef.current
+    const screenOffsetX = parseInt(localStorage.getItem(STORAGE_KEYS.regionScreenX) || '0', 10)
+    const screenOffsetY = parseInt(localStorage.getItem(STORAGE_KEYS.regionScreenY) || '0', 10)
+    const region = {
+      x: Math.round(selection.x * dpr) + screenOffsetX,
+      y: Math.round(selection.y * dpr) + screenOffsetY,
+      width: Math.round(selection.w * dpr),
+      height: Math.round(selection.h * dpr),
+    }
+    // Persist region so the main window can display "last region" info
+    localStorage.setItem('linuxCapture_lastRegion', JSON.stringify(selection))
 
     try {
-      // Resolve the user-configured save path (same setting used by MainCapture)
-      const saveDir = await resolveConfiguredSavePath()
-      await mkdir(saveDir, { recursive: true })
+      if (purpose === 'record') {
+        await invoke('hide_region_selector')
+        // The main window runs the countdown / starts ffmpeg and reports errors
+        await emit('region_selected_for_recording', region)
+        return
+      }
 
-      const filePath = `${saveDir}/${generateScreenshotFilename()}`
-
-      // Persist region so the main window can display "last region" info
-      localStorage.setItem('linuxCapture_lastRegion', JSON.stringify(selection))
+      const settings = await currentSettings()
+      const filePath = await buildOutputPath('png', settings)
 
       // Hide the selector first so it doesn't appear in the screenshot
       await invoke('hide_region_selector')
       await new Promise((r) => setTimeout(r, 200))
 
-      // CSS clientX/clientY are always in logical (CSS) pixels relative to this
-      // window. x11grab uses absolute physical screen pixels, so we:
-      //   1. Multiply by devicePixelRatio (logical → physical, no-op when dpr=1)
-      //   2. Add the monitor's physical origin so coords are absolute on the desktop.
-      const dpr = dprRef.current
-      const screenOffsetX = parseInt(localStorage.getItem('linuxCapture_regionScreenX') || '0', 10)
-      const screenOffsetY = parseInt(localStorage.getItem('linuxCapture_regionScreenY') || '0', 10)
       await invoke('take_screenshot_region', {
-        x: Math.round(selection.x * dpr) + screenOffsetX,
-        y: Math.round(selection.y * dpr) + screenOffsetY,
-        width: Math.round(selection.w * dpr),
-        height: Math.round(selection.h * dpr),
+        ...region,
         outputPath: filePath,
+        drawMouse: settings.recording.showCursor !== 'Hidden',
       })
 
       // Pass the path to the editor window
-      localStorage.setItem('linuxCapture_editorImagePath', filePath)
+      localStorage.setItem(STORAGE_KEYS.editorImagePath, filePath)
       await invoke('show_screenshot_editor')
     } catch (err) {
-      console.error('Failed to capture region:', err)
-      // Show the main window so the user is not stuck
+      // Show the main window so the user is not stuck, and say what went wrong
+      await invoke('hide_region_selector').catch(() => {})
       await invoke('show_main_window').catch(() => {})
+      notifyError(purpose === 'record' ? "Couldn't start recording the selected region" : "Couldn't capture the selected region", err)
+      setHint(explainErrorShort(err))
+    } finally {
+      busyRef.current = false
+      setIsCapturing(false)
     }
-  }, [selection])
+  }, [selection, purpose])
 
   const handleCancel = useCallback(async () => {
+    if (busyRef.current) return
     await invoke('hide_region_selector').catch(() => {})
-    await invoke('show_main_window').catch(() => {})
+    await invoke('show_main_window').catch((err) => notifyError("Couldn't bring back the main window", err, 'Click the app in your taskbar or use the Show/Hide shortcut.'))
   }, [])
 
   // ── Canvas init / resize ───────────────────────────────────────────────────
@@ -275,6 +327,8 @@ function RegionSelectorWindow() {
     // Store the promise so cleanup always removes the listener even if the
     // component unmounts before the promise resolves (fixes a race under StrictMode)
     const unlistenPromise = listen('region_selector_opened', () => {
+      setPurpose(localStorage.getItem(STORAGE_KEYS.regionPurpose) || 'screenshot')
+      setHint(null)
       setSelection(null)
       setCoords({ x: 0, y: 0 })
       const canvas = canvasRef.current
@@ -307,10 +361,17 @@ function RegionSelectorWindow() {
       <div className="absolute top-4 left-1/2 -translate-x-1/2 bg-black/75 text-white text-sm px-5 py-2 rounded-full pointer-events-none select-none whitespace-nowrap">
         Click and drag to select a region
         <span className="mx-2 text-white/40">•</span>
-        <kbd className="px-1.5 py-0.5 bg-white/10 rounded text-xs font-mono">Enter</kbd> or double-click to capture
+        <kbd className="px-1.5 py-0.5 bg-white/10 rounded text-xs font-mono">Enter</kbd> or double-click to {purpose === 'record' ? 'record' : 'capture'}
         <span className="mx-2 text-white/40">•</span>
         <kbd className="px-1.5 py-0.5 bg-white/10 rounded text-xs font-mono">Esc</kbd> to cancel
       </div>
+
+      {/* Feedback for invalid actions / failures */}
+      {hint && (
+        <div className="absolute top-16 left-1/2 -translate-x-1/2 bg-red-600/90 text-white text-sm px-4 py-2 rounded-lg pointer-events-none select-none max-w-xl text-center">
+          {hint}
+        </div>
+      )}
 
       {/* Live cursor coordinates */}
       <div className="absolute bottom-4 right-4 bg-black/70 text-white text-xs font-mono px-2.5 py-1.5 rounded pointer-events-none select-none">
@@ -328,9 +389,10 @@ function RegionSelectorWindow() {
           </button>
           <button
             onClick={handleConfirm}
-            className="px-4 py-2 bg-primary hover:bg-primary/90 text-white text-sm font-semibold rounded-lg shadow-lg transition-colors"
+            disabled={isCapturing}
+            className="px-4 py-2 bg-primary hover:bg-primary/90 text-white text-sm font-semibold rounded-lg shadow-lg transition-colors disabled:opacity-60"
           >
-            Capture Region
+            {isCapturing ? 'Working…' : purpose === 'record' ? 'Record Region' : 'Capture Region'}
           </button>
         </div>
       )}

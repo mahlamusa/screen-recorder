@@ -1,80 +1,55 @@
 import { invoke } from '@tauri-apps/api/core'
-import { homeDir } from '@tauri-apps/api/path'
-
-const RECORDINGS_DIR = 'Captures'
-const SCREENSHOTS_DIR = 'Screenshots'
+import { useSettingsStore } from '../store/settingsStore'
+import { windowLabel } from './notify'
 
 /**
- * Read the user-configured save path from the persisted settings store.
- * Falls back to ~/Videos/Captures if no setting is found (matches the
- * default defined in settingsStore.js).
+ * Current settings for this window. Secondary windows each have their own
+ * store instance, so re-read the copy the main window persisted to
+ * localStorage to pick up changes made since this window loaded.
  */
-export function readSavePath() {
-  try {
-    const raw = localStorage.getItem('screen-recorder-settings')
-    if (raw) {
-      const parsed = JSON.parse(raw)
-      return parsed?.state?.settings?.storage?.savePath || '~/Videos/Captures'
-    }
-  } catch { /* ignore */ }
-  return '~/Videos/Captures'
+export async function currentSettings() {
+  if (windowLabel !== 'main') {
+    await useSettingsStore.persist.rehydrate()
+  }
+  return useSettingsStore.getState().settings
 }
 
-/**
- * Resolve the user-configured save path to an absolute directory path.
- * Reads from persisted settings and expands a leading ~ to the home directory.
- */
-export async function resolveConfiguredSavePath() {
-  const rawPath = readSavePath()
-  const home = await homeDir()
-  return rawPath.startsWith('~') ? rawPath.replace(/^~/, home) : rawPath
-}
-
-/**
- * Generate a sortable datetime timestamp string: YYYY-MM-DD_HH-MM-SS.
- * Used to build unique screenshot file names.
- */
-export function generateTimestamp() {
-  const now = new Date()
+/** Local date/time strings used by the {date} and {time} naming variables. */
+export function dateTimeParts(now = new Date()) {
   const pad = (n) => String(n).padStart(2, '0')
-  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}_${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`
+  return {
+    date: `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`,
+    time: `${pad(now.getHours())}-${pad(now.getMinutes())}-${pad(now.getSeconds())}`,
+  }
+}
+
+/** Preview a file name for the naming pattern (used in Settings → Storage). */
+export function previewFileName(pattern, ext) {
+  const { date, time } = dateTimeParts()
+  const base = (pattern || '').replace('{date}', date).replace('{time}', time).replace('{n}', '001')
+  return `${base.replace(/\//g, '_') || 'Capture'}.${ext}`
 }
 
 /**
- * Generate a unique screenshot filename: screenshot_YYYY-MM-DD_HH-MM-SS.png
+ * Build a unique output path in the configured save folder using the
+ * configured naming pattern. The folder is created if needed.
  */
-export function generateScreenshotFilename() {
-  return `screenshot_${generateTimestamp()}.png`
+export async function buildOutputPath(ext, settings) {
+  const s = settings || (await currentSettings())
+  const { date, time } = dateTimeParts()
+  return invoke('resolve_output_path', {
+    dir: s.storage.savePath,
+    pattern: s.storage.namingPattern,
+    ext,
+    date,
+    time,
+  })
 }
 
 /**
  * Creates the default directories for recordings and screenshots
- * Creates ~/Videos/Captures and ~/Videos/Screenshots if they don't exist
- * This calls the Rust backend to ensure directories are created
+ * (~/Videos/Captures and ~/Videos/Screenshots). Throws on failure.
  */
 export async function ensureDefaultDirectories() {
-  try {
-    const result = await invoke('ensure_directories')
-    console.log('Default directories ensured:', result)
-    return result
-  } catch (err) {
-    console.error('Failed to ensure default directories:', err)
-    return null
-  }
-}
-
-/**
- * Get the path to the recordings directory
- */
-export async function getRecordingsPath() {
-  const home = await homeDir()
-  return `${home}/Videos/${RECORDINGS_DIR}`
-}
-
-/**
- * Get the path to the screenshots directory
- */
-export async function getScreenshotsPath() {
-  const home = await homeDir()
-  return `${home}/Videos/${SCREENSHOTS_DIR}`
+  return invoke('ensure_directories')
 }

@@ -3,16 +3,16 @@ import { createRoot } from 'react-dom/client'
 import './index.css'
 import App from './App.jsx'
 import WebcamOverlayWindow from './WebcamOverlayWindow.jsx'
+import WebcamBubbleWindow from './WebcamBubbleWindow.jsx'
 import CountdownWindow from './CountdownWindow.jsx'
 import RegionSelectorWindow from './RegionSelectorWindow.jsx'
 import ScreenshotEditorWindow from './ScreenshotEditorWindow.jsx'
 
-// Check which window is loading
-const urlParams = new URLSearchParams(window.location.search)
-const windowLabel = urlParams.get('window') || 'main'
+import { windowLabel } from './utils/notify'
 
 const AppComponent =
   windowLabel === 'webcam-overlay'    ? WebcamOverlayWindow :
+  windowLabel === 'webcam-bubble'     ? WebcamBubbleWindow :
   windowLabel === 'countdown'         ? CountdownWindow :
   windowLabel === 'region-selector'   ? RegionSelectorWindow :
   windowLabel === 'screenshot-editor' ? ScreenshotEditorWindow :
