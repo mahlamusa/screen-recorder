@@ -16,6 +16,12 @@ export function rawErrorMessage(err) {
 // Ordered: the first matching rule wins.
 const RULES = [
   {
+    // Checked before the device/audio rules so the interruption is the headline
+    test: /recording stopped unexpectedly/i,
+    cause: 'The recorder stopped on its own in the middle of the recording',
+    hint: 'This usually means a microphone, camera or audio device was disconnected, the audio server restarted, or the disk filled up. Reconnect the device (or pick another in Settings → Audio) and record again.',
+  },
+  {
     test: /could not run ffmpeg|ffmpeg is installed|No such file or directory \(os error 2\).*ffmpeg/i,
     cause: 'ffmpeg is not installed',
     hint: 'Install it with "sudo apt install ffmpeg" (or your distribution\'s package manager), then try again.',

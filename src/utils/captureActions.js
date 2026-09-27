@@ -294,7 +294,7 @@ export async function stopRecording() {
 }
 
 /** Main window: clean up, save (prompting if auto-save is off) and reveal. */
-export async function finishRecording({ path, error }) {
+export async function finishRecording({ path, error, saved }) {
   const app = useAppStore.getState()
   app.setRecording(false)
   app.setPaused(false)
@@ -305,7 +305,8 @@ export async function finishRecording({ path, error }) {
     restoreMainWindow(),
   ])
   if (error) {
-    notifyError('The recording could not be saved', error)
+    notifyError(saved ? 'The recording was interrupted — the part captured so far was saved' : 'The recording could not be saved', error)
+    if (saved) await revealFile(path)
     return
   }
 
@@ -331,7 +332,11 @@ export async function finishRecording({ path, error }) {
   }
 
   notifySuccess('Recording saved', finalPath)
-  const dir = finalPath.substring(0, finalPath.lastIndexOf('/'))
+  await revealFile(finalPath)
+}
+
+async function revealFile(path) {
+  const dir = path.substring(0, path.lastIndexOf('/'))
   await invoke('open_folder', { path: dir }).catch((err) => warnAboutError(`The recording is saved, but its folder couldn't be opened (${dir})`, err))
 }
 

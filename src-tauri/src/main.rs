@@ -36,7 +36,11 @@ struct RecordingState {
     busy: bool,
     // The busy transition is a stop (repeated stop requests are no-ops)
     stopping: bool,
+    // Identifies the recording, so a watchdog never acts on a later one
+    session_id: u64,
 }
+
+static NEXT_SESSION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl RecordingState {
     fn is_recording(&self) -> bool {
@@ -71,11 +75,20 @@ struct RecordingStatus {
     elapsed_ms: u64,
 }
 
-// Payload of the `recording_stopped` event
+// Payload of the `recording_stopped` event. `saved` is true when a file
+// exists at `path` even if there was an error (e.g. an interrupted recording).
 #[derive(Debug, Clone, Serialize)]
 struct RecordingResult {
     path: String,
     error: Option<String>,
+    saved: bool,
+}
+
+impl RecordingResult {
+    fn new(path: String, error: Option<String>) -> Self {
+        let saved = std::fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false);
+        Self { path, error, saved }
+    }
 }
 
 // ── Settings ─────────────────────────────────────────────────────────────────
@@ -965,6 +978,7 @@ async fn start_recording(
         let first = segment_path(&config.output_path, 0);
         let child = spawn_segment(&session, &first).await?;
         let mut guard = state.lock().map_err(|e| e.to_string())?;
+        let session_id = NEXT_SESSION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         *guard = RecordingState {
             session: Some(session),
             process: Some(child),
@@ -972,13 +986,14 @@ async fn start_recording(
             output_path: config.output_path.clone(),
             started_at: Some(Instant::now()),
             busy: true, // cleared by end_transition below
+            session_id,
             ..Default::default()
         };
-        Ok::<_, String>(())
+        Ok::<_, String>(session_id)
     }
     .await;
     end_transition(&state);
-    result?;
+    spawn_watchdog(app.clone(), result?);
 
     let _ = app.emit("recording_started", &config.output_path);
     Ok(config.output_path)
@@ -1025,8 +1040,54 @@ async fn stop_recording(
     };
 
     end_transition(&state);
-    let _ = app.emit("recording_stopped", RecordingResult { path: output_path, error });
+    let _ = app.emit("recording_stopped", RecordingResult::new(output_path, error));
     Ok(())
+}
+
+/// If ffmpeg has exited by itself (not during a pause/resume/stop), take the
+/// recording out of `state` — leaving it marked as stopping — and return it.
+fn take_if_crashed(state: &mut RecordingState) -> Option<(RecordingState, std::process::ExitStatus)> {
+    if state.busy {
+        return None; // pause/resume/stop in progress
+    }
+    let status = state.process.as_mut()?.try_wait().ok()??; // None: running or paused
+    let taken = std::mem::take(state);
+    state.busy = true;
+    state.stopping = true;
+    Some((taken, status))
+}
+
+/// Watch a recording for ffmpeg exiting on its own (device unplugged, audio
+/// server gone, X error...). When that happens, save what was captured and
+/// report it instead of showing "Recording" indefinitely.
+fn spawn_watchdog(app: AppHandle, session_id: u64) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let state = app.state::<Mutex<RecordingState>>();
+        let Ok(mut guard) = state.lock() else { return };
+        if guard.session_id != session_id || !guard.is_recording() {
+            return; // stopped normally, or a different recording
+        }
+        let Some((taken, status)) = take_if_crashed(&mut guard) else { continue };
+        drop(guard);
+        let detail = read_ffmpeg_log_tail();
+
+        let reason = if detail.is_empty() {
+            format!("ffmpeg exited unexpectedly ({})", status)
+        } else {
+            detail
+        };
+        let error = match join_segments(&taken.segments, &taken.output_path) {
+            Ok(()) => format!(
+                "The recording stopped unexpectedly: {}\nEverything captured until then was saved to {}",
+                reason, taken.output_path
+            ),
+            Err(e) => format!("The recording stopped unexpectedly: {}\n{}", reason, e),
+        };
+        end_transition(&state);
+        let _ = app.emit("recording_stopped", RecordingResult::new(taken.output_path, Some(error)));
+        return;
+    });
 }
 
 /// Pause by finishing the current segment; nothing is captured until resume.
@@ -1643,6 +1704,35 @@ mod tests {
         assert!((secs - 2.0).abs() < 0.2, "joined duration was {}", secs);
         assert!(segs.iter().all(|s| !s.exists()), "segment files should be removed");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn state_with(cmd: &str) -> RecordingState {
+        RecordingState {
+            session: Some(CaptureSession { x: 0, y: 0, width: 1, height: 1, settings: Settings::default() }),
+            process: Some(Command::new("sh").args(["-c", cmd]).spawn().unwrap()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn watchdog_detects_ffmpeg_exiting_on_its_own() {
+        let mut running = state_with("sleep 5");
+        assert!(take_if_crashed(&mut running).is_none());
+        running.process.as_mut().unwrap().kill().unwrap();
+        running.process.as_mut().unwrap().wait().unwrap();
+
+        let mut crashed = state_with("exit 3");
+        std::thread::sleep(Duration::from_millis(200));
+        let (taken, status) = take_if_crashed(&mut crashed).expect("exit should be detected");
+        assert_eq!(status.code(), Some(3));
+        assert!(taken.is_recording());
+        assert!(!crashed.is_recording() && crashed.stopping, "state is left marked as stopping");
+
+        // Exits during a pause/resume/stop transition are not crashes
+        let mut busy = state_with("exit 0");
+        busy.busy = true;
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(take_if_crashed(&mut busy).is_none());
     }
 
     #[test]
