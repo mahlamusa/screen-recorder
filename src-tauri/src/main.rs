@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod x11;
+
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -18,6 +20,10 @@ struct CaptureSession {
     width: u32,
     height: u32,
     settings: Settings,
+    // Window being recorded (re-raised and re-located on resume)
+    window_id: Option<u32>,
+    // We set "always on top" on that window and must undo it at the end
+    kept_above: bool,
 }
 
 // Recording state. Pausing ends the current ffmpeg segment and resuming
@@ -240,28 +246,19 @@ struct RecordingConfig {
     capture_x: Option<i32>,
     #[serde(default)]
     capture_y: Option<i32>,
+    // Record this window: it is brought to the front and kept above others
+    #[serde(default)]
+    window_id: Option<u32>,
 }
 
-// Info about an open window (from wmctrl)
 #[derive(Debug, Clone, Serialize)]
-struct WindowInfo {
-    id: String,
-    name: String,
-    x: i32,
-    y: i32,
-    width: u32,
-    height: u32,
-}
-
-// Info about a connected monitor (from xrandr)
-#[derive(Debug, Clone, Serialize)]
-struct ScreenInfo {
-    id: String,
-    name: String,
-    x: i32,
-    y: i32,
-    width: u32,
-    height: u32,
+#[serde(rename_all = "camelCase")]
+struct RecordingStarted {
+    path: String,
+    // The area actually being recorded (absolute screen pixels)
+    region: x11::Rect,
+    // For window recordings: false if the window could not be confirmed on top
+    raised: bool,
 }
 
 // A PulseAudio / PipeWire source (from pactl)
@@ -298,27 +295,17 @@ fn display_env() -> String {
     std::env::var("DISPLAY").unwrap_or_else(|_| ":0".to_string())
 }
 
-/// Detect screen resolution from xdpyinfo, falling back to 1920x1080.
+/// Size of the whole X screen (all monitors), falling back to 1920x1080.
 fn get_screen_size() -> (u32, u32) {
-    if let Ok(out) = Command::new("xdpyinfo").output() {
-        let text = String::from_utf8_lossy(&out.stdout);
-        for line in text.lines() {
-            let trimmed = line.trim_start();
-            if trimmed.starts_with("dimensions:") {
-                // e.g. "  dimensions:    1920x1080 pixels"
-                let parts: Vec<&str> = trimmed.split_whitespace().collect();
-                if let Some(dims) = parts.get(1) {
-                    let xy: Vec<&str> = dims.split('x').collect();
-                    if xy.len() == 2 {
-                        if let (Ok(w), Ok(h)) = (xy[0].parse::<u32>(), xy[1].parse::<u32>()) {
-                            return (w, h);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    (1920, 1080)
+    x11::screen_rect().map(|r| (r.width, r.height)).unwrap_or((1920, 1080))
+}
+
+/// Clip a capture area to the X screen; x11grab fails outright if any part
+/// of the area lies outside it.
+fn clip_to_screen(area: x11::Rect) -> Result<x11::Rect, String> {
+    let (w, h) = get_screen_size();
+    area.intersect(&x11::Rect { x: 0, y: 0, width: w, height: h })
+        .ok_or_else(|| "The capture area is outside the visible screen. Click Refresh under Capture Area and pick again.".to_string())
 }
 
 /// Last few non-empty lines of some ffmpeg stderr output, for error messages.
@@ -478,6 +465,21 @@ async fn take_screenshot_region(
         let args = screenshot_args(x.max(0), y.max(0), width, height, draw_mouse.unwrap_or(true), &output_path);
         run_ffmpeg_capture(&args, "Region screenshot")?;
         Ok(output_path)
+    })
+    .await
+}
+
+/// Screenshot one window: bring it to the front first, then capture its
+/// current client area (so covering windows and stale positions don't leak
+/// into the image). Returns the path and whether it was confirmed on top.
+#[tauri::command]
+async fn take_screenshot_window(window_id: u32, output_path: String, draw_mouse: Option<bool>) -> Result<(String, bool), String> {
+    blocking(move || {
+        create_parent_dir(&output_path)?;
+        let (rect, raised) = x11::activate_window(window_id)?;
+        let args = screenshot_args(rect.x, rect.y, rect.width, rect.height, draw_mouse.unwrap_or(true), &output_path);
+        run_ffmpeg_capture(&args, "Window screenshot")?;
+        Ok((output_path, raised))
     })
     .await
 }
@@ -952,7 +954,7 @@ async fn start_recording(
     settings: Settings,
     state: State<'_, Mutex<RecordingState>>,
     app: AppHandle,
-) -> Result<String, String> {
+) -> Result<RecordingStarted, String> {
     {
         let guard = begin_transition(&state)?;
         if guard.is_recording() {
@@ -963,20 +965,45 @@ async fn start_recording(
     }
     let result = async {
         create_parent_dir(&config.output_path)?;
-        let (width, height) = if config.width == 0 || config.height == 0 {
-            get_screen_size()
-        } else {
-            (config.width, config.height)
+        let (region, raised, kept_above) = match config.window_id {
+            Some(id) => {
+                // Bring the window to the front and keep it there for the recording
+                let (rect, raised) = blocking(move || x11::activate_window(id)).await?;
+                let kept_above = blocking(move || x11::set_keep_above(id, true)).await.unwrap_or(false);
+                (rect, raised, kept_above)
+            }
+            None => {
+                let (sw, sh) = get_screen_size();
+                let area = if config.width == 0 || config.height == 0 {
+                    x11::Rect { x: 0, y: 0, width: sw, height: sh }
+                } else {
+                    x11::Rect {
+                        x: config.capture_x.unwrap_or(0),
+                        y: config.capture_y.unwrap_or(0),
+                        width: config.width,
+                        height: config.height,
+                    }
+                };
+                (clip_to_screen(area)?, true, false)
+            }
         };
         let session = CaptureSession {
-            x: config.capture_x.unwrap_or(0).max(0),
-            y: config.capture_y.unwrap_or(0).max(0),
-            width,
-            height,
+            x: region.x,
+            y: region.y,
+            width: region.width,
+            height: region.height,
             settings,
+            window_id: config.window_id,
+            kept_above,
         };
         let first = segment_path(&config.output_path, 0);
-        let child = spawn_segment(&session, &first).await?;
+        let child = match spawn_segment(&session, &first).await {
+            Ok(child) => child,
+            Err(e) => {
+                release_window(&session);
+                return Err(e);
+            }
+        };
         let mut guard = state.lock().map_err(|e| e.to_string())?;
         let session_id = NEXT_SESSION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         *guard = RecordingState {
@@ -989,16 +1016,23 @@ async fn start_recording(
             session_id,
             ..Default::default()
         };
-        Ok::<_, String>(session_id)
+        Ok::<_, String>((session_id, region, raised))
     }
     .await;
     end_transition(&state);
-    let session_id = result?;
+    let (session_id, region, raised) = result?;
     spawn_watchdog(app.clone(), session_id);
     refresh_tray(&app);
 
     let _ = app.emit("recording_started", &config.output_path);
-    Ok(config.output_path)
+    Ok(RecordingStarted { path: config.output_path, region, raised })
+}
+
+/// Undo "keep above" on a recorded window.
+fn release_window(session: &CaptureSession) {
+    if let (Some(id), true) = (session.window_id, session.kept_above) {
+        let _ = x11::set_keep_above(id, false);
+    }
 }
 
 /// Stop the recording. The outcome (saved path or what went wrong) is
@@ -1010,7 +1044,7 @@ async fn stop_recording(
     state: State<'_, Mutex<RecordingState>>,
     app: AppHandle,
 ) -> Result<(), String> {
-    let (child, segments, output_path) = {
+    let (child, segments, output_path, session) = {
         let mut guard = state.lock().map_err(|e| e.to_string())?;
         if guard.stopping {
             return Ok(()); // already stopping; the result is on its way
@@ -1024,7 +1058,7 @@ async fn stop_recording(
         let taken = std::mem::take(&mut *guard);
         guard.busy = true;
         guard.stopping = true;
-        (taken.process, taken.segments, taken.output_path)
+        (taken.process, taken.segments, taken.output_path, taken.session)
     };
     refresh_tray(&app);
 
@@ -1032,6 +1066,13 @@ async fn stop_recording(
         Some(child) => finish_segment(child).await,
         None => true, // paused: the last segment is already finished
     };
+    if let Some(session) = session {
+        let _ = blocking(move || {
+            release_window(&session);
+            Ok(())
+        })
+        .await;
+    }
 
     let path = output_path.clone();
     let segs = segments.clone();
@@ -1160,6 +1201,9 @@ fn spawn_watchdog(app: AppHandle, session_id: u64) {
 
 /// Save the parts of a recording that ended abnormally and report `reason`.
 fn finish_interrupted(app: &AppHandle, taken: RecordingState, reason: String) {
+    if let Some(session) = &taken.session {
+        release_window(session);
+    }
     let error = match join_segments(&taken.segments, &taken.output_path) {
         Ok(()) => format!("{}\nEverything captured until then was saved to {}", reason, taken.output_path),
         Err(e) => format!("{}\n{}", reason, e),
@@ -1216,6 +1260,22 @@ async fn resume_recording(
         };
         (session, guard.next_segment_path())
     };
+    let mut session = session;
+    if let Some(id) = session.window_id {
+        match blocking(move || x11::activate_window(id)).await {
+            Ok((rect, _)) => {
+                // Follow the window if it moved while paused; the size stays the
+                // same so the recorded parts can be joined without re-encoding
+                let (sw, sh) = get_screen_size();
+                session.x = rect.x.clamp(0, (sw - session.width.min(sw)) as i32);
+                session.y = rect.y.clamp(0, (sh - session.height.min(sh)) as i32);
+            }
+            Err(e) => {
+                end_transition(&state);
+                return Err(format!("Could not resume recording the window: {}", e));
+            }
+        }
+    }
     let spawned = spawn_segment(&session, &next).await;
     let result = spawned.and_then(|child| {
         let mut guard = state.lock().map_err(|e| e.to_string())?;
@@ -1224,6 +1284,7 @@ async fn resume_recording(
         }
         guard.process = Some(child);
         guard.segments.push(next);
+        guard.session = Some(session);
         Ok(())
     });
     end_transition(&state);
@@ -1443,16 +1504,25 @@ async fn toggle_main_window(app: AppHandle) -> Result<bool, String> {
     }
 }
 
-// The recording-controls pill (window label kept for compatibility)
+// The recording-controls pill (window label kept for compatibility).
+// Placed at the bottom centre of the monitor showing the recording
+// (`center_x/center_y`: a point inside the captured area) rather than the
+// middle of the whole X screen, which straddles monitors.
 #[tauri::command]
-async fn show_webcam_overlay(app: AppHandle) -> Result<(), String> {
+async fn show_webcam_overlay(app: AppHandle, center_x: Option<i32>, center_y: Option<i32>) -> Result<(), String> {
     let window = window(&app, "webcam-overlay")?;
-    // Position the bar at bottom-center of the screen
-    let (screen_w, screen_h) = get_screen_size();
+    let monitor = blocking(move || Ok(x11::monitor_at(center_x.unwrap_or(0), center_y.unwrap_or(0)))).await?;
+    let (mx, my, mw, mh) = match monitor {
+        Some(m) => (m.x, m.y, m.width, m.height),
+        None => {
+            let (w, h) = get_screen_size();
+            (0, 0, w, h)
+        }
+    };
     let win_w: u32 = 400;
     let win_h: u32 = 80;
-    let x = (screen_w.saturating_sub(win_w) / 2) as i32;
-    let y = (screen_h.saturating_sub(win_h).saturating_sub(24)) as i32;
+    let x = mx + (mw.saturating_sub(win_w) / 2) as i32;
+    let y = my + (mh.saturating_sub(win_h).saturating_sub(24)) as i32;
 
     window
         .set_size(tauri::Size::Physical(tauri::PhysicalSize { width: win_w, height: win_h }))
@@ -1482,96 +1552,16 @@ async fn show_webcam_bubble(app: AppHandle, x: i32, y: i32, width: u32, height: 
     Ok(())
 }
 
-// List open windows using wmctrl
+/// Windows the user can record, top-most first, with icons.
 #[tauri::command]
-async fn get_open_windows() -> Result<Vec<WindowInfo>, String> {
-    let text = blocking(|| run_tool("wmctrl", &["-l", "-G"], "Could not list windows — install wmctrl")).await?;
-    let mut windows = vec![];
-
-    for line in text.lines() {
-        let tokens: Vec<&str> = line.split_whitespace().collect();
-        if tokens.len() < 8 {
-            continue;
-        }
-
-        let id = tokens[0].to_string();
-        let desktop: i32 = tokens[1].parse().unwrap_or(0);
-        let x: i32 = tokens[2].parse().unwrap_or(0);
-        let y: i32 = tokens[3].parse().unwrap_or(0);
-        let width: u32 = tokens[4].parse().unwrap_or(0);
-        let height: u32 = tokens[5].parse().unwrap_or(0);
-        // tokens[6] = hostname, tokens[7..] = window title
-        let name = tokens[7..].join(" ");
-
-        // Skip sticky/special windows and very small ones
-        if desktop == -1 || width < 50 || height < 50 || name.is_empty() {
-            continue;
-        }
-
-        windows.push(WindowInfo { id, name, x, y, width, height });
-    }
-
-    Ok(windows)
+async fn get_open_windows() -> Result<Vec<x11::WindowEntry>, String> {
+    blocking(x11::list_windows).await
 }
 
-// List connected monitors using xrandr
+/// Connected monitors (primary first).
 #[tauri::command]
-async fn get_screens() -> Result<Vec<ScreenInfo>, String> {
-    let text = blocking(|| run_tool("xrandr", &["--query"], "Could not list screens — install xrandr")).await?;
-    let mut screens = vec![];
-
-    for line in text.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        // Lines like: "HDMI-1 connected primary 1920x1080+0+0 ..."
-        // or: "DP-1 connected 1920x1080+1920+0 ..."
-        if parts.len() < 3 || parts[1] != "connected" {
-            continue;
-        }
-
-        let name = parts[0].to_string();
-
-        // Geometry is either parts[2] (no "primary") or parts[3] (with "primary")
-        let geometry = if parts[2] == "primary" {
-            parts.get(3).copied().unwrap_or("")
-        } else {
-            parts[2]
-        };
-
-        // Parse "1920x1080+0+0"
-        if !geometry.contains('x') || !geometry.contains('+') {
-            continue;
-        }
-
-        let geom_parts: Vec<&str> = geometry.splitn(3, '+').collect();
-        if geom_parts.len() < 3 {
-            continue;
-        }
-
-        let dims: Vec<&str> = geom_parts[0].splitn(2, 'x').collect();
-        if dims.len() != 2 {
-            continue;
-        }
-
-        let width: u32 = dims[0].parse().unwrap_or(0);
-        let height: u32 = dims[1].parse().unwrap_or(0);
-        let x: i32 = geom_parts[1].parse().unwrap_or(0);
-        let y: i32 = geom_parts[2].parse().unwrap_or(0);
-
-        if width == 0 || height == 0 {
-            continue;
-        }
-
-        screens.push(ScreenInfo {
-            id: name.clone(),
-            name: format!("{} ({}x{})", name, width, height),
-            x,
-            y,
-            width,
-            height,
-        });
-    }
-
-    Ok(screens)
+async fn get_screens() -> Result<Vec<x11::Monitor>, String> {
+    blocking(x11::monitors).await
 }
 
 // Countdown overlay window management
@@ -1722,7 +1712,8 @@ fn shutdown_recording(app: &AppHandle) {
     if let Some(child) = taken.process.take() {
         finish_segment_blocking(child);
     }
-    if taken.is_recording() {
+    if let Some(session) = &taken.session {
+        release_window(session);
         let _ = join_segments(&taken.segments, &taken.output_path);
     }
 }
@@ -1760,6 +1751,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             take_screenshot,
             take_screenshot_region,
+            take_screenshot_window,
             copy_image_to_clipboard,
             resolve_output_path,
             move_file,
@@ -1886,7 +1878,7 @@ mod tests {
 
     fn state_with(cmd: &str) -> RecordingState {
         RecordingState {
-            session: Some(CaptureSession { x: 0, y: 0, width: 1, height: 1, settings: Settings::default() }),
+            session: Some(CaptureSession { x: 0, y: 0, width: 1, height: 1, settings: Settings::default(), window_id: None, kept_above: false }),
             process: Some(Command::new("sh").args(["-c", cmd]).spawn().unwrap()),
             ..Default::default()
         }

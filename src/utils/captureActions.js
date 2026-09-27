@@ -63,15 +63,22 @@ async function fullScreenArea() {
 function selectedTarget(app) {
   const pick = (t) => ({ x: t.x, y: t.y, width: t.width, height: t.height })
   if (app.captureMode === 'window') {
-    if (!app.selectedWindow) throw new Error('No window selected. Pick a window under Capture Area (requires wmctrl) or choose another mode.')
-    return pick(app.selectedWindow)
+    if (!app.selectedWindow) throw new Error('No window selected. Click "Choose window" under Capture Area, or choose another mode.')
+    // The backend brings the window to the front and re-reads its position
+    return { ...pick(app.selectedWindow), windowId: app.selectedWindow.id }
   }
   if (app.captureMode === 'screen') {
-    if (!app.selectedScreen) throw new Error('No screen selected. Pick a screen under Capture Area (requires xrandr) or choose "All Screens".')
+    if (!app.selectedScreen) throw new Error('No screen selected. Pick a screen under Capture Area, or choose "All Screens".')
     return pick(app.selectedScreen)
   }
   return null
 }
+
+const warnNotRaised = () => notifyWarning(
+  "The window couldn't be confirmed in front of other windows",
+  'Your window manager did not report it as the top window, so parts of other windows may be captured.',
+  'Click the window once to bring it forward, then try again.'
+)
 
 // Height of the recording-controls pill plus its margin (see show_webcam_overlay)
 const CONTROLS_CLEARANCE = 120
@@ -125,7 +132,10 @@ export async function takeScreenshot() {
     await hideWindow('main')
     await delay(300) // let the window disappear before grabbing the screen
 
-    if (target) {
+    if (target?.windowId) {
+      const [, raised] = await invoke('take_screenshot_window', { windowId: target.windowId, outputPath: filePath, drawMouse })
+      if (!raised) warnNotRaised()
+    } else if (target) {
       await invoke('take_screenshot_region', { ...target, outputPath: filePath, drawMouse })
     } else {
       await invoke('take_screenshot', { outputPath: filePath, drawMouse })
@@ -183,8 +193,12 @@ export async function startRecordingFlow(regionOverride = null) {
     }
 
     const settings = useSettingsStore.getState().settings
-    const region = regionOverride || selectedTarget(app)
-    captureTarget = { region, area: region || await fullScreenArea() }
+    const target = regionOverride || selectedTarget(app)
+    captureTarget = {
+      region: target?.windowId ? null : target,
+      windowId: target?.windowId,
+      area: target || await fullScreenArea(),
+    }
     checkDiskSpace(settings)
 
     const seconds = countdownSeconds(settings)
@@ -216,7 +230,8 @@ export async function startRecordingFlow(regionOverride = null) {
 export async function beginRecording() {
   const settings = useSettingsStore.getState().settings
   const app = useAppStore.getState()
-  const { region, area } = captureTarget || { region: null, area: await fullScreenArea() }
+  const target = captureTarget || { region: null, area: await fullScreenArea() }
+  const { region } = target
 
   const outputPath = await buildOutputPath(settings.video.format, settings)
 
@@ -228,13 +243,15 @@ export async function beginRecording() {
   ])
   await delay(200)
 
+  let started
   try {
-    await invoke('start_recording', {
+    started = await invoke('start_recording', {
       config: {
         width: region?.width || 0,
         height: region?.height || 0,
         captureX: region?.x,
         captureY: region?.y,
+        windowId: target.windowId,
         outputPath,
       },
       settings,
@@ -243,13 +260,20 @@ export async function beginRecording() {
     await restoreMainWindow()
     throw err
   }
+  if (!started.raised) warnNotRaised()
+  // What is actually recorded (a window's live position, clipped to the screen)
+  const area = target.windowId ? started.region : target.area
+  if (captureTarget) captureTarget.area = area
 
   if (app.webcamEnabled && area) await showWebcamBubble(area, app)
 
   // The controls pill is the only way back while the main window is hidden;
-  // shown last so it stays above the webcam
+  // shown last so it stays above the webcam, on the monitor being recorded
   try {
-    await invoke('show_webcam_overlay')
+    await invoke('show_webcam_overlay', {
+      centerX: Math.round(area.x + area.width / 2),
+      centerY: Math.round(area.y + area.height / 2),
+    })
   } catch (err) {
     await restoreMainWindow()
     warnAboutError('The floating recording controls could not be shown', err,

@@ -28,6 +28,26 @@ const RULES = [
     hint: 'Free up space, or choose a save location on a drive with more room in Settings → Storage.',
   },
   {
+    test: /selected window has been closed/i,
+    cause: 'The selected window has been closed',
+    hint: 'Click "Change" under Capture Area and pick the window again.',
+  },
+  {
+    test: /completely off-screen/i,
+    cause: 'The selected window is not on any screen',
+    hint: 'Move the window onto a screen (or restore it), then try again.',
+  },
+  {
+    test: /window manager with EWMH/i,
+    cause: 'Your window manager does not publish its window list',
+    hint: 'Use Screen, All Screens or Region capture instead, or run a standard desktop (GNOME, KDE, Xfce, Openbox…).',
+  },
+  {
+    test: /Could not connect to the X display/i,
+    cause: 'No X11 display is available',
+    hint: 'Screen capture uses X11. If you are in a Wayland session, log out and choose an "Xorg"/"X11" session at the login screen.',
+  },
+  {
     test: /could not run ffmpeg|ffmpeg is installed|No such file or directory \(os error 2\).*ffmpeg/i,
     cause: 'ffmpeg is not installed',
     hint: 'Install it with "sudo apt install ffmpeg" (or your distribution\'s package manager), then try again.',
