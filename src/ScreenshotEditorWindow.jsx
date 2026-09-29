@@ -23,10 +23,14 @@ const TOOLS = [
 
 const PRESET_COLORS = ['#ff0000', '#ff6b00', '#ffd600', '#00c853', '#2979ff', '#aa00ff', '#ffffff', '#000000']
 
+// Text size in image pixels for a stroke width
+const textFontSize = (strokeWidth) => Math.max(strokeWidth * 5, 16)
+
 // ── Arrow drawing helper ──────────────────────────────────────────────────────
 
 function drawArrow(ctx, x1, y1, x2, y2) {
-  const headLen = Math.min(20, Math.hypot(x2 - x1, y2 - y1) * 0.35)
+  // Head scales with the line width so thick arrows keep a visible head
+  const headLen = Math.min(Math.max(20, ctx.lineWidth * 4), Math.hypot(x2 - x1, y2 - y1) * 0.35)
   const angle = Math.atan2(y2 - y1, x2 - x1)
 
   ctx.beginPath()
@@ -53,6 +57,7 @@ function writeImage(path, arrayBuffer) {
 // ── Main component ────────────────────────────────────────────────────────────
 
 const MAX_UNDO_STEPS = 20
+const UNDO_MEMORY_BYTES = 256 * 1024 * 1024
 
 function ScreenshotEditorWindow() {
   const baseCanvasRef = useRef(null)    // screenshot + confirmed annotations
@@ -75,11 +80,30 @@ function ScreenshotEditorWindow() {
   const colorRef = useRef(color)
   const strokeWidthRef = useRef(strokeWidth)
   const textInputRef = useRef(null)
+  // Image pixels per on-screen pixel, so stroke/text sizes look the same
+  // regardless of how much the screenshot is scaled down to fit
+  const pixelRatioRef = useRef(1)
   const textCommittedRef = useRef(false)
   const statusTimerRef = useRef(null)
   const [isSaving, setIsSaving] = useState(false)
   const [loadError, setLoadError] = useState(null)
+  // Natural image size and the space available to show it; both canvases are
+  // displayed at the same fitted size so pointer → image mapping is exact
+  const [imageSize, setImageSize] = useState(null) // { w, h }
+  const [areaSize, setAreaSize] = useState({ w: 0, h: 0 })
+  const areaRef = useRef(null)
+
+  useEffect(() => {
+    const el = areaRef.current
+    if (!el) return
+    const observer = new ResizeObserver(([entry]) => {
+      setAreaSize({ w: entry.contentRect.width, h: entry.contentRect.height })
+    })
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [])
   const [textInputState, setTextInputState] = useState(null) // { x, y }
+  const textPosRef = useRef(null)
 
   // Keep refs in sync with state so event handlers always see latest values
   useEffect(() => { activeToolRef.current = activeTool }, [activeTool])
@@ -125,8 +149,10 @@ function ScreenshotEditorWindow() {
     const snapshot = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height)
     setUndoStack((prev) => {
       const next = [...prev, snapshot]
-      // Cap the stack to avoid unbounded memory growth on large screenshots
-      return next.length > MAX_UNDO_STEPS ? next.slice(next.length - MAX_UNDO_STEPS) : next
+      // Each step is a full copy of the image, so cap by memory as well as
+      // count (a 4K screenshot is ~33 MB per step)
+      const limit = Math.max(5, Math.min(MAX_UNDO_STEPS, Math.floor(UNDO_MEMORY_BYTES / snapshot.data.length)))
+      return next.length > limit ? next.slice(next.length - limit) : next
     })
     setRedoStack([])
     setHasAnnotations(true)
@@ -139,8 +165,10 @@ function ScreenshotEditorWindow() {
     const ctx = canvas.getContext('2d')
     const newStack = [...undoStack]
     const restored = newStack.pop()
+    // Snapshot now: a state updater runs later, after the canvas has changed
+    const current = ctx.getImageData(0, 0, canvas.width, canvas.height)
     setUndoStack(newStack)
-    setRedoStack((prev) => [ctx.getImageData(0, 0, canvas.width, canvas.height), ...prev])
+    setRedoStack((prev) => [current, ...prev])
     ctx.putImageData(restored, 0, 0)
     setHasAnnotations(newStack.length > 0)
   }, [undoStack])
@@ -151,7 +179,8 @@ function ScreenshotEditorWindow() {
     if (!canvas) return
     const ctx = canvas.getContext('2d')
     const [next, ...rest] = redoStack
-    setUndoStack((prev) => [...prev, ctx.getImageData(0, 0, canvas.width, canvas.height)])
+    const current = ctx.getImageData(0, 0, canvas.width, canvas.height)
+    setUndoStack((prev) => [...prev, current])
     setRedoStack(rest)
     ctx.putImageData(next, 0, 0)
     setHasAnnotations(true)
@@ -175,6 +204,7 @@ function ScreenshotEditorWindow() {
 
         base.width = img.naturalWidth
         base.height = img.naturalHeight
+        setImageSize({ w: img.naturalWidth, h: img.naturalHeight })
         if (overlay) {
           overlay.width = img.naturalWidth
           overlay.height = img.naturalHeight
@@ -217,7 +247,8 @@ function ScreenshotEditorWindow() {
 
   // ── Drawing context setup ─────────────────────────────────────────────────
 
-  const applyToolStyle = useCallback((ctx, tool, col, sw) => {
+  const applyToolStyle = useCallback((ctx, tool, col, displayWidth) => {
+    const sw = displayWidth * pixelRatioRef.current
     ctx.strokeStyle = col
     ctx.fillStyle = col
     ctx.lineWidth = sw
@@ -233,128 +264,6 @@ function ScreenshotEditorWindow() {
 
   // ── Pointer events (capture prevents missed up events outside canvas) ─────
 
-  const handlePointerDown = useCallback((e) => {
-    if (e.button !== 0) return
-    // Capture the pointer so pointermove/pointerup fire even outside the canvas
-    e.currentTarget.setPointerCapture(e.pointerId)
-    const tool = activeToolRef.current
-    const pos = getCoords(e)
-
-    if (tool === 'text') {
-      textCommittedRef.current = false
-      setTextInputState(pos)
-      return
-    }
-
-    isDrawingRef.current = true
-    startPointRef.current = pos
-    pencilPathRef.current = [pos]
-
-    // For pencil / marker: begin drawing on baseCanvas immediately
-    if (tool === 'pencil' || tool === 'marker') {
-      pushUndo()
-      const ctx = baseCanvasRef.current?.getContext('2d')
-      if (!ctx) return
-      applyToolStyle(ctx, tool, colorRef.current, strokeWidthRef.current)
-      ctx.beginPath()
-      ctx.moveTo(pos.x, pos.y)
-    }
-  }, [getCoords, pushUndo, applyToolStyle])
-
-  const handlePointerMove = useCallback((e) => {
-    if (!isDrawingRef.current) return
-    const tool = activeToolRef.current
-    const pos = getCoords(e)
-    const start = startPointRef.current
-
-    if (tool === 'pencil' || tool === 'marker') {
-      const ctx = baseCanvasRef.current?.getContext('2d')
-      if (!ctx) return
-      applyToolStyle(ctx, tool, colorRef.current, strokeWidthRef.current)
-      ctx.lineTo(pos.x, pos.y)
-      ctx.stroke()
-      return
-    }
-
-    // Shape tools: draw preview on overlay canvas
-    const overlay = overlayCanvasRef.current
-    if (!overlay) return
-    const ctx = overlay.getContext('2d')
-    ctx.clearRect(0, 0, overlay.width, overlay.height)
-
-    applyToolStyle(ctx, tool, colorRef.current, strokeWidthRef.current)
-
-    if (tool === 'line') {
-      ctx.beginPath()
-      ctx.moveTo(start.x, start.y)
-      ctx.lineTo(pos.x, pos.y)
-      ctx.stroke()
-    } else if (tool === 'arrow') {
-      drawArrow(ctx, start.x, start.y, pos.x, pos.y)
-    } else if (tool === 'rect') {
-      ctx.beginPath()
-      ctx.strokeRect(start.x, start.y, pos.x - start.x, pos.y - start.y)
-    } else if (tool === 'ellipse') {
-      const rx = Math.abs(pos.x - start.x) / 2
-      const ry = Math.abs(pos.y - start.y) / 2
-      const cx = start.x + (pos.x - start.x) / 2
-      const cy = start.y + (pos.y - start.y) / 2
-      ctx.beginPath()
-      ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2)
-      ctx.stroke()
-    }
-  }, [getCoords, applyToolStyle])
-
-  const handlePointerUp = useCallback((e) => {
-    if (!isDrawingRef.current) return
-    isDrawingRef.current = false
-
-    const tool = activeToolRef.current
-    const pos = getCoords(e)
-    const start = startPointRef.current
-
-    // Clear the overlay
-    const overlay = overlayCanvasRef.current
-    if (overlay) overlay.getContext('2d').clearRect(0, 0, overlay.width, overlay.height)
-
-    if (tool === 'pencil' || tool === 'marker') {
-      const ctx = baseCanvasRef.current?.getContext('2d')
-      if (ctx) {
-        ctx.globalAlpha = 1.0
-        ctx.closePath()
-      }
-      return
-    }
-
-    // Commit shape to baseCanvas
-    pushUndo()
-    const ctx = baseCanvasRef.current?.getContext('2d')
-    if (!ctx) return
-    applyToolStyle(ctx, tool, colorRef.current, strokeWidthRef.current)
-
-    if (tool === 'line') {
-      ctx.beginPath()
-      ctx.moveTo(start.x, start.y)
-      ctx.lineTo(pos.x, pos.y)
-      ctx.stroke()
-    } else if (tool === 'arrow') {
-      drawArrow(ctx, start.x, start.y, pos.x, pos.y)
-    } else if (tool === 'rect') {
-      ctx.beginPath()
-      ctx.strokeRect(start.x, start.y, pos.x - start.x, pos.y - start.y)
-    } else if (tool === 'ellipse') {
-      const rx = Math.abs(pos.x - start.x) / 2
-      const ry = Math.abs(pos.y - start.y) / 2
-      const cx = start.x + (pos.x - start.x) / 2
-      const cy = start.y + (pos.y - start.y) / 2
-      ctx.beginPath()
-      ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2)
-      ctx.stroke()
-    }
-
-    ctx.globalAlpha = 1.0
-  }, [getCoords, pushUndo, applyToolStyle])
-
   // ── Text tool ─────────────────────────────────────────────────────────────
 
   const commitText = useCallback((text, pos) => {
@@ -366,12 +275,107 @@ function ScreenshotEditorWindow() {
     pushUndo()
     const ctx = baseCanvasRef.current?.getContext('2d')
     if (!ctx) return
-    const fontSize = Math.max(strokeWidthRef.current * 5, 16)
+    const fontSize = textFontSize(strokeWidthRef.current) * pixelRatioRef.current
     ctx.font = `bold ${fontSize}px system-ui, sans-serif`
     ctx.fillStyle = colorRef.current
     ctx.globalAlpha = 1.0
     ctx.fillText(text, pos.x, pos.y)
   }, [pushUndo])
+
+  // Draw the in-progress stroke/shape. Freehand strokes are drawn as one path
+  // so the translucent marker has an even opacity instead of darkening
+  // wherever the path is re-stroked.
+  const drawShape = useCallback((ctx, tool, start, pos, points) => {
+    applyToolStyle(ctx, tool, colorRef.current, strokeWidthRef.current)
+    ctx.beginPath()
+    if (tool === 'pencil' || tool === 'marker') {
+      ctx.moveTo(points[0].x, points[0].y)
+      if (points.length === 1) ctx.lineTo(points[0].x + 0.01, points[0].y) // a click draws a dot
+      for (const p of points.slice(1)) ctx.lineTo(p.x, p.y)
+      ctx.stroke()
+    } else if (tool === 'line') {
+      ctx.moveTo(start.x, start.y)
+      ctx.lineTo(pos.x, pos.y)
+      ctx.stroke()
+    } else if (tool === 'arrow') {
+      drawArrow(ctx, start.x, start.y, pos.x, pos.y)
+    } else if (tool === 'rect') {
+      ctx.strokeRect(start.x, start.y, pos.x - start.x, pos.y - start.y)
+    } else if (tool === 'ellipse') {
+      ctx.ellipse(
+        start.x + (pos.x - start.x) / 2, start.y + (pos.y - start.y) / 2,
+        Math.abs(pos.x - start.x) / 2, Math.abs(pos.y - start.y) / 2,
+        0, 0, Math.PI * 2
+      )
+      ctx.stroke()
+    }
+    ctx.globalAlpha = 1.0
+  }, [applyToolStyle])
+
+  const handlePointerDown = useCallback((e) => {
+    if (e.button !== 0) return
+    const tool = activeToolRef.current
+    const pos = getCoords(e)
+
+    if (tool === 'text') {
+      // Keep the focus change from this click from closing the text box
+      e.preventDefault()
+      const input = textInputRef.current
+      if (input) {
+        // A click elsewhere finishes the current text; the next click places new text
+        commitText(input.value, textPosRef.current)
+        return
+      }
+      textCommittedRef.current = false
+      textPosRef.current = pos
+      setTextInputState(pos)
+      return
+    }
+
+    // Capture the pointer so pointermove/pointerup fire even outside the canvas
+    e.currentTarget.setPointerCapture(e.pointerId)
+    isDrawingRef.current = true
+    startPointRef.current = pos
+    pencilPathRef.current = [pos]
+    const overlay = overlayCanvasRef.current
+    if (overlay && (tool === 'pencil' || tool === 'marker')) {
+      const ctx = overlay.getContext('2d')
+      ctx.clearRect(0, 0, overlay.width, overlay.height)
+      drawShape(ctx, tool, pos, pos, pencilPathRef.current)
+    }
+  }, [getCoords, drawShape, commitText])
+
+  const handlePointerMove = useCallback((e) => {
+    if (!isDrawingRef.current) return
+    const tool = activeToolRef.current
+    const pos = getCoords(e)
+    if (tool === 'pencil' || tool === 'marker') pencilPathRef.current.push(pos)
+    const overlay = overlayCanvasRef.current
+    if (!overlay) return
+    const ctx = overlay.getContext('2d')
+    ctx.clearRect(0, 0, overlay.width, overlay.height)
+    drawShape(ctx, tool, startPointRef.current, pos, pencilPathRef.current)
+  }, [getCoords, drawShape])
+
+  const handlePointerUp = useCallback((e) => {
+    if (!isDrawingRef.current) return
+    isDrawingRef.current = false
+    const tool = activeToolRef.current
+    const pos = getCoords(e)
+    const start = startPointRef.current
+
+    const overlay = overlayCanvasRef.current
+    if (overlay) overlay.getContext('2d').clearRect(0, 0, overlay.width, overlay.height)
+
+    const freehand = tool === 'pencil' || tool === 'marker'
+    // A click without dragging draws nothing for shapes (freehand makes a dot)
+    if (!freehand && Math.hypot(pos.x - start.x, pos.y - start.y) < 3 * pixelRatioRef.current) return
+
+    pushUndo()
+    const ctx = baseCanvasRef.current?.getContext('2d')
+    if (!ctx) return
+    drawShape(ctx, tool, start, pos, pencilPathRef.current)
+  }, [getCoords, pushUndo, drawShape])
 
   // ── Save ──────────────────────────────────────────────────────────────────
 
@@ -502,6 +506,14 @@ function ScreenshotEditorWindow() {
     loadImage(path)
   })
 
+  // Fit the image into the canvas area (never upscale)
+  const display = (() => {
+    if (!imageSize || areaSize.w <= 0 || areaSize.h <= 0) return null
+    const scale = Math.min(1, areaSize.w / imageSize.w, areaSize.h / imageSize.h)
+    return { w: Math.round(imageSize.w * scale), h: Math.round(imageSize.h * scale), scale }
+  })()
+  pixelRatioRef.current = display ? 1 / display.scale : 1
+
   // ── Cursor style ──────────────────────────────────────────────────────────
 
   const cursorStyle = activeTool === 'text' ? 'text' : 'crosshair'
@@ -608,42 +620,45 @@ function ScreenshotEditorWindow() {
         </aside>
 
         {/* ── Canvas area ──────────────────────────────────────────────────── */}
-        <div className="flex-1 overflow-auto bg-slate-950 flex items-center justify-center p-4">
+        <div ref={areaRef} className="flex-1 min-w-0 overflow-hidden bg-slate-950 flex items-center justify-center p-4">
           {loadError && (
             <div className="flex flex-col items-center gap-2 text-center max-w-md">
               <MaterialSymbol icon="broken_image" className="text-5xl text-red-400" />
               <p className="text-sm text-red-300">{loadError}</p>
             </div>
           )}
-          <div className="relative" style={{ display: 'inline-block' }}>
+          <div
+            className="relative flex-shrink-0"
+            style={display ? { width: display.w, height: display.h } : { visibility: 'hidden' }}
+          >
             {/* Base canvas: screenshot + finalised annotations */}
             <canvas
               ref={baseCanvasRef}
-              className="block max-w-full max-h-full"
-              style={{ imageRendering: 'pixelated' }}
+              className="absolute inset-0 w-full h-full"
+              style={{ imageRendering: display?.scale < 1 ? 'auto' : 'pixelated' }}
             />
-            {/* Overlay canvas: live drawing preview */}
+            {/* Overlay canvas: live drawing preview, same displayed size */}
             <canvas
               ref={overlayCanvasRef}
-              className="absolute inset-0 block"
-              style={{ cursor: cursorStyle, imageRendering: 'pixelated' }}
+              className="absolute inset-0 w-full h-full"
+              style={{ cursor: cursorStyle }}
               onPointerDown={handlePointerDown}
               onPointerMove={handlePointerMove}
               onPointerUp={handlePointerUp}
             />
-            {/* Floating text input */}
-            {textInputState && (
+            {/* Floating text input, placed and sized in display pixels */}
+            {textInputState && display && (
               <input
                 ref={textInputRef}
                 autoFocus
                 type="text"
                 placeholder="Type text…"
-                className="absolute bg-black/80 text-white border border-primary/60 rounded px-2 py-1 text-sm outline-none min-w-[120px]"
+                className="absolute bg-black/80 border border-primary/60 rounded px-2 py-1 outline-none min-w-[120px]"
                 style={{
-                  left: textInputState.x,
-                  top: textInputState.y - 20,
+                  left: textInputState.x * display.scale,
+                  top: textInputState.y * display.scale - textFontSize(strokeWidth),
                   color: color,
-                  fontSize: Math.max(strokeWidth * 5, 16),
+                  fontSize: textFontSize(strokeWidth),
                 }}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') commitText(e.target.value, textInputState)
