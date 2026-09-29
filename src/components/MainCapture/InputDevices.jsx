@@ -5,6 +5,7 @@ import { useAudioSources } from '../../hooks/useAudioSources'
 import { useAppStore } from '../../store/appStore'
 import { useSettingsStore } from '../../store/settingsStore'
 import { MaterialSymbol } from '../ui/MaterialSymbol'
+import { notifyError } from '../../utils/notify'
 
 /**
  * The recorder captures audio from PulseAudio sources while the level meter
@@ -47,7 +48,7 @@ export function InputDevices() {
   const { microphones, error: sourcesError, isLoading: sourcesLoading, refresh } = useAudioSources()
   const { selectedVideoDevice, setSelectedVideoDevice } = useAppStore()
   const micSource = useSettingsStore((s) => s.settings.audio.micSource)
-  const updateAudio = useSettingsStore((s) => s.updateAudio)
+  const persistQuickSetting = useSettingsStore((s) => s.persistQuickSetting)
 
   // Select the first camera when none (or a vanished one) is selected
   useEffect(() => {
@@ -108,7 +109,8 @@ export function InputDevices() {
           <div className="relative">
             <select
               value={micSource}
-              onChange={(e) => updateAudio('micSource', e.target.value)}
+              onChange={(e) => persistQuickSetting('audio', 'micSource', e.target.value)
+                .catch((err) => notifyError("Couldn't save the microphone choice — it applies now but will reset on restart", err))}
               className={selectClass}
             >
               <option value="default">System default microphone</option>

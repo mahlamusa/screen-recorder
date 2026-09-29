@@ -26,6 +26,21 @@ function RegionSelectorWindow() {
   // chosen monitor's origin (to convert to absolute screen coordinates)
   const [purpose, setPurpose] = useState('screenshot')
   const screenOriginRef = useRef({ x: 0, y: 0 })
+  const [backdrop, setBackdrop] = useState(null) // object URL of the frozen screen
+
+  const loadBackdrop = async (path) => {
+    setBackdrop((old) => {
+      if (old) URL.revokeObjectURL(old)
+      return null
+    })
+    if (!path) return // fall back to a transparent overlay
+    try {
+      const bytes = new Uint8Array(await invoke('read_image_file', { path }))
+      setBackdrop(URL.createObjectURL(new Blob([bytes], { type: 'image/png' })))
+    } catch (err) {
+      console.warn('Region selector backdrop unavailable:', err)
+    }
+  }
 
   // ── Drawing helpers ────────────────────────────────────────────────────────
 
@@ -324,6 +339,7 @@ function RegionSelectorWindow() {
 
   useTauriEvent('region_selector_opened', (payload) => {
     setPurpose(payload?.purpose || 'screenshot')
+    loadBackdrop(payload?.background)
     screenOriginRef.current = { x: payload?.screenX || 0, y: payload?.screenY || 0 }
     setHint(null)
     setSelection(null)
@@ -339,6 +355,11 @@ function RegionSelectorWindow() {
 
   return (
     <div className="fixed inset-0 overflow-hidden">
+      {/* Frozen screen image: what the user selects from, visible even when
+          the desktop has no compositor (transparent windows render black) */}
+      {backdrop && (
+        <img src={backdrop} alt="" draggable={false} className="absolute inset-0 w-full h-full pointer-events-none select-none" />
+      )}
       <canvas
         ref={canvasRef}
         className="absolute inset-0"

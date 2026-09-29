@@ -96,6 +96,23 @@ export const useSettingsStore = create(
       },
 
       /**
+       * Change one setting from outside the Settings pages (the main window's
+       * quick controls) and write it to disk straight away, so it survives a
+       * restart — without also saving unrelated unsaved edits made on the
+       * Settings pages. Throws if the write fails.
+       */
+      persistQuickSetting: async (section, key, value) => {
+        set((state) => ({
+          settings: { ...state.settings, [section]: { ...state.settings[section], [key]: value } },
+        }))
+        const { savedSnapshot, settings } = get()
+        const saved = savedSnapshot ? JSON.parse(savedSnapshot) : settings
+        const next = { ...saved, [section]: { ...saved[section], [key]: value } }
+        await invoke('save_settings', { settings: next })
+        set({ savedSnapshot: snapshot(next) })
+      },
+
+      /**
        * Load settings from disk. Returns false when nothing has been saved
        * yet (the locally persisted copy stays in use). Throws on failure.
        */

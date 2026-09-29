@@ -25,7 +25,7 @@ export function MainCapture() {
   const savePath = useSettingsStore((state) => state.settings.storage.savePath)
   const diskWarningMB = useSettingsStore((state) => state.settings.storage.diskWarningMB)
   const countdownTimer = useSettingsStore((state) => state.settings.recording.countdownTimer)
-  const updateRecording = useSettingsStore((state) => state.updateRecording)
+  const persistQuickSetting = useSettingsStore((state) => state.persistQuickSetting)
 
   const activeTab = useAppStore((s) => s.activeTab)
   const setActiveTab = useAppStore((s) => s.setActiveTab)
@@ -187,7 +187,8 @@ export function MainCapture() {
                 <div className="relative">
                   <select
                     value={countdownTimer}
-                    onChange={(e) => updateRecording('countdownTimer', e.target.value)}
+                    onChange={(e) => persistQuickSetting('recording', 'countdownTimer', e.target.value)
+                      .catch((err) => notifyError("Couldn't save the delay — it applies now but will reset on restart", err))}
                     title="Countdown before recording starts (also in Settings → General)"
                     className="bg-white dark:bg-slate-800/40 border border-slate-300 dark:border-slate-700/50 rounded-lg h-10 px-3 pr-8 text-sm appearance-none focus:ring-2 focus:ring-primary/50 outline-none transition-all text-slate-600 dark:text-slate-300 cursor-pointer"
                   >

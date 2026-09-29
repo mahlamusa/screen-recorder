@@ -584,9 +584,13 @@ struct RegionSelectorOpened {
     purpose: String,
     screen_x: i32,
     screen_y: i32,
+    // Frozen image of the monitor, shown behind the selection so it works
+    // even without a compositor (where a transparent window shows black)
+    background: Option<String>,
 }
 
 /// `purpose` is "screenshot" or "record"; it is passed back to the selector.
+/// Without an explicit monitor, the primary monitor is used.
 #[tauri::command]
 async fn show_region_selector(
     app: AppHandle,
@@ -596,28 +600,36 @@ async fn show_region_selector(
     screen_width: Option<u32>,
     screen_height: Option<u32>,
 ) -> Result<(), String> {
+    let area = match (screen_x, screen_y, screen_width, screen_height) {
+        (Some(x), Some(y), Some(width), Some(height)) => x11::Rect { x, y, width, height },
+        _ => blocking(|| {
+            let m = x11::monitors()?.into_iter().next().ok_or("No screen found")?;
+            Ok(x11::Rect { x: m.x, y: m.y, width: m.width, height: m.height })
+        })
+        .await?,
+    };
+
+    // Capture the monitor before the selector covers it (best effort)
+    let background = blocking(move || {
+        let path = std::env::temp_dir().join("linux-capture-region-backdrop.png");
+        let path_str = path.to_string_lossy().to_string();
+        let args = screenshot_args(area.x, area.y, area.width, area.height, false, &path_str);
+        Ok(run_ffmpeg_capture(&args, "Region backdrop").ok().map(|_| path_str))
+    })
+    .await?;
+
     let window = window(&app, "region-selector")?;
-    // If a specific monitor was chosen, move/size the window to cover it exactly.
-    // Otherwise fall back to maximising on the primary display.
-    if let (Some(x), Some(y), Some(w), Some(h)) = (screen_x, screen_y, screen_width, screen_height) {
-        window
-            .set_position(tauri::PhysicalPosition::new(x, y))
-            .map_err(|e| e.to_string())?;
-        window
-            .set_size(tauri::PhysicalSize::new(w, h))
-            .map_err(|e| e.to_string())?;
-    } else {
-        window.maximize().map_err(|e| e.to_string())?;
-    }
+    window
+        .set_position(tauri::PhysicalPosition::new(area.x, area.y))
+        .map_err(|e| e.to_string())?;
+    window
+        .set_size(tauri::PhysicalSize::new(area.width, area.height))
+        .map_err(|e| e.to_string())?;
     window.set_always_on_top(true).map_err(|e| e.to_string())?;
     show_and_focus(&window)?;
     let _ = window.emit(
         "region_selector_opened",
-        RegionSelectorOpened {
-            purpose,
-            screen_x: screen_x.unwrap_or(0),
-            screen_y: screen_y.unwrap_or(0),
-        },
+        RegionSelectorOpened { purpose, screen_x: area.x, screen_y: area.y, background },
     );
     Ok(())
 }
