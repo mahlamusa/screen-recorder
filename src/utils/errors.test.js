@@ -17,6 +17,17 @@ const cases = [
   ['Failed to copy image to clipboard. Install xclip or wl-clipboard.', /clipboard/],
   ['The recorder is busy finishing the previous action — try again in a moment', /still finishing/],
   ['Joining the recorded parts failed: [concat @ 0x1] Impossible to open', /parts could not be joined/],
+  ['The video file was not found: /home/u/a.mp4', /no longer exists/],
+  ['This file could not be read as a video: /home/u/notes.txt: Invalid data found when processing input', /not a video the editor can read/],
+  ['This file has no video stream', /contains no video/],
+  ["The video's length could not be determined (the file may be incomplete or still being written)", /looks incomplete/],
+  ['Nothing is left to export — every part of the video has been cut', /has been cut/],
+  ['Another export is already running', /already in progress/],
+  ['The export failed:\n/home/u/.a.mp4.exporting: No space left on device', /disk filled up during the export/],
+  ['The export failed:\n/ro/.a.mp4.exporting: Permission denied', /cannot write to the chosen export folder/],
+  ['Could not save the exported video as /ro/a.mp4: Permission denied (os error 13)', /cannot write to the chosen export folder/],
+  ['The export failed:\nUnknown encoder \'libvpx-vp9\'', /lacks the encoder needed for the chosen export format/],
+  ['The export failed:\n[h264 @ 0x1] Invalid NAL unit size', /could not finish the export/],
 ]
 
 describe('explainError', () => {

@@ -27,6 +27,67 @@ const RULES = [
     cause: 'The disk was about to fill up, so the recording was stopped early to keep the file playable',
     hint: 'Free up space, or choose a save location on a drive with more room in Settings → Storage.',
   },
+  // ── Video editor ──
+  {
+    test: /video file was not found/i,
+    cause: 'The video file no longer exists',
+    hint: 'It may have been moved, renamed or deleted. Click "Edit Video" in the main window and choose it from its new location.',
+  },
+  {
+    test: /could not be read as a video|Unexpected ffprobe output/i,
+    cause: 'This file is not a video the editor can read',
+    hint: 'Choose an MP4, WebM, MKV, MOV or AVI file. If it is a recording, it may be damaged — try playing it in a video player.',
+  },
+  {
+    test: /has no video stream/i,
+    cause: 'The file contains no video (it may be audio only)',
+    hint: 'Choose a file that has a picture, such as one of your recordings.',
+  },
+  {
+    test: /length could not be determined/i,
+    cause: 'The video looks incomplete',
+    hint: 'If it is still being recorded or copied, wait for that to finish and open it again. Otherwise the file is damaged and cannot be edited.',
+  },
+  {
+    test: /Nothing is left to export/i,
+    cause: 'Every part of the video has been cut',
+    hint: 'Press Undo (Ctrl+Z) or Reset to bring parts of the video back, then export again.',
+  },
+  {
+    test: /Another export is already running/i,
+    cause: 'An export is already in progress',
+    hint: 'Wait for it to finish (or cancel it in the editor), then export again.',
+  },
+  {
+    test: /Could not read a frame/i,
+    cause: 'A preview frame could not be decoded at this position',
+    hint: 'The file may be damaged here. Move the playhead a little; exporting still works for the readable parts.',
+  },
+  {
+    test: /export failed[\s\S]*(No space left|ENOSPC)/i,
+    cause: 'The disk filled up during the export',
+    hint: 'Free up space or export to a folder on another drive. The partial file was removed.',
+  },
+  {
+    test: /export failed[\s\S]*(Permission denied|Read-only file system)|Could not save the exported video[\s\S]*(Permission denied|os error 13|Read-only)/i,
+    cause: 'The app cannot write to the chosen export folder',
+    hint: 'Export to a folder you own, such as ~/Videos.',
+  },
+  {
+    test: /export failed[\s\S]*(libx264|libvpx|libopus|Unknown encoder|Encoder not found)/i,
+    cause: 'This ffmpeg build lacks the encoder needed for the chosen export format',
+    hint: 'Pick a different format (MP4, WebM or GIF) in the export options, or install a full ffmpeg build ("sudo apt install ffmpeg").',
+  },
+  {
+    test: /Unsupported export format/i,
+    cause: 'That export format is not supported',
+    hint: 'Choose MP4, WebM or GIF.',
+  },
+  {
+    test: /export failed|stopped without finishing the export|Could not save the exported video/i,
+    cause: 'ffmpeg could not finish the export',
+    hint: 'Check the details above. Try exporting again, or pick another format or quality. If the original plays in a video player but still fails here, it may have damaged frames — cut those parts out.',
+  },
   {
     test: /selected window has been closed/i,
     cause: 'The selected window has been closed',

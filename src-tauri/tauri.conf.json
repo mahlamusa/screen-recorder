@@ -94,6 +94,20 @@
         "transparent": false,
         "visible": false,
         "center": true
+      },
+      {
+        "label": "video-editor",
+        "title": "Video Editor",
+        "url": "/?window=video-editor",
+        "width": 1200,
+        "height": 800,
+        "minWidth": 900,
+        "minHeight": 600,
+        "resizable": true,
+        "decorations": false,
+        "transparent": false,
+        "visible": false,
+        "center": true
       }
     ]
   },

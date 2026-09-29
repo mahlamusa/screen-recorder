@@ -4,7 +4,8 @@
 // windows ask it to via events.
 import { invoke } from '@tauri-apps/api/core'
 import { emit } from '@tauri-apps/api/event'
-import { save as saveDialog } from '@tauri-apps/plugin-dialog'
+import { homeDir } from '@tauri-apps/api/path'
+import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog'
 import { useAppStore } from '../store/appStore'
 import { countdownSeconds, useSettingsStore } from '../store/settingsStore'
 import { buildOutputPath, currentSettings } from './fs'
@@ -360,7 +361,7 @@ export async function finishRecording({ path, error, saved }) {
     }
   }
 
-  notifySuccess('Recording saved', finalPath)
+  notifySuccess('Recording saved', finalPath, editVideoAction(finalPath))
   await revealFile(finalPath)
 }
 
@@ -423,4 +424,41 @@ export async function openRecordingsFolder() {
   } catch (err) {
     notifyError("Couldn't open the recordings folder", err)
   }
+}
+
+// ── Video editor ───────────────────────────────────────────────────────────
+
+const editVideoAction = (path) => ({ label: 'Edit video', icon: 'movie_edit', run: () => openVideoEditor(path) })
+
+const VIDEO_EXTENSIONS = ['mp4', 'webm', 'mkv', 'mov', 'avi', 'm4v']
+
+/** Open a video in the editor window; failures (not a video, missing file…) are reported. */
+export async function openVideoEditor(path) {
+  try {
+    await invoke('open_video_editor', { path })
+  } catch (err) {
+    notifyError(`Couldn't open ${path.split('/').pop()} in the video editor`, err)
+  }
+}
+
+/** Ask for a video (starting in the recordings folder) and open it in the editor. */
+export async function pickVideoToEdit() {
+  let path
+  try {
+    const settings = await currentSettings()
+    const home = await homeDir().catch(() => '')
+    const dir = settings.storage.savePath.replace(/^~(?=\/|$)/, home.replace(/\/$/, ''))
+    path = await openDialog({
+      title: 'Choose a video to edit',
+      defaultPath: dir,
+      multiple: false,
+      directory: false,
+      filters: [{ name: 'Videos', extensions: VIDEO_EXTENSIONS }],
+    })
+  } catch (err) {
+    notifyError("Couldn't open the file chooser", err)
+    return
+  }
+  if (!path) return // chooser closed
+  await openVideoEditor(typeof path === 'string' ? path : path.path)
 }

@@ -11,7 +11,7 @@ import { notifyError } from '../../utils/notify'
 import { hideWindow } from '../../utils/windows'
 import { useRecordingClock, formatDuration } from '../../hooks/useRecordingClock'
 import {
-  takeScreenshot, startRecordingFlow, stopRecording, togglePause, openRecordingsFolder,
+  takeScreenshot, startRecordingFlow, stopRecording, togglePause, openRecordingsFolder, pickVideoToEdit,
 } from '../../utils/captureActions'
 
 const countdownOptions = [
@@ -182,6 +182,14 @@ export function MainCapture() {
               <button onClick={openRecordingsFolder} className="flex items-center gap-2 px-4 py-2 rounded-lg bg-slate-200 dark:bg-slate-800/60 hover:bg-slate-300 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 transition-all">
                 <MaterialSymbol icon="folder_open" className="text-lg" />
                 <span className="text-sm font-medium">Recordings</span>
+              </button>
+              <button
+                onClick={pickVideoToEdit}
+                title="Trim, cut and export a recording"
+                className="flex items-center gap-2 px-4 py-2 rounded-lg bg-slate-200 dark:bg-slate-800/60 hover:bg-slate-300 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 transition-all"
+              >
+                <MaterialSymbol icon="movie_edit" className="text-lg" />
+                <span className="text-sm font-medium">Edit Video</span>
               </button>
               {activeTab === 'recording' && (
                 <div className="relative">

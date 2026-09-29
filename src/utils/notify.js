@@ -16,11 +16,11 @@ export const NOTIFICATION_MIRROR_EVENT = 'app_notification_shown'
  * region selector) forward the notification to the main window over the
  * Tauri event bus, so failures there are never silent.
  */
-export function notify(type, message, detail, hint) {
+export function notify(type, message, detail, hint, action) {
   const payload = { type, message, detail: detail || undefined, hint: hint || undefined }
   if (type === 'error') console.error(message, detail || '', hint || '')
   if (windowLabel === 'main') {
-    showInMainWindow(payload)
+    showInMainWindow(action ? { ...payload, action } : payload)
   } else {
     emit(NOTIFICATION_EVENT, payload).catch((err) => console.error('Could not deliver notification:', err))
   }
@@ -29,10 +29,13 @@ export function notify(type, message, detail, hint) {
 /** Add a toast in the main window and mirror it to the helper windows. */
 export function showInMainWindow(payload) {
   useToastStore.getState().push(payload)
-  emit(NOTIFICATION_MIRROR_EVENT, payload).catch(() => {})
+  // The action (a function) only works in this window
+  const { action: _action, ...mirrored } = payload
+  emit(NOTIFICATION_MIRROR_EVENT, mirrored).catch(() => {})
 }
 
-export const notifySuccess = (message, detail) => notify('success', message, detail)
+/** `action` ({ label, icon?, run }) adds a button to the toast (main window only). */
+export const notifySuccess = (message, detail, action) => notify('success', message, detail, undefined, action)
 export const notifyInfo = (message, detail) => notify('info', message, detail)
 export const notifyWarning = (message, detail, hint) => notify('warning', message, detail, hint)
 

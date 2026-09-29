@@ -8,7 +8,8 @@
     "webcam-bubble",
     "countdown-overlay",
     "region-selector",
-    "screenshot-editor"
+    "screenshot-editor",
+    "video-editor"
   ],
   "permissions": [
     "core:path:default",

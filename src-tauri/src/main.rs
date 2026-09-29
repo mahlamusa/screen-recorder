@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod media_server;
+mod video;
 mod x11;
 
 use std::io::{Read, Seek, SeekFrom};
@@ -646,13 +648,14 @@ async fn show_screenshot_editor(app: AppHandle, path: String) -> Result<(), Stri
 /// broadcast so the window can release resources such as the camera.
 #[tauri::command]
 async fn hide_window(app: AppHandle, label: String) -> Result<(), String> {
-    const HIDEABLE: [&str; 6] = [
+    const HIDEABLE: [&str; 7] = [
         "main",
         "webcam-overlay",
         "webcam-bubble",
         "countdown-overlay",
         "region-selector",
         "screenshot-editor",
+        "video-editor",
     ];
     if !HIDEABLE.contains(&label.as_str()) {
         return Err(format!("Unknown window: {}", label));
@@ -1576,6 +1579,85 @@ async fn get_screens() -> Result<Vec<x11::Monitor>, String> {
     blocking(x11::monitors).await
 }
 
+// ── Video editor ─────────────────────────────────────────────────────────────
+
+/// What the editor window gets when a video is opened.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EditorVideoPayload {
+    #[serde(flatten)]
+    info: video::VideoInfo,
+    /// Where the <video> element loads the file from (see media_server.rs)
+    preview_url: Option<String>,
+    /// Why there is no preview URL
+    preview_error: Option<String>,
+}
+
+/// The video last opened in the editor, so the editor window can pick it up
+/// if it (re)loads after `video_editor_opened` was sent.
+#[derive(Default)]
+struct EditorVideo(Mutex<Option<EditorVideoPayload>>);
+
+/// Open a video in the editor window. Probes it first so problems (missing
+/// file, not a video, incomplete recording) are reported before the window
+/// opens.
+#[tauri::command]
+async fn open_video_editor(app: AppHandle, path: String) -> Result<video::VideoInfo, String> {
+    static OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let p = path.clone();
+    let info = blocking(move || video::probe(&p)).await?;
+    let version = OPENED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (preview_url, preview_error) = match app.state::<Result<media_server::MediaServer, String>>().inner() {
+        Ok(server) => (Some(server.serve(Path::new(&info.path), version)), None),
+        Err(e) => (None, Some(e.clone())),
+    };
+    let payload = EditorVideoPayload { info: info.clone(), preview_url, preview_error };
+    *app.state::<EditorVideo>().0.lock().unwrap() = Some(payload.clone());
+    let window = window(&app, "video-editor")?;
+    show_and_focus(&window)?;
+    let _ = window.emit("video_editor_opened", &payload);
+    Ok(info)
+}
+
+#[tauri::command]
+fn video_editor_current(state: State<'_, EditorVideo>) -> Option<EditorVideoPayload> {
+    state.0.lock().unwrap().clone()
+}
+
+#[tauri::command]
+async fn video_thumbnails(path: String, duration: f64, count: usize) -> Result<Vec<String>, String> {
+    blocking(move || video::thumbnails(&path, duration, count, 90)).await
+}
+
+#[tauri::command]
+async fn video_frame(path: String, time: f64, height: u32) -> Result<String, String> {
+    blocking(move || video::frame(&path, time, height.clamp(90, 1080))).await
+}
+
+/// Export the kept segments. Progress (0..1) is emitted as
+/// `video_export_progress`; the result is the output path.
+#[tauri::command]
+async fn export_video(app: AppHandle, job: video::ExportJob) -> Result<String, String> {
+    let handle = app.clone();
+    blocking(move || {
+        let state = handle.state::<Mutex<video::ExportState>>();
+        let mut last = -1.0;
+        video::run_export(&job, &state, |p| {
+            // At most ~100 events per export
+            if p - last >= 0.01 || p >= 1.0 {
+                last = p;
+                let _ = handle.emit("video_export_progress", p);
+            }
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+fn cancel_video_export(state: State<'_, Mutex<video::ExportState>>) -> bool {
+    video::cancel(&state)
+}
+
 // Countdown overlay window management
 #[tauri::command]
 async fn show_countdown_window(app: AppHandle, seconds: u32) -> Result<(), String> {
@@ -1737,6 +1819,9 @@ fn main() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
             app.manage(Mutex::new(RecordingState::default()));
+            app.manage(Mutex::new(video::ExportState::default()));
+            app.manage(EditorVideo::default());
+            app.manage(media_server::MediaServer::start());
             // The tray needs libayatana-appindicator at runtime; without it
             // the app still works (windows + shortcuts), just without a tray.
             let handle = app.handle().clone();
@@ -1756,6 +1841,9 @@ fn main() {
                 if let tauri::WindowEvent::Destroyed = event {
                     // Don't leave an orphaned ffmpeg behind
                     shutdown_recording(window.app_handle());
+                    if let Some(state) = window.app_handle().try_state::<Mutex<video::ExportState>>() {
+                        video::cancel(&state);
+                    }
                     window.app_handle().exit(0);
                 }
             }
@@ -1790,6 +1878,12 @@ fn main() {
             show_webcam_bubble,
             show_countdown_window,
             open_folder,
+            open_video_editor,
+            video_editor_current,
+            video_thumbnails,
+            video_frame,
+            export_video,
+            cancel_video_export,
             ensure_directories,
         ])
         .run(tauri::generate_context!())
