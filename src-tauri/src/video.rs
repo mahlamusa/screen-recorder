@@ -113,39 +113,125 @@ pub fn output_ranges(segments: &[Segment], start: f64, end: f64) -> Vec<(f64, f6
     out
 }
 
-/// Filters applied to the joined video before encoding: text overlays,
-/// then the output size. `text_files` holds each title's text (drawtext
-/// reads it from a file, so no character needs escaping).
+/// Caption font size as a fraction of the frame height (as in the preview).
+fn caption_scale(size: &str) -> f64 {
+    match size {
+        "small" => 0.045,
+        "large" => 0.09,
+        _ => 0.065,
+    }
+}
+
+/// How many characters fit on one caption line: drawtext never wraps, so
+/// captions are wrapped to 90% of the frame width (average glyph ≈ 0.55 em).
+/// Kept in step with captionMaxChars in src/utils/videoEdit.js.
+pub fn caption_max_chars(frame_w: u32, frame_h: u32, size: &str) -> usize {
+    let glyph = 0.55 * frame_h as f64 * caption_scale(size);
+    ((0.9 * frame_w as f64 / glyph).floor() as usize).max(8)
+}
+
+/// Word-wrap `text` to `max` characters per line, keeping the user's line
+/// breaks and splitting words that are longer than a line.
+/// Kept in step with wrapCaption in src/utils/videoEdit.js.
+pub fn wrap_text(text: &str, max: usize) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for paragraph in text.trim().lines() {
+        let mut line = String::new();
+        for word in paragraph.split_whitespace() {
+            let mut word: Vec<char> = word.chars().collect();
+            while word.len() > max {
+                if !line.is_empty() {
+                    lines.push(std::mem::take(&mut line));
+                }
+                lines.push(word.drain(..max).collect());
+            }
+            let word: String = word.into_iter().collect();
+            if word.is_empty() {
+                continue;
+            }
+            if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > max {
+                lines.push(std::mem::take(&mut line));
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(&word);
+        }
+        lines.push(line);
+    }
+    lines.join("\n")
+}
+
+/// The frame captions are drawn on: the source picture, or the 9:16 frame
+/// for vertical exports (captions sit on the frame, not the letterboxed video).
+fn caption_frame(job: &ExportJob, info: &VideoInfo) -> (u32, u32) {
+    if job.size == "vertical" { (1080, 1920) } else { (info.width.max(1), info.height.max(1)) }
+}
+
+/// Each caption's text as drawn: wrapped to fit the frame.
+fn caption_texts(job: &ExportJob, info: &VideoInfo) -> Vec<String> {
+    let (w, h) = caption_frame(job, info);
+    job.titles.iter().map(|t| wrap_text(&t.text, caption_max_chars(w, h, &t.size))).collect()
+}
+
+/// drawtext can centre each line of a multi-line caption from ffmpeg 6.1;
+/// older builds draw them left-aligned rather than fail.
+fn drawtext_can_center() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        Command::new("ffmpeg")
+            .args(["-hide_banner", "-h", "filter=drawtext"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains("text_align"))
+            .unwrap_or(false)
+    })
+}
+
+/// A path inside a quoted filter option: the filtergraph parser removes
+/// the quotes, then drawtext splits options at ':' and unescapes '\'.
+fn filter_path(path: &Path) -> Result<String> {
+    let path = path.to_string_lossy();
+    if path.contains('\'') {
+        return Err(format!("The temporary text file path is unusable: {}", path));
+    }
+    Ok(format!("'{}'", path.replace('\\', "\\\\").replace(':', "\\:")))
+}
+
+/// Filters applied to the joined video before encoding: the output size
+/// and the captions. `text_files` holds each caption's (wrapped) text:
+/// drawtext reads it from a file, so no character needs escaping.
 fn picture_filters(job: &ExportJob, info: &VideoInfo, segments: &[Segment], text_files: &[PathBuf]) -> Result<Vec<String>> {
-    let mut filters = Vec::new();
+    let (_, frame_h) = caption_frame(job, info);
     // Padding and line spacing take whole pixels, not expressions
-    let unit = |fraction: f64| ((info.height.max(1) as f64 * fraction).round() as u32).max(1);
+    let unit = |fraction: f64| ((frame_h as f64 * fraction).round() as u32).max(1);
+    let align = if drawtext_can_center() { ":text_align=C" } else { "" };
+    let mut captions = Vec::new();
     for (title, file) in job.titles.iter().zip(text_files) {
         let ranges = output_ranges(segments, title.start, title.end);
         if title.text.trim().is_empty() || ranges.is_empty() {
             continue;
         }
-        let file = file.to_string_lossy();
-        if file.contains('\'') {
-            return Err(format!("The temporary text file path is unusable: {}", file));
-        }
         let enable = ranges.iter().map(|(a, b)| format!("between(t,{:.3},{:.3})", a, b)).collect::<Vec<_>>().join("+");
-        let size = match title.size.as_str() { "small" => "0.045", "large" => "0.09", _ => "0.065" };
         let y = match title.position.as_str() { "top" => "h*0.06", "center" => "(h-text_h)/2", _ => "h*0.94-text_h" };
-        filters.push(format!(
-            "drawtext=textfile='{}':expansion=none:fontcolor=white:fontsize=h*{}:x=(w-text_w)/2:y={}:box=1:boxcolor=black@0.55:boxborderw={}:line_spacing={}:enable='{}'",
-            file, size, y, unit(0.012), unit(0.01), enable
+        captions.push(format!(
+            "drawtext=textfile={}:expansion=none{}:fontcolor=white:fontsize=h*{}:x=(w-text_w)/2:y={}:box=1:boxcolor=black@0.55:boxborderw={}:line_spacing={}:enable='{}'",
+            filter_path(file)?, align, caption_scale(&title.size), y, unit(0.012), unit(0.01), enable
         ));
     }
-    match job.size.as_str() {
-        "original" | "" => {}
-        "1080" | "720" | "480" => filters.push(format!("scale=-2:'min({},ih)':flags=lanczos", job.size)),
-        "vertical" => filters.push(
+    let size = match job.size.as_str() {
+        "original" | "" => None,
+        "1080" | "720" | "480" => Some(format!("scale=-2:'min({},ih)':flags=lanczos", job.size)),
+        "vertical" => Some(
             "scale=1080:1920:force_original_aspect_ratio=decrease:flags=lanczos,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1".into(),
         ),
         other => return Err(format!("Unsupported output size: {}", other)),
-    }
-    Ok(filters)
+    };
+    // Vertical: captions go on the 9:16 frame, so draw them after padding;
+    // otherwise draw them at full size, then scale
+    Ok(match (job.size.as_str(), size) {
+        ("vertical", Some(size)) => std::iter::once(size).chain(captions).collect(),
+        (_, size) => captions.into_iter().chain(size).collect(),
+    })
 }
 
 /// The running export (at most one), so it can be cancelled.
@@ -449,19 +535,22 @@ struct TitleFiles {
 }
 
 impl TitleFiles {
-    fn write(titles: &[Title]) -> Result<Self> {
-        if titles.is_empty() {
+    /// Write each text to its own file in a new private directory under
+    /// `base`. The name is random and the directory must not exist yet, so
+    /// another user can't plant it (or symlinks in it) beforehand.
+    fn write(base: &Path, texts: &[String]) -> Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        if texts.is_empty() {
             return Ok(Self { dir: None, paths: Vec::new() });
         }
-        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("linux-capture-titles-{}-{}", std::process::id(), n));
-        std::fs::create_dir_all(&dir).map_err(|e| format!("Could not prepare the text overlays: {}", e))?;
-        // Created before writing, so a failure part-way still cleans up
+        let fail = |e: std::io::Error| format!("Could not prepare the text overlays: {}", e);
+        let dir = base.join(format!("linux-capture-titles-{}", crate::media_server::random_token().map_err(fail)?));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).map_err(fail)?;
+        // Owned before writing, so a failure part-way still cleans up
         let mut files = Self { dir: Some(dir.clone()), paths: Vec::new() };
-        for (i, title) in titles.iter().enumerate() {
+        for (i, text) in texts.iter().enumerate() {
             let path = dir.join(format!("{}.txt", i));
-            std::fs::write(&path, title.text.trim()).map_err(|e| format!("Could not prepare the text overlays: {}", e))?;
+            std::fs::write(&path, text).map_err(fail)?;
             files.paths.push(path);
         }
         Ok(files)
@@ -508,7 +597,7 @@ pub fn run_export(
     }
     let tmp = temp_output(&job.output);
     // ffmpeg picks the muxer from the extension; ".exporting" has none
-    let texts = TitleFiles::write(&job.titles)?;
+    let texts = TitleFiles::write(&std::env::temp_dir(), &caption_texts(job, &info))?;
     let mut args = export_args(job, &info, &segments, &texts.paths, &tmp.to_string_lossy())?;
     let muxer = match job.format.as_str() { "gif" => "gif", "webm" => "webm", _ => "mp4" };
     let out = args.pop().unwrap();
@@ -769,6 +858,41 @@ mod tests {
     }
 
     #[test]
+    fn captions_wrap_to_the_frame() {
+        assert_eq!(wrap_text("one two three four", 9), "one two\nthree\nfour");
+        assert_eq!(wrap_text("  keep\nmy   breaks ", 20), "keep\nmy breaks");
+        assert_eq!(wrap_text("abcdefghijkl x", 5), "abcde\nfghij\nkl x");
+        // A 1280×720 frame fits ~50 medium characters; a vertical frame fewer
+        assert_eq!(caption_max_chars(1280, 720, "medium"), 44);
+        assert!(caption_max_chars(1080, 1920, "medium") < 20);
+        assert_eq!(caption_max_chars(100, 1000, "large"), 8);
+    }
+
+    #[test]
+    fn caption_files_work_from_any_temp_folder() {
+        if !ffmpeg_available() {
+            return;
+        }
+        // ':' and '\' in the path must not break the filter
+        let base = std::env::temp_dir().join(format!("lc a:b\\c,d;e-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let files = TitleFiles::write(&base, &["Hello".to_string()]).unwrap();
+        let filter = format!("drawtext=textfile={}:expansion=none", filter_path(&files.paths[0]).unwrap());
+        let out = Command::new("ffmpeg")
+            .args(["-loglevel", "error", "-f", "lavfi", "-i", "color=black:s=160x90:d=0.1", "-vf", &filter, "-frames:v", "1", "-f", "null", "-"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        // The directory is private and removed with the files
+        use std::os::unix::fs::PermissionsExt;
+        let dir = files.dir.clone().unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        drop(files);
+        assert!(!dir.exists());
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
     fn titles_follow_the_cuts() {
         let segs = [Segment { start: 0.0, end: 2.0 }, Segment { start: 5.0, end: 8.0 }];
         // Spans the cut: one continuous output range
@@ -819,9 +943,8 @@ mod tests {
         // Every format accepts the overlay; the text files are cleaned up
         export("titled.gif", "gif", "original", vec![title("center")]);
         export("titled.webm", "webm", "original", vec![title("bottom")]);
-        assert!(std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().all(|e| {
-            !e.file_name().to_string_lossy().starts_with(&format!("linux-capture-titles-{}-", std::process::id()))
-        }));
+        let leftovers = || std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("linux-capture-titles-")).count();
+        assert_eq!(leftovers(), 0, "caption text files left behind");
 
         // Size presets keep the aspect ratio and never upscale; vertical pads to 9:16
         let small = export("small.mp4", "mp4", "1080", vec![]);

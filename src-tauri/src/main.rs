@@ -541,21 +541,32 @@ async fn copy_text_to_clipboard(text: String) -> Result<(), String> {
     .await
 }
 
-/// Open a file with the desktop's default application (e.g. a video player).
-#[tauri::command]
-fn open_file(path: String) -> Result<(), String> {
-    let file = expand_home(&path);
-    if !file.is_file() {
-        return Err(format!("The file was not found: {}", file.display()));
-    }
-    Command::new("xdg-open")
-        .arg(&file)
+/// Run xdg-open on `target` without waiting, reaping it when it exits.
+fn xdg_open(target: &Path) -> std::io::Result<()> {
+    let mut child = Command::new("xdg-open")
+        .arg(target)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("Could not open the file with its default app (xdg-open): {}", e))?;
+        .spawn()?;
+    std::thread::spawn(move || child.wait());
     Ok(())
+}
+
+/// Play a recording in the desktop's default video player. Only video
+/// files: xdg-open could otherwise launch scripts or .desktop files.
+#[tauri::command]
+fn open_file(path: String) -> Result<(), String> {
+    const VIDEO: [&str; 7] = ["mp4", "webm", "mkv", "mov", "avi", "m4v", "gif"];
+    let file = expand_home(&path);
+    let is_video = file.extension().and_then(|e| e.to_str()).is_some_and(|e| VIDEO.contains(&e.to_ascii_lowercase().as_str()));
+    if !is_video {
+        return Err(format!("Only video files can be played from the app: {}", file.display()));
+    }
+    if !file.is_file() {
+        return Err(format!("The file was not found: {}", file.display()));
+    }
+    xdg_open(&file).map_err(|e| format!("Could not open the file with its default app (xdg-open): {}", e))
 }
 
 // ── File naming ──────────────────────────────────────────────────────────────
@@ -1787,14 +1798,7 @@ fn open_folder(path: String) -> Result<(), String> {
     let dir = expand_home(&path);
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("Could not create folder {}: {}", dir.display(), e))?;
-    Command::new("xdg-open")
-        .arg(&dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("Could not open the file manager (xdg-open): {}", e))?;
-    Ok(())
+    xdg_open(&dir).map_err(|e| format!("Could not open the file manager (xdg-open): {}", e))
 }
 
 // Directory management

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
-  cutRange, trimTo, nextPlayable, removedRanges, keptDuration, isUnedited, fullVideo, snapToFrame, formatTimecode, newTitle, titlesAt, fitInside,
+  cutRange, trimTo, nextPlayable, removedRanges, keptDuration, isUnedited, fullVideo, snapToFrame, formatTimecode, newTitle, titlesAt, fitInside, captionMaxChars, wrapCaption,
 } from './videoEdit'
 
 const full = fullVideo(10)
@@ -64,5 +64,19 @@ describe('text overlays', () => {
     expect(fitInside(800, 600, 1920, 1080)).toEqual({ width: 800, height: 450 })
     expect(fitInside(800, 300, 1920, 1080)).toEqual({ width: 300 * 16 / 9, height: 300 })
     expect(fitInside(0, 300, 1920, 1080)).toEqual({ width: 0, height: 0 })
+  })
+})
+
+describe('caption wrapping (same results as the Rust export)', () => {
+  it('wraps words, keeps line breaks and splits long words', () => {
+    expect(wrapCaption('one two three four', 9)).toBe('one two\nthree\nfour')
+    expect(wrapCaption('  keep\nmy   breaks ', 20)).toBe('keep\nmy breaks')
+    expect(wrapCaption('abcdefghijkl x', 5)).toBe('abcde\nfghij\nkl x')
+  })
+
+  it('fits the line length to the frame', () => {
+    expect(captionMaxChars(1280, 720, 'medium')).toBe(44)
+    expect(captionMaxChars(1080, 1920, 'medium')).toBeLessThan(20)
+    expect(captionMaxChars(100, 1000, 'large')).toBe(8)
   })
 })

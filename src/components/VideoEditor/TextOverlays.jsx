@@ -1,13 +1,13 @@
 import { useEffect, useRef } from 'react'
 import { MaterialSymbol } from '../ui/MaterialSymbol'
-import { TITLE_POSITIONS, TITLE_SIZES, formatTimecode, titlesAt } from '../../utils/videoEdit'
+import { TITLE_POSITIONS, TITLE_SIZES, captionMaxChars, formatTimecode, titlesAt, wrapCaption } from '../../utils/videoEdit'
 
 /**
- * Captions drawn over the preview the way the export burns them in
- * (same relative size, position and backing box), over a picture of
- * `width`×`height` CSS pixels centred in the preview area.
+ * Captions drawn over the preview the way the export burns them in (same
+ * relative size, position, wrapping and backing box), over a frame shown
+ * at `width`×`height` CSS pixels whose real size is `frameW`×`frameH`.
  */
-export function TitlePreview({ titles, time, width, height }) {
+export function TitlePreview({ titles, time, width, height, frameW, frameH }) {
   const shown = titlesAt(titles, time)
   if (shown.length === 0 || !width || !height) return null
   return (
@@ -21,7 +21,7 @@ export function TitlePreview({ titles, time, width, height }) {
         return (
           <div key={title.id} className="absolute inset-x-0 flex justify-center" style={y}>
             <span
-              className="text-white whitespace-pre-wrap text-center leading-tight"
+              className="text-white whitespace-pre text-center leading-tight"
               style={{
                 fontSize: height * (TITLE_SIZES[title.size] || TITLE_SIZES.medium),
                 padding: height * 0.012,
@@ -29,7 +29,7 @@ export function TitlePreview({ titles, time, width, height }) {
                 fontFamily: 'DejaVu Sans, sans-serif',
               }}
             >
-              {title.text.trim()}
+              {wrapCaption(title.text, captionMaxChars(frameW, frameH, title.size))}
             </span>
           </div>
         )

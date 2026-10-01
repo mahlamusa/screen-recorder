@@ -103,7 +103,8 @@ function VideoEditorWindow() {
   const duration = info?.duration || 0
   const fps = info?.fps || 30
   const edited = info && !isUnedited(segments, duration)
-  const hasEdits = edited || titles.length > 0
+  // Empty captions are not exported, so they are not edits to lose
+  const hasEdits = !!info && (edited || titles.some((t) => t.text.trim()))
   const unexported = hasEdits && exportedEdits !== JSON.stringify({ segments, titles })
   const kept = keptDuration(segments)
 
@@ -126,6 +127,12 @@ function VideoEditorWindow() {
     observer.observe(el)
     return () => observer.disconnect()
   }, [info])
+  // The frame being exported: the video itself, or the 9:16 vertical frame
+  // (the preview then shows the video inside that frame, like the export)
+  const vertical = exportOpts.size === 'vertical'
+  const frame = vertical ? { width: 1080, height: 1920 } : { width: info?.width || 16, height: info?.height || 9 }
+  const frameBox = fitInside(previewBox.width, previewBox.height, frame.width, frame.height)
+  const pictureFit = vertical ? { maxWidth: frameBox.width } : undefined
   const loadId = useRef(0) // ignore late results for a previously opened video
 
   const load = useCallback((videoInfo) => {
@@ -438,6 +445,8 @@ function VideoEditorWindow() {
     }
     if (discarded) {
       // Forget the edits so they don't come back next time
+      setTitles([])
+      setExportedEdits(null)
       loadId.current++
       setInfo(null)
       setSegments([])
@@ -524,7 +533,7 @@ function VideoEditorWindow() {
             <div ref={previewRef} className="relative flex-1 min-h-0 rounded-xl bg-black flex items-center justify-center overflow-hidden" onDoubleClick={togglePlay}>
               {playbackError ? (
                 stillFrame
-                  ? <img src={stillFrame} alt="" className="max-w-full max-h-full object-contain" />
+                  ? <img src={stillFrame} alt="" className="max-w-full max-h-full object-contain" style={pictureFit} />
                   : stillFailed
                     ? (
                       <div className="flex flex-col items-center gap-2 text-slate-500 text-sm">
@@ -541,6 +550,7 @@ function VideoEditorWindow() {
                   muted={muted}
                   preload="auto"
                   className="max-w-full max-h-full"
+                  style={pictureFit}
                   onClick={togglePlay}
                   onPlay={() => setPlaying(true)}
                   onPause={() => setPlaying(false)}
@@ -549,7 +559,10 @@ function VideoEditorWindow() {
                   onError={(e) => setPlaybackError(playbackProblem(e.currentTarget, info))}
                 />
               )}
-              <TitlePreview titles={titles} time={time} {...fitInside(previewBox.width, previewBox.height, info.width, info.height)} />
+              {vertical && (
+                <div className="absolute pointer-events-none ring-1 ring-white/30" style={{ width: frameBox.width, height: frameBox.height }} title="The 9:16 frame of a vertical export" />
+              )}
+              <TitlePreview titles={titles} time={time} {...frameBox} frameW={frame.width} frameH={frame.height} />
               {!playing && !playbackError && (
                 <button
                   type="button"

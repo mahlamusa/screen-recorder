@@ -27,7 +27,7 @@ impl MediaServer {
     pub fn start() -> Result<Self, String> {
         let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("Could not start the video preview server: {}", e))?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-        let token = random_token()?;
+        let token = random_token().map_err(|e| format!("Could not start the video preview server: {}", e))?;
         let files: Served = Arc::default();
         let (shared, prefix) = (files.clone(), format!("/{}/", token));
         std::thread::spawn(move || {
@@ -54,11 +54,10 @@ impl MediaServer {
     }
 }
 
-fn random_token() -> Result<String, String> {
+/// 128 random bits as hex, from the OS.
+pub fn random_token() -> std::io::Result<String> {
     let mut bytes = [0u8; 16];
-    File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut bytes))
-        .map_err(|e| format!("Could not start the video preview server: {}", e))?;
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     Ok(bytes.iter().map(|b| format!("{:02x}", b)).collect())
 }
 
