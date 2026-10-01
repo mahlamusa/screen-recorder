@@ -4,9 +4,11 @@
 // windows ask it to via events.
 import { invoke } from '@tauri-apps/api/core'
 import { emit } from '@tauri-apps/api/event'
-import { save as saveDialog } from '@tauri-apps/plugin-dialog'
+import { homeDir } from '@tauri-apps/api/path'
+import { getCurrentWindow } from '@tauri-apps/api/window'
+import { ask, open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog'
 import { useAppStore } from '../store/appStore'
-import { countdownSeconds, useSettingsStore } from '../store/settingsStore'
+import { countdownSeconds, hasUnsavedChanges, useSettingsStore } from '../store/settingsStore'
 import { buildOutputPath, currentSettings } from './fs'
 import { notifyError, notifyInfo, notifySuccess, notifyWarning, warnAboutError } from './notify'
 import { rawErrorMessage } from './errors'
@@ -63,25 +65,36 @@ async function fullScreenArea() {
 function selectedTarget(app) {
   const pick = (t) => ({ x: t.x, y: t.y, width: t.width, height: t.height })
   if (app.captureMode === 'window') {
-    if (!app.selectedWindow) throw new Error('No window selected. Pick a window under Capture Area (requires wmctrl) or choose another mode.')
-    return pick(app.selectedWindow)
+    if (!app.selectedWindow) throw new Error('No window selected. Click "Choose window" under Capture Area, or choose another mode.')
+    // The backend brings the window to the front and re-reads its position
+    return { ...pick(app.selectedWindow), windowId: app.selectedWindow.id }
   }
   if (app.captureMode === 'screen') {
-    if (!app.selectedScreen) throw new Error('No screen selected. Pick a screen under Capture Area (requires xrandr) or choose "All Screens".')
+    if (!app.selectedScreen) throw new Error('No screen selected. Pick a screen under Capture Area, or choose "All Screens".')
     return pick(app.selectedScreen)
   }
   return null
 }
 
+const warnNotRaised = () => notifyWarning(
+  "The window couldn't be confirmed in front of other windows",
+  'Your window manager did not report it as the top window, so parts of other windows may be captured.',
+  'Click the window once to bring it forward, then try again.'
+)
+
+// Height of the recording-controls pill plus its margin (see show_webcam_overlay)
+const CONTROLS_CLEARANCE = 120
+
 /** Rectangle for the webcam bubble inside the captured area (mirrors the preview). */
 function webcamRect(area, app) {
-  const width = Math.round(area.width * (app.webcamSize * 2) / 100)
+  const width = Math.round(area.width * app.webcamSize / 100)
   const height = Math.round(width * 3 / 4)
   const pad = Math.round(area.width * 0.02)
   const left = area.x + pad
   const right = area.x + area.width - width - pad
   const top = area.y + pad
-  const bottom = area.y + area.height - height - pad
+  // Leave room above the recording controls, which sit at the bottom of the screen
+  const bottom = area.y + area.height - height - Math.max(pad, CONTROLS_CLEARANCE)
   const pos = {
     tl: [left, top],
     tr: [right, top],
@@ -121,7 +134,10 @@ export async function takeScreenshot() {
     await hideWindow('main')
     await delay(300) // let the window disappear before grabbing the screen
 
-    if (target) {
+    if (target?.windowId) {
+      const [, raised] = await invoke('take_screenshot_window', { windowId: target.windowId, outputPath: filePath, drawMouse })
+      if (!raised) warnNotRaised()
+    } else if (target) {
       await invoke('take_screenshot_region', { ...target, outputPath: filePath, drawMouse })
     } else {
       await invoke('take_screenshot', { outputPath: filePath, drawMouse })
@@ -179,8 +195,12 @@ export async function startRecordingFlow(regionOverride = null) {
     }
 
     const settings = useSettingsStore.getState().settings
-    const region = regionOverride || selectedTarget(app)
-    captureTarget = { region, area: region || await fullScreenArea() }
+    const target = regionOverride || selectedTarget(app)
+    captureTarget = {
+      region: target?.windowId ? null : target,
+      windowId: target?.windowId,
+      area: target || await fullScreenArea(),
+    }
     checkDiskSpace(settings)
 
     const seconds = countdownSeconds(settings)
@@ -212,7 +232,8 @@ export async function startRecordingFlow(regionOverride = null) {
 export async function beginRecording() {
   const settings = useSettingsStore.getState().settings
   const app = useAppStore.getState()
-  const { region, area } = captureTarget || { region: null, area: await fullScreenArea() }
+  const target = captureTarget || { region: null, area: await fullScreenArea() }
+  const { region } = target
 
   const outputPath = await buildOutputPath(settings.video.format, settings)
 
@@ -224,13 +245,15 @@ export async function beginRecording() {
   ])
   await delay(200)
 
+  let started
   try {
-    await invoke('start_recording', {
+    started = await invoke('start_recording', {
       config: {
         width: region?.width || 0,
         height: region?.height || 0,
         captureX: region?.x,
         captureY: region?.y,
+        windowId: target.windowId,
         outputPath,
       },
       settings,
@@ -239,17 +262,25 @@ export async function beginRecording() {
     await restoreMainWindow()
     throw err
   }
+  if (!started.raised) warnNotRaised()
+  // What is actually recorded (a window's live position, clipped to the screen)
+  const area = target.windowId ? started.region : target.area
+  if (captureTarget) captureTarget.area = area
 
-  // The controls pill is the only way back while the main window is hidden
+  if (app.webcamEnabled && area) await showWebcamBubble(area, app)
+
+  // The controls pill is the only way back while the main window is hidden;
+  // shown last so it stays above the webcam, on the monitor being recorded
   try {
-    await invoke('show_webcam_overlay')
+    await invoke('show_webcam_overlay', {
+      centerX: Math.round(area.x + area.width / 2),
+      centerY: Math.round(area.y + area.height / 2),
+    })
   } catch (err) {
     await restoreMainWindow()
     warnAboutError('The floating recording controls could not be shown', err,
-      'Recording is running. Use the Stop button in the main window, or the Start/Stop shortcut.')
+      'Recording is running. Use the Stop button in the main window, the tray icon, or the Start/Stop shortcut.')
   }
-
-  if (app.webcamEnabled && area) await showWebcamBubble(area, app)
 }
 
 /** Called when the countdown window finishes counting. */
@@ -294,7 +325,7 @@ export async function stopRecording() {
 }
 
 /** Main window: clean up, save (prompting if auto-save is off) and reveal. */
-export async function finishRecording({ path, error }) {
+export async function finishRecording({ path, error, saved }) {
   const app = useAppStore.getState()
   app.setRecording(false)
   app.setPaused(false)
@@ -305,7 +336,8 @@ export async function finishRecording({ path, error }) {
     restoreMainWindow(),
   ])
   if (error) {
-    notifyError('The recording could not be saved', error)
+    notifyError(saved ? 'The recording was interrupted — the part captured so far was saved' : 'The recording could not be saved', error)
+    if (saved) await revealFile(path)
     return
   }
 
@@ -330,8 +362,12 @@ export async function finishRecording({ path, error }) {
     }
   }
 
-  notifySuccess('Recording saved', finalPath)
-  const dir = finalPath.substring(0, finalPath.lastIndexOf('/'))
+  notifySuccess('Recording saved', finalPath, editVideoAction(finalPath))
+  await revealFile(finalPath)
+}
+
+async function revealFile(path) {
+  const dir = path.substring(0, path.lastIndexOf('/'))
   await invoke('open_folder', { path: dir }).catch((err) => warnAboutError(`The recording is saved, but its folder couldn't be opened (${dir})`, err))
 }
 
@@ -388,5 +424,83 @@ export async function openRecordingsFolder() {
     await invoke('open_folder', { path: settings.storage.savePath })
   } catch (err) {
     notifyError("Couldn't open the recordings folder", err)
+  }
+}
+
+// ── Video editor ───────────────────────────────────────────────────────────
+
+const editVideoAction = (path) => ({ label: 'Edit video', icon: 'movie_edit', run: () => openVideoEditor(path) })
+
+const VIDEO_EXTENSIONS = ['mp4', 'webm', 'mkv', 'mov', 'avi', 'm4v']
+
+/** Open a video in the editor window; failures (not a video, missing file…) are reported. */
+export async function openVideoEditor(path) {
+  try {
+    await invoke('open_video_editor', { path })
+  } catch (err) {
+    notifyError(`Couldn't open ${path.split('/').pop()} in the video editor`, err)
+  }
+}
+
+/** Ask for a video (starting in the recordings folder) and open it in the editor. */
+export async function pickVideoToEdit() {
+  let path
+  try {
+    const settings = await currentSettings()
+    const home = await homeDir().catch(() => '')
+    const dir = settings.storage.savePath.replace(/^~(?=\/|$)/, home.replace(/\/$/, ''))
+    path = await openDialog({
+      title: 'Choose a video to edit',
+      defaultPath: dir,
+      multiple: false,
+      directory: false,
+      filters: [{ name: 'Videos', extensions: VIDEO_EXTENSIONS }],
+    })
+  } catch (err) {
+    notifyError("Couldn't open the file chooser", err)
+    return
+  }
+  if (!path) return // chooser closed
+  await openVideoEditor(typeof path === 'string' ? path : path.path)
+}
+
+// ── Quitting ───────────────────────────────────────────────────────────────
+
+/**
+ * Quit the app (main window's close button, tray "Quit"), first warning
+ * about anything that would be lost: a recording, unsaved settings, or
+ * the video editor's unexported edits or running export.
+ */
+export async function requestQuit() {
+  const recording = useAppStore.getState().isRecording
+  const editor = await invoke('video_editor_status').catch(() => null)
+  const warnings = []
+  if (recording) warnings.push('A recording is in progress. It will be stopped and saved before quitting.')
+  if (hasUnsavedChanges(useSettingsStore.getState())) warnings.push('You have settings changes that are not saved to disk.')
+  if (editor?.exporting) warnings.push('A video export is running. It will be cancelled and its partial file removed.')
+  else if (editor?.unexported) warnings.push('The video editor has edits that have not been exported. They will be lost.')
+  if (warnings.length > 0) {
+    // Hidden while recording: show it to ask, and hide it again on Cancel
+    // so it doesn't end up in the recording
+    const wasVisible = await getCurrentWindow().isVisible().catch(() => true)
+    await restoreMainWindow()
+    let confirmed
+    try {
+      confirmed = await ask(`${warnings.join('\n\n')}\n\nQuit anyway?`, {
+        title: 'Quit Linux Capture?', kind: 'warning', okLabel: 'Quit', cancelLabel: 'Cancel',
+      })
+    } catch {
+      confirmed = window.confirm(`${warnings.join('\n\n')}\n\nQuit anyway?`)
+    }
+    if (!confirmed) {
+      if (!wasVisible) await hideWindow('main').catch(() => {})
+      return
+    }
+  }
+  if (recording) await stopRecording()
+  try {
+    await invoke('quit_app')
+  } catch (err) {
+    notifyError("Couldn't quit", err, 'Try again. If the app stops responding, use the tray icon\'s Quit twice.')
   }
 }

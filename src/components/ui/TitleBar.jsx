@@ -1,11 +1,9 @@
 import { useState, useEffect } from 'react'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { MaterialSymbol } from './MaterialSymbol'
-import { ask } from '@tauri-apps/plugin-dialog'
 import { useAppStore } from '../../store/appStore'
-import { useHasUnsavedChanges } from '../../store/settingsStore'
 import { notifyError } from '../../utils/notify'
-import { stopRecording } from '../../utils/captureActions'
+import { requestQuit } from '../../utils/captureActions'
 
 export function TitleBar() {
   const [isMaximized, setIsMaximized] = useState(false)
@@ -13,8 +11,6 @@ export function TitleBar() {
   const setActiveView = useAppStore((state) => state.setActiveView)
   const theme = useAppStore((state) => state.theme)
   const toggleTheme = useAppStore((state) => state.toggleTheme)
-  const isRecording = useAppStore((state) => state.isRecording)
-  const hasUnsavedChanges = useHasUnsavedChanges()
 
   useEffect(() => {
     const checkMaximized = async () => {
@@ -54,30 +50,6 @@ export function TitleBar() {
     } catch (err) {
       notifyError(isMaximized ? "Couldn't restore the window size" : "Couldn't maximize the window", err,
         'Resize the window by dragging its edges instead.')
-    }
-  }
-
-  const handleClose = async () => {
-    // Closing the main window quits the app — make sure nothing is lost
-    const warnings = []
-    if (isRecording) warnings.push('A recording is in progress. It will be stopped and saved before quitting.')
-    if (hasUnsavedChanges) warnings.push('You have settings changes that are not saved to disk.')
-    if (warnings.length > 0) {
-      let confirmed
-      try {
-        confirmed = await ask(`${warnings.join('\n\n')}\n\nQuit anyway?`, {
-          title: 'Quit Linux Capture?', kind: 'warning', okLabel: 'Quit', cancelLabel: 'Cancel',
-        })
-      } catch {
-        confirmed = window.confirm(`${warnings.join('\n\n')}\n\nQuit anyway?`)
-      }
-      if (!confirmed) return
-    }
-    if (isRecording) await stopRecording()
-    try {
-      await getCurrentWindow().close()
-    } catch (err) {
-      notifyError("Couldn't close the window", err, 'Use your window manager to close it (for example Alt+F4).')
     }
   }
 
@@ -159,7 +131,7 @@ export function TitleBar() {
 
         {/* Close */}
         <button
-          onClick={handleClose}
+          onClick={requestQuit}
           className="size-8 flex items-center justify-center hover:bg-red-500/20 transition-colors text-slate-400 hover:text-red-400"
           title="Close"
         >

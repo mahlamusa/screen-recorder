@@ -5,6 +5,7 @@ import { useAudioSources } from '../../hooks/useAudioSources'
 import { useAppStore } from '../../store/appStore'
 import { useSettingsStore } from '../../store/settingsStore'
 import { MaterialSymbol } from '../ui/MaterialSymbol'
+import { notifyError } from '../../utils/notify'
 
 /**
  * The recorder captures audio from PulseAudio sources while the level meter
@@ -47,7 +48,7 @@ export function InputDevices() {
   const { microphones, error: sourcesError, isLoading: sourcesLoading, refresh } = useAudioSources()
   const { selectedVideoDevice, setSelectedVideoDevice } = useAppStore()
   const micSource = useSettingsStore((s) => s.settings.audio.micSource)
-  const updateAudio = useSettingsStore((s) => s.updateAudio)
+  const persistQuickSetting = useSettingsStore((s) => s.persistQuickSetting)
 
   // Select the first camera when none (or a vanished one) is selected
   useEffect(() => {
@@ -56,7 +57,7 @@ export function InputDevices() {
     }
   }, [videoDevices, selectedVideoDevice, setSelectedVideoDevice])
 
-  const selectClass = 'w-full bg-slate-800/40 border border-slate-700/50 rounded-lg h-10 px-3 text-sm appearance-none focus:ring-2 focus:ring-primary/50 outline-none transition-all'
+  const selectClass = 'w-full bg-white dark:bg-slate-800/40 border border-slate-300 dark:border-slate-700/50 rounded-lg h-10 px-3 text-sm appearance-none focus:ring-2 focus:ring-primary/50 outline-none transition-all'
 
   return (
     <section className="space-y-4">
@@ -65,7 +66,7 @@ export function InputDevices() {
       <div className="space-y-3">
         {/* Video Source */}
         <div className="flex flex-col gap-1.5">
-          <label className="text-xs font-medium text-slate-300 flex items-center gap-1.5">
+          <label className="text-xs font-medium text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
             <MaterialSymbol icon="videocam" className="text-sm" />
             Video Source
           </label>
@@ -92,14 +93,14 @@ export function InputDevices() {
         {/* Microphone (PulseAudio source used by the recorder) */}
         <div className="flex flex-col gap-1.5">
           <div className="flex items-center justify-between">
-            <label className="text-xs font-medium text-slate-300 flex items-center gap-1.5">
+            <label className="text-xs font-medium text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
               <MaterialSymbol icon="mic" className="text-sm" />
               Microphone
             </label>
             <button
               onClick={refresh}
               disabled={sourcesLoading}
-              className="flex items-center gap-1 px-2 py-0.5 rounded text-xs text-slate-400 hover:text-slate-200 hover:bg-slate-800 transition-colors"
+              className="flex items-center gap-1 px-2 py-0.5 rounded text-xs text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 hover:bg-slate-300 dark:hover:bg-slate-800 transition-colors"
               title="Refresh microphone list"
             >
               <MaterialSymbol icon="refresh" className={`text-sm ${sourcesLoading ? 'animate-spin' : ''}`} />
@@ -108,7 +109,8 @@ export function InputDevices() {
           <div className="relative">
             <select
               value={micSource}
-              onChange={(e) => updateAudio('micSource', e.target.value)}
+              onChange={(e) => persistQuickSetting('audio', 'micSource', e.target.value)
+                .catch((err) => notifyError("Couldn't save the microphone choice — it applies now but will reset on restart", err))}
               className={selectClass}
             >
               <option value="default">System default microphone</option>

@@ -13,7 +13,7 @@ export function Toggle({ checked, onChange, title, disabled = false, size = 'md'
       onClick={() => onChange(!checked)}
       className={`relative flex-shrink-0 rounded-full transition-colors disabled:opacity-50 ${dims.track} ${checked ? 'bg-primary' : 'bg-slate-400 dark:bg-slate-600'}`}
     >
-      <span className={`absolute bg-white rounded-full shadow-md transition-transform ${dims.knob} ${checked ? dims.on : 'translate-x-1'}`} />
+      <span className={`absolute left-0 bg-white rounded-full shadow-md transition-transform ${dims.knob} ${checked ? dims.on : 'translate-x-1'}`} />
     </button>
   )
 }

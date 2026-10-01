@@ -94,6 +94,20 @@
         "transparent": false,
         "visible": false,
         "center": true
+      },
+      {
+        "label": "video-editor",
+        "title": "Video Editor",
+        "url": "/?window=video-editor",
+        "width": 1200,
+        "height": 800,
+        "minWidth": 900,
+        "minHeight": 600,
+        "resizable": true,
+        "decorations": false,
+        "transparent": false,
+        "visible": false,
+        "center": true
       }
     ]
   },
@@ -106,18 +120,14 @@
     "linux": {
       "deb": {
         "depends": [
-          "wmctrl",
           "ffmpeg",
-          "x11-utils",
-          "x11-xserver-utils"
+          "libayatana-appindicator3-1"
         ]
       },
       "rpm": {
         "depends": [
-          "wmctrl",
           "ffmpeg",
-          "xorg-x11-utils",
-          "xorg-x11-server-utils"
+          "libappindicator-gtk3"
         ]
       }
     }

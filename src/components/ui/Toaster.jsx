@@ -24,7 +24,7 @@ export function Toaster() {
   if (toasts.length === 0) return null
 
   return (
-    <div className="fixed bottom-4 right-4 z-[100] flex flex-col gap-2 w-96 max-w-[calc(100vw-2rem)]" role="status" aria-live="polite">
+    <div className="fixed top-12 right-4 z-[100] flex flex-col gap-2 w-96 max-w-[calc(100vw-2rem)]" role="status" aria-live="polite">
       {toasts.map((t) => {
         const style = STYLES[t.type] || STYLES.info
         return (
@@ -43,6 +43,15 @@ export function Toaster() {
                   <MaterialSymbol icon="lightbulb" className="text-sm text-yellow-400" />
                   <span>{t.hint}</span>
                 </p>
+              )}
+              {t.action && (
+                <button
+                  onClick={() => { dismiss(t.id); t.action.run() }}
+                  className="mt-2 inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md text-xs font-semibold text-slate-100 bg-white/10 hover:bg-white/20"
+                >
+                  {t.action.icon && <MaterialSymbol icon={t.action.icon} className="text-sm" />}
+                  {t.action.label}
+                </button>
               )}
             </div>
             <button

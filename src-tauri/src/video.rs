@@ -1,0 +1,712 @@
+//! Backend for the video editor: probing, thumbnails / preview frames, and
+//! exporting an edited cut (kept segments joined) with progress reporting.
+
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+
+use serde::{Deserialize, Serialize};
+
+type Result<T> = std::result::Result<T, String>;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoInfo {
+    pub path: String,
+    pub duration: f64,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub has_audio: bool,
+    pub video_codec: String,
+    pub audio_codec: Option<String>,
+    pub size_bytes: u64,
+    /// Where the audio stream ends (it can stop before the video)
+    #[serde(skip)]
+    pub audio_end: Option<f64>,
+    /// How late the video starts relative to the file (and the audio)
+    #[serde(skip)]
+    pub video_delay: f64,
+    /// Sample rate and channel layout, so silence matches the real audio
+    #[serde(skip)]
+    pub audio_format: Option<(u32, String)>,
+}
+
+/// Where a stream ends: its start plus the `duration` field, or else the
+/// `DURATION` tag Matroska/WebM use instead ("00:00:03.500000000"), which
+/// already is the end time (it includes the start offset).
+fn stream_end(stream: &serde_json::Value) -> Option<f64> {
+    let duration = stream["duration"].as_str().and_then(|v| v.parse::<f64>().ok());
+    duration.map(|d| start_of(stream) + d).or_else(|| {
+        let tag = stream["tags"]["DURATION"].as_str()?;
+        let mut parts = tag.split(':').rev();
+        let secs: f64 = parts.next()?.parse().ok()?;
+        let mins: f64 = parts.next().unwrap_or("0").parse().ok()?;
+        let hours: f64 = parts.next().unwrap_or("0").parse().ok()?;
+        Some(hours * 3600.0 + mins * 60.0 + secs)
+    })
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq)]
+pub struct Segment {
+    pub start: f64,
+    pub end: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportJob {
+    pub input: String,
+    pub output: String,
+    pub segments: Vec<Segment>,
+    /// mp4 | webm | gif
+    pub format: String,
+    /// high | medium | small
+    pub quality: String,
+    #[serde(default)]
+    pub remove_audio: bool,
+}
+
+/// The running export (at most one), so it can be cancelled.
+#[derive(Default)]
+pub struct ExportState {
+    /// From the start of run_export until it returns
+    running: bool,
+    child: Option<Child>,
+    cancelled: bool,
+    /// The hidden file being written, removed on cancel/failure/shutdown
+    tmp: Option<PathBuf>,
+}
+
+/// Clears the running export when run_export returns, however it returns.
+struct RunningExport<'a>(&'a Mutex<ExportState>);
+
+impl Drop for RunningExport<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.0.lock() {
+            guard.running = false;
+            guard.child = None;
+            guard.tmp = None;
+        }
+    }
+}
+
+fn missing_tool(tool: &str, e: std::io::Error) -> String {
+    format!("Could not run {} ({}). Make sure ffmpeg is installed (sudo apt install ffmpeg).", tool, e)
+}
+
+fn tail(text: &str, n: usize) -> String {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    lines[lines.len().saturating_sub(n)..].join("\n")
+}
+
+fn parse_rate(r: &str) -> f64 {
+    match r.split_once('/') {
+        Some((n, d)) => {
+            let (n, d): (f64, f64) = (n.parse().unwrap_or(0.0), d.parse().unwrap_or(1.0));
+            if d > 0.0 { n / d } else { 0.0 }
+        }
+        None => r.parse().unwrap_or(0.0),
+    }
+}
+
+fn start_of(v: &serde_json::Value) -> f64 {
+    v["start_time"].as_str().and_then(|t| t.parse().ok()).unwrap_or(0.0)
+}
+
+/// Read duration, size, frame rate and streams with ffprobe.
+pub fn probe(path: &str) -> Result<VideoInfo> {
+    if !Path::new(path).is_file() {
+        return Err(format!("The video file was not found: {}", path));
+    }
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams", path])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| missing_tool("ffprobe", e))?;
+    if !out.status.success() {
+        return Err(format!(
+            "This file could not be read as a video: {}",
+            tail(&String::from_utf8_lossy(&out.stderr), 2)
+        ));
+    }
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("Unexpected ffprobe output: {}", e))?;
+    let streams = json["streams"].as_array().cloned().unwrap_or_default();
+    let video = streams
+        .iter()
+        .find(|s| s["codec_type"] == "video" && s["disposition"]["attached_pic"] != 1)
+        .ok_or("This file has no video stream")?;
+    let audio = streams.iter().find(|s| s["codec_type"] == "audio");
+    let duration = json["format"]["duration"]
+        .as_str()
+        .and_then(|d| d.parse::<f64>().ok())
+        .or_else(|| video["duration"].as_str().and_then(|d| d.parse().ok()))
+        .unwrap_or(0.0);
+    if duration <= 0.0 {
+        return Err("The video's length could not be determined (the file may be incomplete or still being written)".into());
+    }
+    Ok(VideoInfo {
+        path: path.to_string(),
+        duration,
+        width: video["width"].as_u64().unwrap_or(0) as u32,
+        height: video["height"].as_u64().unwrap_or(0) as u32,
+        fps: {
+            let avg = parse_rate(video["avg_frame_rate"].as_str().unwrap_or("0"));
+            if avg > 0.0 && avg <= 240.0 { avg } else { parse_rate(video["r_frame_rate"].as_str().unwrap_or("30")).clamp(1.0, 240.0) }
+        },
+        has_audio: audio.is_some(),
+        video_codec: video["codec_name"].as_str().unwrap_or("?").to_string(),
+        audio_codec: audio.and_then(|a| a["codec_name"].as_str()).map(String::from),
+        size_bytes: json["format"]["size"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0),
+        audio_end: audio.and_then(stream_end),
+        video_delay: (start_of(video) - start_of(&json["format"])).max(0.0),
+        audio_format: audio.map(|a| {
+            let rate = a["sample_rate"].as_str().and_then(|v| v.parse().ok()).unwrap_or(48000);
+            // ffprobe says "unknown" for e.g. multichannel PCM; anullsrc
+            // needs a real layout, and a channel count works
+            let layout = match a["channel_layout"].as_str() {
+                Some(l) if !l.is_empty() && l != "unknown" => l.to_string(),
+                _ => a["channels"].as_u64().map(|c| format!("{}c", c)).unwrap_or_else(|| "stereo".into()),
+            };
+            (rate, layout)
+        }),
+    })
+}
+
+/// One frame at `time` as a JPEG data URL (fast seek), scaled to `height`.
+pub fn frame(path: &str, time: f64, height: u32) -> Result<String> {
+    // At (or within the last frame of) the end there is nothing to decode:
+    // show the last frame instead
+    grab(path, time, height, false)
+        .or_else(|e| {
+            // Usually the last frame is just before; when the video stops
+            // well before the file ends (longer audio, very low frame
+            // rate) look further back
+            [0.25, 1.0]
+                .iter()
+                .filter(|_| time > 0.0)
+                .find_map(|back| grab(path, (time - back).max(0.0), height, false).ok())
+                .ok_or(e)
+        })
+}
+
+/// `keyframe_only` decodes just the keyframe at or before `time`: many
+/// times faster on recordings with long keyframe intervals, and close
+/// enough for a filmstrip.
+fn grab(path: &str, time: f64, height: u32, keyframe_only: bool) -> Result<String> {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-hide_banner", "-loglevel", "error"]);
+    if keyframe_only {
+        cmd.args(["-skip_frame", "nokey", "-noaccurate_seek"]);
+    }
+    let out = cmd
+        .args(["-ss", &format!("{:.3}", time.max(0.0)), "-i", path])
+        .args(["-frames:v", "1", "-vf", &format!("scale=-2:{}", height), "-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "5", "-"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| missing_tool("ffmpeg", e))?;
+    if !out.status.success() || out.stdout.is_empty() {
+        return Err(format!("Could not read a frame at {:.1}s: {}", time, tail(&String::from_utf8_lossy(&out.stderr), 2)));
+    }
+    Ok(format!("data:image/jpeg;base64,{}", crate::x11::base64(&out.stdout)))
+}
+
+/// `count` evenly spaced frames for the timeline filmstrip.
+/// Frames are extracted a few at a time in parallel. A frame that can't be
+/// read comes back as an empty string (a gap in the strip); it is an error
+/// only when none can be read.
+pub fn thumbnails(path: &str, duration: f64, count: usize, height: u32) -> Result<Vec<String>> {
+    let count = count.clamp(1, 60);
+    // Sample the middle of each slot; stay clear of the very end
+    let times: Vec<f64> = (0..count)
+        .map(|i| ((i as f64 + 0.5) / count as f64 * duration).min((duration - 0.05).max(0.0)))
+        .collect();
+    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 4);
+    let mut results: Vec<Result<String>> = Vec::with_capacity(count);
+    for chunk in times.chunks(workers) {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = chunk.iter().map(|&t| scope.spawn(move || {
+                // Keyframe-only finds nothing when the seek lands before
+                // the first keyframe's timestamp (short clips): decode normally
+                grab(path, t, height, true).or_else(|_| frame(path, t, height))
+            })).collect();
+            results.extend(handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("frame extraction crashed".into()))));
+        });
+    }
+    if let Some(Err(e)) = results.first().filter(|_| results.iter().all(|r| r.is_err())) {
+        return Err(e.clone());
+    }
+    Ok(results.into_iter().map(|r| r.unwrap_or_default()).collect())
+}
+
+/// Validate and normalise the kept segments against the video length.
+pub fn clean_segments(segments: &[Segment], duration: f64) -> Result<Vec<Segment>> {
+    let mut segs: Vec<Segment> = segments
+        .iter()
+        .map(|s| Segment { start: s.start.max(0.0), end: s.end.min(duration) })
+        .filter(|s| s.end - s.start >= 0.05)
+        .collect();
+    segs.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap());
+    if segs.is_empty() {
+        return Err("Nothing is left to export — every part of the video has been cut".into());
+    }
+    Ok(segs)
+}
+
+/// ffmpeg arguments that export the kept segments joined together.
+pub fn export_args(job: &ExportJob, info: &VideoInfo, segments: &[Segment], output: &str) -> Result<Vec<String>> {
+    let audio = info.has_audio && !job.remove_audio && job.format != "gif";
+    let n = segments.len();
+    let mut args: Vec<String> = ["-y", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    // One input per kept part, opened with a seek, so ffmpeg decodes only
+    // what is kept (trimming a long recording no longer decodes all of it).
+    // Seeking an input that is re-encoded is frame-accurate. With many
+    // parts, one decoder thread each keeps memory use bounded.
+    let mut filter = String::new();
+    let mut input = 0;
+    for (i, s) in segments.iter().enumerate() {
+        let len = format!("{:.3}", s.end - s.start);
+        if n > 4 {
+            args.extend(["-threads".into(), "1".into()]);
+        }
+        args.extend(["-ss".into(), format!("{:.3}", s.start), "-t".into(), len.clone(), "-i".into(), job.input.clone()]);
+        // Seeking keeps each stream's offset from the start of the file, so
+        // reset the video to 0 and pad back any delay it had (a video that
+        // starts late), keeping it in step with the audio
+        let delay = (info.video_delay - s.start).max(0.0);
+        let pad = if delay > 0.001 { format!(",tpad=start_duration={:.3}:start_mode=clone", delay) } else { String::new() };
+        filter.push_str(&format!("[{}:v]setpts=PTS-STARTPTS{},trim=duration={}[v{}];", input, pad, len, i));
+        if audio {
+            if info.audio_end.is_some_and(|end| s.start >= end - 0.05) {
+                // No sound left in this part (the audio stopped early): an
+                // empty audio input would drop the sound from the whole
+                // export, so use silence of the same length
+                args.extend(["-f".into(), "lavfi".into(), "-t".into(), len, "-i".into(), {
+                    let (rate, layout) = info.audio_format.clone().unwrap_or((48000, "stereo".into()));
+                    format!("anullsrc=r={}:cl={}", rate, layout)
+                }]);
+                input += 1;
+                filter.push_str(&format!("[{}:a]anull[a{}];", input, i));
+            } else {
+                // Keep the audio's offset from the video (recordings often
+                // start the sound a little late): pad the gap with silence
+                filter.push_str(&format!("[{}:a]aresample=async=1:first_pts=0[a{}];", input, i));
+            }
+        }
+        input += 1;
+    }
+    for i in 0..n {
+        filter.push_str(&format!("[v{}]", i));
+        if audio {
+            filter.push_str(&format!("[a{}]", i));
+        }
+    }
+    filter.push_str(&format!("concat=n={}:v=1:a={}[vc]", n, audio as u8));
+    if audio {
+        filter.push_str("[ac]");
+    }
+
+    match job.format.as_str() {
+        "gif" => {
+            let (fps, width) = match job.quality.as_str() {
+                "high" => (20, 1280),
+                "small" => (10, 480),
+                _ => (15, 800),
+            };
+            filter.push_str(&format!(
+                ";[vc]fps={},scale='min({},iw)':-2:flags=lanczos,split[g1][g2];[g1]palettegen=stats_mode=diff[p];[g2][p]paletteuse=dither=bayer:bayer_scale=5[out]",
+                fps, width
+            ));
+            args.extend(["-filter_complex".into(), filter, "-map".into(), "[out]".into(), "-loop".into(), "0".into()]);
+        }
+        "webm" => {
+            let crf = match job.quality.as_str() { "high" => "28", "small" => "42", _ => "35" };
+            filter.push_str(";[vc]format=yuv420p[vo]");
+            if audio {
+                // libopus rejects many surround layouts (e.g. 5.1(side))
+                filter.push_str(";[ac]aformat=channel_layouts=mono|stereo[ao]");
+            }
+            args.extend(["-filter_complex".into(), filter, "-map".into(), "[vo]".into()]);
+            if audio {
+                args.extend(["-map".into(), "[ao]".into(), "-c:a".into(), "libopus".into(), "-b:a".into(), "128k".into()]);
+            }
+            args.extend(
+                ["-c:v", "libvpx-vp9", "-crf", crf, "-b:v", "0", "-deadline", "good", "-cpu-used", "5", "-row-mt", "1"]
+                    .iter()
+                    .map(|s| s.to_string()),
+            );
+        }
+        "mp4" => {
+            let crf = match job.quality.as_str() { "high" => "18", "small" => "28", _ => "23" };
+            // Even dimensions for yuv420p
+            filter.push_str(";[vc]scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p[vo]");
+            args.extend(["-filter_complex".into(), filter, "-map".into(), "[vo]".into()]);
+            if audio {
+                args.extend(["-map".into(), "[ac]".into(), "-c:a".into(), "aac".into(), "-b:a".into(), "192k".into()]);
+            }
+            args.extend(
+                ["-c:v", "libx264", "-preset", "veryfast", "-crf", crf, "-movflags", "+faststart"]
+                    .iter()
+                    .map(|s| s.to_string()),
+            );
+        }
+        other => return Err(format!("Unsupported export format: {}", other)),
+    }
+    args.push(output.to_string());
+    Ok(args)
+}
+
+/// Where ffmpeg writes while exporting: a hidden file next to the target,
+/// renamed into place only on success (so the original is never clobbered
+/// by a failed or cancelled export, even when overwriting it).
+pub fn temp_output(output: &str) -> PathBuf {
+    let p = Path::new(output);
+    let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    p.with_file_name(format!(".{}.exporting", name))
+}
+
+/// Run an export, calling `on_progress` with 0..1. Blocking.
+pub fn run_export(
+    job: &ExportJob,
+    state: &Mutex<ExportState>,
+    mut on_progress: impl FnMut(f64),
+) -> Result<String> {
+    {
+        let mut guard = state.lock().map_err(|e| e.to_string())?;
+        if guard.running {
+            return Err("Another export is already running".into());
+        }
+        guard.running = true;
+        guard.cancelled = false;
+    }
+    let _running = RunningExport(state);
+    let info = probe(&job.input)?;
+    let segments = clean_segments(&job.segments, info.duration)?;
+    let total: f64 = segments.iter().map(|s| s.end - s.start).sum();
+    if let Some(parent) = Path::new(&job.output).parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Could not create {}: {}", parent.display(), e))?;
+    }
+    let tmp = temp_output(&job.output);
+    // ffmpeg picks the muxer from the extension; ".exporting" has none
+    let mut args = export_args(job, &info, &segments, &tmp.to_string_lossy())?;
+    let muxer = match job.format.as_str() { "gif" => "gif", "webm" => "webm", _ => "mp4" };
+    let out = args.pop().unwrap();
+    args.extend(["-f".into(), muxer.into(), out]);
+
+    let mut child = Command::new("ffmpeg")
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| missing_tool("ffmpeg", e))?;
+    let stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    // Drain stderr on a thread so a full pipe can't stall ffmpeg
+    let err_reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stderr.read_to_string(&mut s);
+        s
+    });
+    {
+        let mut guard = state.lock().map_err(|e| e.to_string())?;
+        guard.tmp = Some(tmp.clone());
+        if guard.cancelled {
+            // Cancelled while it was starting
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&tmp);
+            return Err("Export cancelled".into());
+        }
+        guard.child = Some(child);
+    }
+
+    // -progress lines: out_time_us=12345678 … progress=continue|end
+    for line in BufReader::new(stdout).lines().map_while(|l| l.ok()) {
+        if let Some(us) = line.strip_prefix("out_time_us=").or_else(|| line.strip_prefix("out_time_ms=")) {
+            if let Ok(us) = us.trim().parse::<f64>() {
+                on_progress((us / 1_000_000.0 / total).clamp(0.0, 1.0));
+            }
+        }
+    }
+
+    let (status, cancelled) = {
+        let mut guard = state.lock().map_err(|e| e.to_string())?;
+        let cancelled = guard.cancelled;
+        let status = guard.child.take().map(|mut c| c.wait());
+        (status, cancelled)
+    };
+    let stderr_text = err_reader.join().unwrap_or_default();
+    let ok = matches!(status, Some(Ok(s)) if s.success());
+    if cancelled || !ok {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(if cancelled {
+            "Export cancelled".into()
+        } else {
+            // Name the file the user chose, not the hidden temporary one
+            let detail = tail(&stderr_text, 4).replace(&*tmp.to_string_lossy(), &job.output);
+            if detail.is_empty() { "ffmpeg stopped without finishing the export".into() } else { format!("The export failed:\n{}", detail) }
+        });
+    }
+    std::fs::rename(&tmp, &job.output).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("Could not save the exported video as {}: {}", job.output, e)
+    })?;
+    on_progress(1.0);
+    Ok(job.output.clone())
+}
+
+/// Stop the running export, if any (also one that is still starting).
+/// Returns whether one was running.
+pub fn cancel(state: &Mutex<ExportState>) -> bool {
+    let Ok(mut guard) = state.lock() else { return false };
+    if !guard.running {
+        return false;
+    }
+    guard.cancelled = true;
+    if let Some(child) = guard.child.as_mut() {
+        let _ = child.kill();
+    }
+    true
+}
+
+/// App is exiting: stop any export now and remove its partial file (the
+/// export thread may not get to run its own cleanup).
+pub fn shutdown(state: &Mutex<ExportState>) {
+    let Ok(mut guard) = state.lock() else { return };
+    guard.cancelled = true;
+    if let Some(mut child) = guard.child.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    if let Some(tmp) = guard.tmp.take() {
+        let _ = std::fs::remove_file(tmp);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_test_video(dir: &Path, audio: bool) -> String {
+        let path = dir.join("in put.mp4");
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=6"]);
+        if audio {
+            cmd.args(["-f", "lavfi", "-i", "sine=frequency=440:duration=6", "-c:a", "aac"]);
+        }
+        let status = cmd.args(["-c:v", "libx264", "-pix_fmt", "yuv420p"]).arg(&path).status().unwrap();
+        assert!(status.success());
+        path.to_string_lossy().to_string()
+    }
+
+    /// A tiny grayscale frame (accurate seek) for comparing pictures.
+    fn gray(path: &str, t: f64) -> Vec<u8> {
+        let out = Command::new("ffmpeg")
+            .args(["-loglevel", "error", "-i", path, "-ss", &t.to_string(), "-frames:v", "1"])
+            .args(["-vf", "scale=32:24", "-pix_fmt", "gray", "-f", "rawvideo", "-"])
+            .output()
+            .unwrap();
+        assert_eq!(out.stdout.len(), 32 * 24, "frame at {} of {}", t, path);
+        out.stdout
+    }
+
+    fn mean_abs_diff(a: &[u8], b: &[u8]) -> f64 {
+        a.iter().zip(b).map(|(x, y)| (*x as f64 - *y as f64).abs()).sum::<f64>() / a.len() as f64
+    }
+
+    fn ffmpeg_available() -> bool {
+        Command::new("ffmpeg").arg("-version").output().is_ok()
+    }
+
+    #[test]
+    fn segments_are_clamped_sorted_and_must_leave_something() {
+        let segs = clean_segments(
+            &[Segment { start: 4.0, end: 99.0 }, Segment { start: -1.0, end: 1.0 }, Segment { start: 2.0, end: 2.01 }],
+            6.0,
+        )
+        .unwrap();
+        assert_eq!(segs, vec![Segment { start: 0.0, end: 1.0 }, Segment { start: 4.0, end: 6.0 }]);
+        assert!(clean_segments(&[], 6.0).unwrap_err().contains("Nothing is left"));
+    }
+
+    /// Leading silence (seconds) in a file's audio
+    fn leading_silence(path: &str) -> f64 {
+        let out = Command::new("ffmpeg")
+            .args(["-i", path, "-af", "silencedetect=n=-40dB:d=0.1", "-f", "null", "-"])
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&out.stderr);
+        if !log.contains("silence_start: 0") {
+            return 0.0;
+        }
+        log.split("silence_end: ").nth(1).and_then(|r| r.split_whitespace().next()).and_then(|v| v.parse().ok()).unwrap_or(0.0)
+    }
+
+    #[test]
+    fn keeps_sound_in_sync_and_never_drops_it() {
+        if !ffmpeg_available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("lc-video-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 6 s of video; the sound starts 0.5 s late and stops at 3.5 s
+        let input = dir.join("late.mp4").to_string_lossy().to_string();
+        let status = Command::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=6"])
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=3", "-filter_complex", "[1:a]adelay=500|500[a]"])
+            .args(["-map", "0:v", "-map", "[a]", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", &input])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let state = Mutex::new(ExportState::default());
+        let export = |segments: Vec<Segment>, name: &str| {
+            let output = dir.join(name).to_string_lossy().to_string();
+            let job = ExportJob { input: input.clone(), output: output.clone(), segments, format: "mp4".into(), quality: "small".into(), remove_audio: false };
+            run_export(&job, &state, |_| {}).unwrap();
+            output
+        };
+
+        // Trimming only the end keeps the late start: the sound must not move earlier
+        let out = export(vec![Segment { start: 0.0, end: 3.0 }], "start.mp4");
+        assert!((leading_silence(&out) - 0.5).abs() < 0.1, "sound moved: {}", leading_silence(&out));
+
+        // A part with no sound left (after 3.5 s) still gets an audio track
+        let out = export(vec![Segment { start: 1.0, end: 2.0 }, Segment { start: 4.0, end: 5.0 }], "gap.mp4");
+        let info = probe(&out).unwrap();
+        assert!(info.has_audio);
+        assert!((info.audio_end.unwrap() - 2.0).abs() < 0.15, "audio ends at {:?}", info.audio_end);
+
+        // Matroska/WebM keep stream durations in tags: the audio end is still known
+        let mkv = dir.join("late.mkv").to_string_lossy().to_string();
+        assert!(Command::new("ffmpeg").args(["-y", "-loglevel", "error", "-i", &input, "-c", "copy", &mkv]).status().unwrap().success());
+        let end = probe(&mkv).unwrap().audio_end.expect("audio end from the DURATION tag");
+        assert!((end - 3.5).abs() < 0.1, "mkv audio end {}", end);
+
+        // In Matroska the DURATION tag is the end time: with audio that
+        // starts late it must not be counted twice
+        let offset_mkv = dir.join("offset.mkv").to_string_lossy().to_string();
+        let status = Command::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=6"])
+            .args(["-f", "lavfi", "-itsoffset", "0.5", "-i", "sine=frequency=440:duration=3"])
+            .args(["-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", &offset_mkv])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let end = probe(&offset_mkv).unwrap().audio_end.unwrap();
+        assert!((end - 3.5).abs() < 0.1, "offset mkv audio end {}", end);
+
+        // Multichannel PCM (layout "unknown"): a silence part still exports, to MP4 and WebM
+        let pcm = dir.join("pcm6.mkv").to_string_lossy().to_string();
+        let status = Command::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=4"])
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-filter_complex", "[1:a]pan=6c|c0=c0|c1=c0|c2=c0|c3=c0|c4=c0|c5=c0[a]"])
+            .args(["-map", "0:v", "-map", "[a]", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", &pcm])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        for format in ["mp4", "webm"] {
+            let output = dir.join(format!("pcm6-out.{}", format)).to_string_lossy().to_string();
+            let job = ExportJob { input: pcm.clone(), output: output.clone(), segments: vec![Segment { start: 0.5, end: 1.0 }, Segment { start: 3.0, end: 3.5 }], format: format.into(), quality: "small".into(), remove_audio: false };
+            run_export(&job, &state, |_| {}).unwrap_or_else(|e| panic!("{}: {}", format, e));
+            assert!(probe(&output).unwrap().has_audio);
+        }
+
+        // A video that starts late stays in step: output 1.6 s shows input 1.6 s
+        let late_video = dir.join("late-video.mp4").to_string_lossy().to_string();
+        let status = Command::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-itsoffset", "0.5", "-i", &input, "-i", &input])
+            .args(["-map", "0:v", "-map", "1:a", "-c", "copy", &late_video])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(probe(&late_video).unwrap().video_delay > 0.4);
+        let output = dir.join("late-video-out.mp4").to_string_lossy().to_string();
+        let job = ExportJob { input: late_video.clone(), output: output.clone(), segments: vec![Segment { start: 0.0, end: 3.0 }], format: "mp4".into(), quality: "small".into(), remove_audio: false };
+        run_export(&job, &state, |_| {}).unwrap();
+        let right = mean_abs_diff(&gray(&output, 1.6), &gray(&late_video, 1.6));
+        let shifted = mean_abs_diff(&gray(&output, 1.6), &gray(&late_video, 2.1));
+        assert!(right < shifted / 3.0, "late video out of step ({} vs {})", right, shifted);
+        assert!((probe(&output).unwrap().duration - 3.0).abs() < 0.15);
+
+        // Cancelling before ffmpeg has started still cancels
+        state.lock().unwrap().running = false;
+        let output = dir.join("cancelled.mp4").to_string_lossy().to_string();
+        let job = ExportJob { input: input.clone(), output: output.clone(), segments: vec![Segment { start: 0.0, end: 6.0 }], format: "webm".into(), quality: "high".into(), remove_audio: false };
+        std::thread::scope(|scope| {
+            let run = scope.spawn(|| run_export(&job, &state, |_| {}));
+            while !state.lock().unwrap().running && !run.is_finished() {
+                std::thread::yield_now();
+            }
+            assert!(cancel(&state));
+            assert_eq!(run.join().unwrap().unwrap_err(), "Export cancelled");
+        });
+        assert!(!Path::new(&output).exists() && !temp_output(&output).exists());
+        assert!(!cancel(&state), "nothing left running");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exports_the_kept_parts_in_every_format() {
+        if !ffmpeg_available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("lc-video-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = make_test_video(&dir, true);
+        let info = probe(&input).unwrap();
+        assert!((info.duration - 6.0).abs() < 0.2 && info.has_audio && info.width == 320);
+
+        let state = Mutex::new(ExportState::default());
+        for (format, remove_audio) in [("mp4", false), ("webm", false), ("gif", false), ("mp4", true)] {
+            let output = dir.join(format!("out-{}-{}.{}", format, remove_audio, format)).to_string_lossy().to_string();
+            let job = ExportJob {
+                input: input.clone(),
+                output: output.clone(),
+                // keep 0–1.5 s and 3–4 s → 2.5 s
+                segments: vec![Segment { start: 0.0, end: 1.5 }, Segment { start: 3.0, end: 4.0 }],
+                format: format.into(),
+                quality: "medium".into(),
+                remove_audio,
+            };
+            let mut last = 0.0;
+            run_export(&job, &state, |p| last = p).unwrap_or_else(|e| panic!("{} export failed: {}", format, e));
+            assert_eq!(last, 1.0);
+            let out = probe(&output).unwrap();
+            assert!((out.duration - 2.5).abs() < 0.25, "{}: duration {}", format, out.duration);
+            assert_eq!(out.has_audio, format != "gif" && !remove_audio, "{} audio", format);
+            assert!(!temp_output(&output).exists());
+            if format != "gif" {
+                // The join point shows the right picture: output 1.5 s = input 3.0 s
+                let diff = mean_abs_diff(&gray(&output, 1.6), &gray(&input, 3.1));
+                let wrong = mean_abs_diff(&gray(&output, 1.6), &gray(&input, 1.6));
+                assert!(diff < wrong / 3.0, "{}: join shows the wrong frame ({} vs {})", format, diff, wrong);
+            }
+        }
+
+        // Overwriting the input itself is safe: ffmpeg writes a temp file first
+        let job = ExportJob {
+            input: input.clone(),
+            output: input.clone(),
+            segments: vec![Segment { start: 1.0, end: 3.0 }],
+            format: "mp4".into(),
+            quality: "small".into(),
+            remove_audio: false,
+        };
+        run_export(&job, &state, |_| {}).unwrap();
+        assert!((probe(&input).unwrap().duration - 2.0).abs() < 0.25);
+
+        assert_eq!(thumbnails(&input, 2.0, 4, 60).unwrap().len(), 4);
+        assert!(frame(&input, 1.0, 60).unwrap().starts_with("data:image/jpeg;base64,/9j/"));
+        // At the very end there is no frame to decode: the last one is shown
+        assert!(frame(&input, 2.0, 60).is_ok());
+        assert!(probe(&dir.join("missing.mp4").to_string_lossy()).unwrap_err().contains("not found"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

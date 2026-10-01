@@ -1,5 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod media_server;
+mod video;
+mod x11;
+
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -7,23 +11,49 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 
-// Recording state. A recording is running while `process` is set.
+/// What a recording captures; kept so each segment is started identically.
+#[derive(Clone)]
+struct CaptureSession {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    settings: Settings,
+    // Window being recorded (re-raised and re-located on resume)
+    window_id: Option<u32>,
+    // We set "always on top" on that window and must undo it at the end
+    kept_above: bool,
+}
+
+// Recording state. Pausing ends the current ffmpeg segment and resuming
+// starts a new one, so paused time is not in the file; on stop the
+// segments are joined losslessly into `output_path`.
 #[derive(Default)]
 struct RecordingState {
+    session: Option<CaptureSession>,
+    // Running ffmpeg — None while paused
     process: Option<std::process::Child>,
+    segments: Vec<PathBuf>,
     output_path: String,
     started_at: Option<Instant>,
     paused_at: Option<Instant>,
     paused_total: Duration,
-    // ffmpeg is being finalised after a stop request
+    // A start/pause/resume/stop is in progress (ffmpeg starting or finalising)
+    busy: bool,
+    // The busy transition is a stop (repeated stop requests are no-ops)
     stopping: bool,
+    // Identifies the recording, so a watchdog never acts on a later one
+    session_id: u64,
 }
+
+static NEXT_SESSION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl RecordingState {
     fn is_recording(&self) -> bool {
-        self.process.is_some()
+        self.session.is_some()
     }
 
     /// Recorded time, excluding pauses.
@@ -32,6 +62,18 @@ impl RecordingState {
         let end = self.paused_at.unwrap_or_else(Instant::now);
         end.saturating_duration_since(started).saturating_sub(self.paused_total)
     }
+
+    /// Path for the next segment: a hidden file next to the final output.
+    fn next_segment_path(&self) -> PathBuf {
+        segment_path(&self.output_path, self.segments.len())
+    }
+}
+
+fn segment_path(output_path: &str, index: usize) -> PathBuf {
+    let out = Path::new(output_path);
+    let stem = out.file_stem().map(|s| s.to_string_lossy()).unwrap_or_default();
+    let ext = out.extension().map(|s| s.to_string_lossy()).unwrap_or_default();
+    out.with_file_name(format!(".{}.part{}.{}", stem, index, ext))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -42,11 +84,20 @@ struct RecordingStatus {
     elapsed_ms: u64,
 }
 
-// Payload of the `recording_stopped` event
+// Payload of the `recording_stopped` event. `saved` is true when a file
+// exists at `path` even if there was an error (e.g. an interrupted recording).
 #[derive(Debug, Clone, Serialize)]
 struct RecordingResult {
     path: String,
     error: Option<String>,
+    saved: bool,
+}
+
+impl RecordingResult {
+    fn new(path: String, error: Option<String>) -> Self {
+        let saved = std::fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false);
+        Self { path, error, saved }
+    }
 }
 
 // ── Settings ─────────────────────────────────────────────────────────────────
@@ -197,28 +248,19 @@ struct RecordingConfig {
     capture_x: Option<i32>,
     #[serde(default)]
     capture_y: Option<i32>,
+    // Record this window: it is brought to the front and kept above others
+    #[serde(default)]
+    window_id: Option<u32>,
 }
 
-// Info about an open window (from wmctrl)
 #[derive(Debug, Clone, Serialize)]
-struct WindowInfo {
-    id: String,
-    name: String,
-    x: i32,
-    y: i32,
-    width: u32,
-    height: u32,
-}
-
-// Info about a connected monitor (from xrandr)
-#[derive(Debug, Clone, Serialize)]
-struct ScreenInfo {
-    id: String,
-    name: String,
-    x: i32,
-    y: i32,
-    width: u32,
-    height: u32,
+#[serde(rename_all = "camelCase")]
+struct RecordingStarted {
+    path: String,
+    // The area actually being recorded (absolute screen pixels)
+    region: x11::Rect,
+    // For window recordings: false if the window could not be confirmed on top
+    raised: bool,
 }
 
 // A PulseAudio / PipeWire source (from pactl)
@@ -255,27 +297,17 @@ fn display_env() -> String {
     std::env::var("DISPLAY").unwrap_or_else(|_| ":0".to_string())
 }
 
-/// Detect screen resolution from xdpyinfo, falling back to 1920x1080.
+/// Size of the whole X screen (all monitors), falling back to 1920x1080.
 fn get_screen_size() -> (u32, u32) {
-    if let Ok(out) = Command::new("xdpyinfo").output() {
-        let text = String::from_utf8_lossy(&out.stdout);
-        for line in text.lines() {
-            let trimmed = line.trim_start();
-            if trimmed.starts_with("dimensions:") {
-                // e.g. "  dimensions:    1920x1080 pixels"
-                let parts: Vec<&str> = trimmed.split_whitespace().collect();
-                if let Some(dims) = parts.get(1) {
-                    let xy: Vec<&str> = dims.split('x').collect();
-                    if xy.len() == 2 {
-                        if let (Ok(w), Ok(h)) = (xy[0].parse::<u32>(), xy[1].parse::<u32>()) {
-                            return (w, h);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    (1920, 1080)
+    x11::screen_rect().map(|r| (r.width, r.height)).unwrap_or((1920, 1080))
+}
+
+/// Clip a capture area to the X screen; x11grab fails outright if any part
+/// of the area lies outside it.
+fn clip_to_screen(area: x11::Rect) -> Result<x11::Rect, String> {
+    let (w, h) = get_screen_size();
+    area.intersect(&x11::Rect { x: 0, y: 0, width: w, height: h })
+        .ok_or_else(|| "The capture area is outside the visible screen. Click Refresh under Capture Area and pick again.".to_string())
 }
 
 /// Last few non-empty lines of some ffmpeg stderr output, for error messages.
@@ -439,6 +471,21 @@ async fn take_screenshot_region(
     .await
 }
 
+/// Screenshot one window: bring it to the front first, then capture its
+/// current client area (so covering windows and stale positions don't leak
+/// into the image). Returns the path and whether it was confirmed on top.
+#[tauri::command]
+async fn take_screenshot_window(window_id: u32, output_path: String, draw_mouse: Option<bool>) -> Result<(String, bool), String> {
+    blocking(move || {
+        create_parent_dir(&output_path)?;
+        let (rect, raised) = x11::activate_window(window_id)?;
+        let args = screenshot_args(rect.x, rect.y, rect.width, rect.height, draw_mouse.unwrap_or(true), &output_path);
+        run_ffmpeg_capture(&args, "Window screenshot")?;
+        Ok((output_path, raised))
+    })
+    .await
+}
+
 // Copy an image file to the clipboard using wl-copy (Wayland) or xclip (X11)
 #[tauri::command]
 async fn copy_image_to_clipboard(path: String) -> Result<(), String> {
@@ -539,9 +586,13 @@ struct RegionSelectorOpened {
     purpose: String,
     screen_x: i32,
     screen_y: i32,
+    // Frozen image of the monitor, shown behind the selection so it works
+    // even without a compositor (where a transparent window shows black)
+    background: Option<String>,
 }
 
 /// `purpose` is "screenshot" or "record"; it is passed back to the selector.
+/// Without an explicit monitor, the primary monitor is used.
 #[tauri::command]
 async fn show_region_selector(
     app: AppHandle,
@@ -551,28 +602,36 @@ async fn show_region_selector(
     screen_width: Option<u32>,
     screen_height: Option<u32>,
 ) -> Result<(), String> {
+    let area = match (screen_x, screen_y, screen_width, screen_height) {
+        (Some(x), Some(y), Some(width), Some(height)) => x11::Rect { x, y, width, height },
+        _ => blocking(|| {
+            let m = x11::monitors()?.into_iter().next().ok_or("No screen found")?;
+            Ok(x11::Rect { x: m.x, y: m.y, width: m.width, height: m.height })
+        })
+        .await?,
+    };
+
+    // Capture the monitor before the selector covers it (best effort)
+    let background = blocking(move || {
+        let path = std::env::temp_dir().join("linux-capture-region-backdrop.png");
+        let path_str = path.to_string_lossy().to_string();
+        let args = screenshot_args(area.x, area.y, area.width, area.height, false, &path_str);
+        Ok(run_ffmpeg_capture(&args, "Region backdrop").ok().map(|_| path_str))
+    })
+    .await?;
+
     let window = window(&app, "region-selector")?;
-    // If a specific monitor was chosen, move/size the window to cover it exactly.
-    // Otherwise fall back to maximising on the primary display.
-    if let (Some(x), Some(y), Some(w), Some(h)) = (screen_x, screen_y, screen_width, screen_height) {
-        window
-            .set_position(tauri::PhysicalPosition::new(x, y))
-            .map_err(|e| e.to_string())?;
-        window
-            .set_size(tauri::PhysicalSize::new(w, h))
-            .map_err(|e| e.to_string())?;
-    } else {
-        window.maximize().map_err(|e| e.to_string())?;
-    }
+    window
+        .set_position(tauri::PhysicalPosition::new(area.x, area.y))
+        .map_err(|e| e.to_string())?;
+    window
+        .set_size(tauri::PhysicalSize::new(area.width, area.height))
+        .map_err(|e| e.to_string())?;
     window.set_always_on_top(true).map_err(|e| e.to_string())?;
     show_and_focus(&window)?;
     let _ = window.emit(
         "region_selector_opened",
-        RegionSelectorOpened {
-            purpose,
-            screen_x: screen_x.unwrap_or(0),
-            screen_y: screen_y.unwrap_or(0),
-        },
+        RegionSelectorOpened { purpose, screen_x: area.x, screen_y: area.y, background },
     );
     Ok(())
 }
@@ -589,13 +648,14 @@ async fn show_screenshot_editor(app: AppHandle, path: String) -> Result<(), Stri
 /// broadcast so the window can release resources such as the camera.
 #[tauri::command]
 async fn hide_window(app: AppHandle, label: String) -> Result<(), String> {
-    const HIDEABLE: [&str; 6] = [
+    const HIDEABLE: [&str; 7] = [
         "main",
         "webcam-overlay",
         "webcam-bubble",
         "countdown-overlay",
         "region-selector",
         "screenshot-editor",
+        "video-editor",
     ];
     if !HIDEABLE.contains(&label.as_str()) {
         return Err(format!("Unknown window: {}", label));
@@ -782,37 +842,11 @@ fn build_recording_args(
     args
 }
 
-#[tauri::command]
-async fn start_recording(
-    config: RecordingConfig,
-    settings: Settings,
-    state: State<'_, Mutex<RecordingState>>,
-    app: AppHandle,
-) -> Result<String, String> {
-    {
-        let guard = state.lock().map_err(|e| e.to_string())?;
-        if guard.is_recording() {
-            return Err("A recording is already in progress".to_string());
-        }
-        if guard.stopping {
-            return Err("The previous recording is still being saved — try again in a moment".to_string());
-        }
-    }
-
-    if let Some(parent) = Path::new(&config.output_path).parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create output directory: {}", e))?;
-    }
-
-    let (width, height) = if config.width == 0 || config.height == 0 {
-        get_screen_size()
-    } else {
-        (config.width, config.height)
-    };
-    let x = config.capture_x.unwrap_or(0).max(0);
-    let y = config.capture_y.unwrap_or(0).max(0);
-    let args = build_recording_args(x, y, width, height, &config.output_path, &settings);
-
+/// Spawn ffmpeg for one segment and make sure it didn't fail right away
+/// (bad device/encoder), so we never report a recording that isn't happening.
+async fn spawn_segment(session: &CaptureSession, path: &Path) -> Result<std::process::Child, String> {
+    let path_str = path.to_string_lossy().to_string();
+    let args = build_recording_args(session.x, session.y, session.width, session.height, &path_str, &session.settings);
     // stderr goes to a log file (a pipe could fill up and stall ffmpeg)
     let log = std::fs::File::create(ffmpeg_log_path())
         .map_err(|e| format!("Could not create ffmpeg log file: {}", e))?;
@@ -824,132 +858,453 @@ async fn start_recording(
         .spawn()
         .map_err(ffmpeg_missing)?;
 
-    // ffmpeg fails fast on bad devices/encoders — detect that instead of
-    // reporting a recording that isn't happening.
-    tauri::async_runtime::spawn_blocking(|| std::thread::sleep(Duration::from_millis(800)))
-        .await
-        .ok();
+    blocking(|| {
+        std::thread::sleep(Duration::from_millis(800));
+        Ok(())
+    })
+    .await?;
     if let Ok(Some(status)) = child.try_wait() {
         let detail = read_ffmpeg_log_tail();
-        let _ = std::fs::remove_file(&config.output_path);
+        let _ = std::fs::remove_file(path);
         return Err(if detail.is_empty() {
             format!("ffmpeg stopped immediately ({})", status)
         } else {
             format!("ffmpeg could not start recording:\n{}", detail)
         });
     }
+    Ok(child)
+}
 
-    let mut guard = state.lock().map_err(|e| e.to_string())?;
-    if guard.is_recording() || guard.stopping {
-        let _ = child.kill();
-        return Err("A recording is already in progress".to_string());
+/// Ask ffmpeg to finish its file (SIGTERM → trailer written) and wait up to
+/// 15 s. Returns whether it exited cleanly.
+async fn finish_segment(child: std::process::Child) -> bool {
+    blocking(move || Ok(finish_segment_blocking(child))).await.unwrap_or(false)
+}
+
+fn finish_segment_blocking(mut child: std::process::Child) -> bool {
+    let _ = send_signal(child.id(), libc::SIGTERM);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        match child.try_wait() {
+            // ffmpeg exits with 255 when interrupted by a signal
+            Ok(Some(status)) => return status.success() || status.code() == Some(255),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
     }
-    *guard = RecordingState {
-        process: Some(child),
-        output_path: config.output_path.clone(),
-        started_at: Some(Instant::now()),
-        ..Default::default()
+}
+
+/// Join the recorded segments into the final file and remove them.
+fn join_segments(segments: &[PathBuf], output_path: &str) -> Result<(), String> {
+    let non_empty: Vec<&PathBuf> = segments
+        .iter()
+        .filter(|p| std::fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false))
+        .collect();
+    let result = match non_empty.as_slice() {
+        [] => Err(match read_ffmpeg_log_tail() {
+            d if d.is_empty() => "The recording file is empty — ffmpeg did not capture anything".to_string(),
+            d => format!("The recording failed:\n{}", d),
+        }),
+        [only] => std::fs::rename(only, output_path)
+            .map_err(|e| format!("Could not save the recording to {}: {}", output_path, e)),
+        many => {
+            let list_path = Path::new(output_path).with_extension("concat.txt");
+            // concat demuxer list; single quotes in paths are escaped as '\''
+            let list: String = many
+                .iter()
+                .map(|p| format!("file '{}'\n", p.to_string_lossy().replace('\'', r"'\''")))
+                .collect();
+            std::fs::write(&list_path, list).map_err(|e| format!("Could not write the segment list: {}", e))?;
+            let args: Vec<String> = [
+                "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "concat", "-safe", "0", "-i",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .chain([
+                list_path.to_string_lossy().to_string(),
+                "-c".into(),
+                "copy".into(),
+                output_path.to_string(),
+            ])
+            .collect();
+            let joined = run_ffmpeg_capture(&args, "Joining the recorded parts");
+            let _ = std::fs::remove_file(&list_path);
+            joined
+        }
     };
-    drop(guard);
+    // Keep the parts if joining failed so nothing is lost
+    if result.is_ok() {
+        for p in segments {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+    result
+}
+
+/// Mark the state busy for a transition, failing if another is running.
+fn begin_transition(state: &Mutex<RecordingState>) -> Result<std::sync::MutexGuard<'_, RecordingState>, String> {
+    let mut guard = state.lock().map_err(|e| e.to_string())?;
+    if guard.busy {
+        return Err("The recorder is busy finishing the previous action — try again in a moment".to_string());
+    }
+    guard.busy = true;
+    Ok(guard)
+}
+
+fn end_transition(state: &Mutex<RecordingState>) {
+    if let Ok(mut guard) = state.lock() {
+        guard.busy = false;
+        guard.stopping = false;
+    }
+}
+
+#[tauri::command]
+async fn start_recording(
+    config: RecordingConfig,
+    settings: Settings,
+    state: State<'_, Mutex<RecordingState>>,
+    app: AppHandle,
+) -> Result<RecordingStarted, String> {
+    {
+        let guard = begin_transition(&state)?;
+        if guard.is_recording() {
+            drop(guard);
+            end_transition(&state);
+            return Err("A recording is already in progress".to_string());
+        }
+    }
+    let result = async {
+        create_parent_dir(&config.output_path)?;
+        let (region, raised, kept_above) = match config.window_id {
+            Some(id) => {
+                // Bring the window to the front and keep it there for the recording
+                let (rect, raised) = blocking(move || x11::activate_window(id)).await?;
+                let kept_above = blocking(move || x11::set_keep_above(id, true)).await.unwrap_or(false);
+                (rect, raised, kept_above)
+            }
+            None => {
+                let (sw, sh) = get_screen_size();
+                let area = if config.width == 0 || config.height == 0 {
+                    x11::Rect { x: 0, y: 0, width: sw, height: sh }
+                } else {
+                    x11::Rect {
+                        x: config.capture_x.unwrap_or(0),
+                        y: config.capture_y.unwrap_or(0),
+                        width: config.width,
+                        height: config.height,
+                    }
+                };
+                (clip_to_screen(area)?, true, false)
+            }
+        };
+        let session = CaptureSession {
+            x: region.x,
+            y: region.y,
+            width: region.width,
+            height: region.height,
+            settings,
+            window_id: config.window_id,
+            kept_above,
+        };
+        let first = segment_path(&config.output_path, 0);
+        let child = match spawn_segment(&session, &first).await {
+            Ok(child) => child,
+            Err(e) => {
+                release_window(&session);
+                return Err(e);
+            }
+        };
+        let mut guard = state.lock().map_err(|e| e.to_string())?;
+        let session_id = NEXT_SESSION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *guard = RecordingState {
+            session: Some(session),
+            process: Some(child),
+            segments: vec![first],
+            output_path: config.output_path.clone(),
+            started_at: Some(Instant::now()),
+            busy: true, // cleared by end_transition below
+            session_id,
+            ..Default::default()
+        };
+        Ok::<_, String>((session_id, region, raised))
+    }
+    .await;
+    end_transition(&state);
+    let (session_id, region, raised) = result?;
+    spawn_watchdog(app.clone(), session_id);
+    refresh_tray(&app);
 
     let _ = app.emit("recording_started", &config.output_path);
-    Ok(config.output_path)
+    Ok(RecordingStarted { path: config.output_path, region, raised })
+}
+
+/// Undo "keep above" on a recorded window.
+fn release_window(session: &CaptureSession) {
+    if let (Some(id), true) = (session.window_id, session.kept_above) {
+        let _ = x11::set_keep_above(id, false);
+    }
 }
 
 /// Stop the recording. The outcome (saved path or what went wrong) is
 /// delivered to every window through the `recording_stopped` event; an
-/// error is returned only when there was nothing to stop.
+/// error is returned only when there was nothing to stop. A repeated stop
+/// while the file is being finalised is a no-op.
 #[tauri::command]
 async fn stop_recording(
     state: State<'_, Mutex<RecordingState>>,
     app: AppHandle,
 ) -> Result<(), String> {
-    // Take the child out of the mutex so we can drop the lock before waiting
-    let (child, output_path) = {
+    let (child, segments, output_path, session) = {
         let mut guard = state.lock().map_err(|e| e.to_string())?;
         if guard.stopping {
-            // Already stopping (e.g. Stop pressed twice); the result is on its way
-            return Ok(());
+            return Ok(()); // already stopping; the result is on its way
         }
-        let child = guard.process.take().ok_or("No recording is in progress")?;
-        let path = std::mem::take(&mut guard.output_path);
-        *guard = RecordingState { stopping: true, ..Default::default() };
-        (child, path)
+        if !guard.is_recording() {
+            return Err("No recording is in progress".to_string());
+        }
+        if guard.busy {
+            return Err("The recorder is busy finishing the previous action — try again in a moment".to_string());
+        }
+        let taken = std::mem::take(&mut *guard);
+        guard.busy = true;
+        guard.stopping = true;
+        (taken.process, taken.segments, taken.output_path, taken.session)
     };
+    refresh_tray(&app);
 
-    let pid = child.id();
-    // A paused (SIGSTOP) process can't handle SIGTERM — resume it first
-    let _ = send_signal(pid, libc::SIGCONT);
-    // SIGTERM → ffmpeg writes the file trailer and exits cleanly
-    let _ = send_signal(pid, libc::SIGTERM);
-    let exit_ok = blocking(move || {
-        let mut child = child;
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => return Ok(status.success() || status.code() == Some(255)),
-                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Ok(false);
-                }
-            }
-        }
-    })
-    .await
-    .unwrap_or(false);
-
-    let size = std::fs::metadata(&output_path).map(|m| m.len()).unwrap_or(0);
-    let error = if size == 0 {
-        let detail = read_ffmpeg_log_tail();
-        Some(if detail.is_empty() {
-            "The recording file is empty — ffmpeg did not capture anything".to_string()
-        } else {
-            format!("The recording failed:\n{}", detail)
+    let exit_ok = match child {
+        Some(child) => finish_segment(child).await,
+        None => true, // paused: the last segment is already finished
+    };
+    if let Some(session) = session {
+        let _ = blocking(move || {
+            release_window(&session);
+            Ok(())
         })
-    } else if !exit_ok {
-        Some(format!("ffmpeg did not finish cleanly; the file may be incomplete: {}", output_path))
-    } else {
-        None
+        .await;
+    }
+
+    let path = output_path.clone();
+    let segs = segments.clone();
+    let joined = blocking(move || join_segments(&segs, &path)).await;
+    let error = match joined {
+        Err(e) => Some(e),
+        Ok(()) if !exit_ok => Some(format!("ffmpeg did not finish cleanly; the file may be incomplete: {}", output_path)),
+        Ok(()) => None,
     };
 
-    if let Ok(mut guard) = state.lock() {
-        guard.stopping = false;
-    }
-    let _ = app.emit("recording_stopped", RecordingResult { path: output_path, error });
+    end_transition(&state);
+    refresh_tray(&app);
+    let _ = app.emit("recording_stopped", RecordingResult::new(output_path, error));
     Ok(())
 }
 
+/// If ffmpeg has exited by itself (not during a pause/resume/stop), take the
+/// recording out of `state` — leaving it marked as stopping — and return it.
+fn take_if_crashed(state: &mut RecordingState) -> Option<(RecordingState, std::process::ExitStatus)> {
+    if state.busy {
+        return None; // pause/resume/stop in progress
+    }
+    let status = state.process.as_mut()?.try_wait().ok()??; // None: running or paused
+    let taken = std::mem::take(state);
+    state.busy = true;
+    state.stopping = true;
+    Some((taken, status))
+}
+
+/// Stop recording automatically below this much free space, so ffmpeg can
+/// still write the file's index. A file cut off by a full disk (e.g. an MP4
+/// without its moov atom) is unplayable in its entirety.
+const DISK_STOP_BYTES: u64 = 150 * 1024 * 1024;
+
+#[derive(Debug, PartialEq)]
+enum DiskAction {
+    Ok,
+    Warn,
+    Stop,
+}
+
+fn disk_action(available: u64, warn_threshold: u64) -> DiskAction {
+    if available < DISK_STOP_BYTES {
+        DiskAction::Stop
+    } else if available < warn_threshold {
+        DiskAction::Warn
+    } else {
+        DiskAction::Ok
+    }
+}
+
+fn mb(bytes: u64) -> u64 {
+    bytes / 1024 / 1024
+}
+
+/// Watch a recording (every second) for ffmpeg exiting on its own — device
+/// unplugged, audio server gone, X error — and (every 5 s) for the disk
+/// filling up. Either way, save what was captured and say why it stopped,
+/// instead of showing "Recording" indefinitely or losing the file.
+fn spawn_watchdog(app: AppHandle, session_id: u64) {
+    std::thread::spawn(move || {
+        let mut tick: u64 = 0;
+        let mut warned = false;
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            tick += 1;
+            let state = app.state::<Mutex<RecordingState>>();
+            let Ok(mut guard) = state.lock() else { return };
+            if guard.session_id != session_id || !guard.is_recording() {
+                return; // stopped normally, or a different recording
+            }
+
+            if let Some((taken, status)) = take_if_crashed(&mut guard) {
+                drop(guard);
+                let detail = read_ffmpeg_log_tail();
+                let reason = if detail.is_empty() {
+                    format!("ffmpeg exited unexpectedly ({})", status)
+                } else {
+                    detail
+                };
+                finish_interrupted(&app, taken, format!("The recording stopped unexpectedly: {}", reason));
+                return;
+            }
+
+            // Disk check every 5 s (skipped while paused or mid-transition)
+            if tick % 5 != 0 || guard.busy || guard.process.is_none() {
+                continue;
+            }
+            let dir = Path::new(&guard.output_path)
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let warn_at = guard
+                .session
+                .as_ref()
+                .map(|s| s.settings.storage.disk_warning_mb as u64 * 1024 * 1024)
+                .unwrap_or(0);
+            let Ok(space) = disk_space(&dir) else { continue };
+            match disk_action(space.available_bytes, warn_at) {
+                DiskAction::Ok => {}
+                DiskAction::Warn => {
+                    if !warned {
+                        warned = true;
+                        let _ = app.emit("recording_disk_low", mb(space.available_bytes));
+                    }
+                }
+                DiskAction::Stop => {
+                    let mut taken = std::mem::take(&mut *guard);
+                    guard.busy = true;
+                    guard.stopping = true;
+                    drop(guard);
+                    if let Some(child) = taken.process.take() {
+                        finish_segment_blocking(child);
+                    }
+                    let reason = format!(
+                        "The recording was stopped automatically because the disk is almost full (only {} MB free).",
+                        mb(space.available_bytes)
+                    );
+                    finish_interrupted(&app, taken, reason);
+                    return;
+                }
+            }
+        }
+    });
+}
+
+/// Save the parts of a recording that ended abnormally and report `reason`.
+fn finish_interrupted(app: &AppHandle, taken: RecordingState, reason: String) {
+    if let Some(session) = &taken.session {
+        release_window(session);
+    }
+    let error = match join_segments(&taken.segments, &taken.output_path) {
+        Ok(()) => format!("{}\nEverything captured until then was saved to {}", reason, taken.output_path),
+        Err(e) => format!("{}\n{}", reason, e),
+    };
+    end_transition(&app.state::<Mutex<RecordingState>>());
+    refresh_tray(app);
+    let _ = app.emit("recording_stopped", RecordingResult::new(taken.output_path, Some(error)));
+}
+
+/// Pause by finishing the current segment; nothing is captured until resume.
 #[tauri::command]
 async fn pause_recording(
     state: State<'_, Mutex<RecordingState>>,
     app: AppHandle,
 ) -> Result<(), String> {
-    let mut guard = state.lock().map_err(|e| e.to_string())?;
-    let pid = guard.process.as_ref().ok_or("No recording is in progress")?.id();
-    if guard.paused_at.is_some() {
-        return Ok(());
-    }
-    // SIGSTOP suspends the process
-    send_signal(pid, libc::SIGSTOP)?;
-    guard.paused_at = Some(Instant::now());
+    let child = {
+        let mut guard = begin_transition(&state)?;
+        if !guard.is_recording() || guard.paused_at.is_some() {
+            let recording = guard.is_recording();
+            drop(guard);
+            end_transition(&state);
+            return if recording { Ok(()) } else { Err("No recording is in progress".to_string()) };
+        }
+        guard.paused_at = Some(Instant::now());
+        guard.process.take()
+    };
     let _ = app.emit("recording_paused", ());
-    Ok(())
+    let clean = match child {
+        Some(child) => finish_segment(child).await,
+        None => true,
+    };
+    end_transition(&state);
+    refresh_tray(&app);
+    if clean {
+        Ok(())
+    } else {
+        Err("The recorder did not pause cleanly; the part recorded so far may be incomplete".to_string())
+    }
 }
 
+/// Resume by starting a new segment with the same capture settings.
 #[tauri::command]
 async fn resume_recording(
     state: State<'_, Mutex<RecordingState>>,
     app: AppHandle,
 ) -> Result<(), String> {
-    let mut guard = state.lock().map_err(|e| e.to_string())?;
-    let pid = guard.process.as_ref().ok_or("No recording is in progress")?.id();
-    // SIGCONT resumes a stopped process
-    send_signal(pid, libc::SIGCONT)?;
-    if let Some(paused_at) = guard.paused_at.take() {
-        guard.paused_total += paused_at.elapsed();
+    let (session, next) = {
+        let guard = begin_transition(&state)?;
+        let (Some(session), Some(_)) = (guard.session.clone(), guard.paused_at) else {
+            let recording = guard.is_recording();
+            drop(guard);
+            end_transition(&state);
+            return if recording { Ok(()) } else { Err("No recording is in progress".to_string()) };
+        };
+        (session, guard.next_segment_path())
+    };
+    let mut session = session;
+    if let Some(id) = session.window_id {
+        match blocking(move || x11::activate_window(id)).await {
+            Ok((rect, _)) => {
+                // Follow the window if it moved while paused; the size stays the
+                // same so the recorded parts can be joined without re-encoding
+                let (sw, sh) = get_screen_size();
+                session.x = rect.x.clamp(0, (sw - session.width.min(sw)) as i32);
+                session.y = rect.y.clamp(0, (sh - session.height.min(sh)) as i32);
+            }
+            Err(e) => {
+                end_transition(&state);
+                return Err(format!("Could not resume recording the window: {}", e));
+            }
+        }
     }
+    let spawned = spawn_segment(&session, &next).await;
+    let result = spawned.and_then(|child| {
+        let mut guard = state.lock().map_err(|e| e.to_string())?;
+        if let Some(paused_at) = guard.paused_at.take() {
+            guard.paused_total += paused_at.elapsed();
+        }
+        guard.process = Some(child);
+        guard.segments.push(next);
+        guard.session = Some(session);
+        Ok(())
+    });
+    end_transition(&state);
+    refresh_tray(&app);
+    result?;
     let _ = app.emit("recording_resumed", ());
     Ok(())
 }
@@ -1112,7 +1467,11 @@ fn save_settings(app: AppHandle, settings: Settings) -> Result<String, String> {
 /// Free/total space of the filesystem holding `path` (which may not exist yet).
 #[tauri::command]
 async fn get_disk_space(path: String) -> Result<DiskSpaceInfo, String> {
-    let mut p = expand_home(&path);
+    disk_space(&path)
+}
+
+fn disk_space(path: &str) -> Result<DiskSpaceInfo, String> {
+    let mut p = expand_home(path);
     while !p.exists() {
         match p.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => p = parent.to_path_buf(),
@@ -1160,16 +1519,25 @@ async fn toggle_main_window(app: AppHandle) -> Result<bool, String> {
     }
 }
 
-// The recording-controls pill (window label kept for compatibility)
+// The recording-controls pill (window label kept for compatibility).
+// Placed at the bottom centre of the monitor showing the recording
+// (`center_x/center_y`: a point inside the captured area) rather than the
+// middle of the whole X screen, which straddles monitors.
 #[tauri::command]
-async fn show_webcam_overlay(app: AppHandle) -> Result<(), String> {
+async fn show_webcam_overlay(app: AppHandle, center_x: Option<i32>, center_y: Option<i32>) -> Result<(), String> {
     let window = window(&app, "webcam-overlay")?;
-    // Position the bar at bottom-center of the screen
-    let (screen_w, screen_h) = get_screen_size();
+    let monitor = blocking(move || Ok(x11::monitor_at(center_x.unwrap_or(0), center_y.unwrap_or(0)))).await?;
+    let (mx, my, mw, mh) = match monitor {
+        Some(m) => (m.x, m.y, m.width, m.height),
+        None => {
+            let (w, h) = get_screen_size();
+            (0, 0, w, h)
+        }
+    };
     let win_w: u32 = 400;
     let win_h: u32 = 80;
-    let x = (screen_w.saturating_sub(win_w) / 2) as i32;
-    let y = (screen_h.saturating_sub(win_h).saturating_sub(24)) as i32;
+    let x = mx + (mw.saturating_sub(win_w) / 2) as i32;
+    let y = my + (mh.saturating_sub(win_h).saturating_sub(24)) as i32;
 
     window
         .set_size(tauri::Size::Physical(tauri::PhysicalSize { width: win_w, height: win_h }))
@@ -1199,96 +1567,159 @@ async fn show_webcam_bubble(app: AppHandle, x: i32, y: i32, width: u32, height: 
     Ok(())
 }
 
-// List open windows using wmctrl
+/// Windows the user can record, top-most first, with icons.
 #[tauri::command]
-async fn get_open_windows() -> Result<Vec<WindowInfo>, String> {
-    let text = blocking(|| run_tool("wmctrl", &["-l", "-G"], "Could not list windows — install wmctrl")).await?;
-    let mut windows = vec![];
-
-    for line in text.lines() {
-        let tokens: Vec<&str> = line.split_whitespace().collect();
-        if tokens.len() < 8 {
-            continue;
-        }
-
-        let id = tokens[0].to_string();
-        let desktop: i32 = tokens[1].parse().unwrap_or(0);
-        let x: i32 = tokens[2].parse().unwrap_or(0);
-        let y: i32 = tokens[3].parse().unwrap_or(0);
-        let width: u32 = tokens[4].parse().unwrap_or(0);
-        let height: u32 = tokens[5].parse().unwrap_or(0);
-        // tokens[6] = hostname, tokens[7..] = window title
-        let name = tokens[7..].join(" ");
-
-        // Skip sticky/special windows and very small ones
-        if desktop == -1 || width < 50 || height < 50 || name.is_empty() {
-            continue;
-        }
-
-        windows.push(WindowInfo { id, name, x, y, width, height });
-    }
-
-    Ok(windows)
+async fn get_open_windows() -> Result<Vec<x11::WindowEntry>, String> {
+    blocking(x11::list_windows).await
 }
 
-// List connected monitors using xrandr
+/// Connected monitors (primary first).
 #[tauri::command]
-async fn get_screens() -> Result<Vec<ScreenInfo>, String> {
-    let text = blocking(|| run_tool("xrandr", &["--query"], "Could not list screens — install xrandr")).await?;
-    let mut screens = vec![];
+async fn get_screens() -> Result<Vec<x11::Monitor>, String> {
+    blocking(x11::monitors).await
+}
 
-    for line in text.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        // Lines like: "HDMI-1 connected primary 1920x1080+0+0 ..."
-        // or: "DP-1 connected 1920x1080+1920+0 ..."
-        if parts.len() < 3 || parts[1] != "connected" {
-            continue;
-        }
+// ── Video editor ─────────────────────────────────────────────────────────────
 
-        let name = parts[0].to_string();
+/// What the editor window gets when a video is opened.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EditorVideoPayload {
+    #[serde(flatten)]
+    info: video::VideoInfo,
+    /// Where the <video> element loads the file from (see media_server.rs)
+    preview_url: Option<String>,
+    /// Why there is no preview URL
+    preview_error: Option<String>,
+}
 
-        // Geometry is either parts[2] (no "primary") or parts[3] (with "primary")
-        let geometry = if parts[2] == "primary" {
-            parts.get(3).copied().unwrap_or("")
-        } else {
-            parts[2]
-        };
+/// The video last opened in the editor, so the editor window can pick it up
+/// if it (re)loads after `video_editor_opened` was sent.
+#[derive(Default)]
+struct EditorVideo(Mutex<Option<EditorVideoPayload>>);
 
-        // Parse "1920x1080+0+0"
-        if !geometry.contains('x') || !geometry.contains('+') {
-            continue;
-        }
+/// Open a video in the editor window. Probes it first so problems (missing
+/// file, not a video, incomplete recording) are reported before the window
+/// opens.
+#[tauri::command]
+async fn open_video_editor(app: AppHandle, path: String) -> Result<video::VideoInfo, String> {
+    static OPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let p = path.clone();
+    let info = blocking(move || video::probe(&p)).await?;
+    let version = OPENED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (preview_url, preview_error) = match app.state::<Result<media_server::MediaServer, String>>().inner() {
+        Ok(server) => (Some(server.serve(Path::new(&info.path), version)), None),
+        Err(e) => (None, Some(e.clone())),
+    };
+    let payload = EditorVideoPayload { info: info.clone(), preview_url, preview_error };
+    *app.state::<EditorVideo>().0.lock().unwrap() = Some(payload.clone());
+    let window = window(&app, "video-editor")?;
+    show_and_focus(&window)?;
+    let _ = window.emit("video_editor_opened", &payload);
+    Ok(info)
+}
 
-        let geom_parts: Vec<&str> = geometry.splitn(3, '+').collect();
-        if geom_parts.len() < 3 {
-            continue;
-        }
+// ── Quitting ────────────────────────────────────────────────────────────────
 
-        let dims: Vec<&str> = geom_parts[0].splitn(2, 'x').collect();
-        if dims.len() != 2 {
-            continue;
-        }
+/// When the main window was last asked to confirm quitting and hasn't
+/// acknowledged yet.
+static QUIT_REQUESTED: Mutex<Option<Instant>> = Mutex::new(None);
 
-        let width: u32 = dims[0].parse().unwrap_or(0);
-        let height: u32 = dims[1].parse().unwrap_or(0);
-        let x: i32 = geom_parts[1].parse().unwrap_or(0);
-        let y: i32 = geom_parts[2].parse().unwrap_or(0);
-
-        if width == 0 || height == 0 {
-            continue;
-        }
-
-        screens.push(ScreenInfo {
-            id: name.clone(),
-            name: format!("{} ({}x{})", name, width, height),
-            x,
-            y,
-            width,
-            height,
-        });
+/// Tray "Quit" or a window-manager close of the main window: ask the main
+/// window to confirm (it knows about recordings, unsaved settings and the
+/// editor's work). If its page doesn't respond, asking again within a few
+/// seconds quits anyway, so a hung page can't trap the user.
+fn request_quit(app: &AppHandle) {
+    let mut pending = QUIT_REQUESTED.lock().unwrap();
+    if pending.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
+        drop(pending);
+        quit_now(app);
+        return;
     }
+    *pending = Some(Instant::now());
+    let _ = app.emit("quit_requested", ());
+}
 
-    Ok(screens)
+/// The main window got the request (and will ask the user itself).
+#[tauri::command]
+fn acknowledge_quit_request() {
+    *QUIT_REQUESTED.lock().unwrap() = None;
+}
+
+fn quit_now(app: &AppHandle) {
+    // Don't leave an orphaned ffmpeg or a partial export behind
+    shutdown_recording(app);
+    if let Some(state) = app.try_state::<Mutex<video::ExportState>>() {
+        video::shutdown(&state);
+    }
+    app.exit(0);
+}
+
+/// Quit after the user confirmed (or there was nothing to lose).
+#[tauri::command]
+fn quit_app(app: AppHandle) {
+    quit_now(&app);
+}
+
+/// Whether quitting would lose editor work (reported by the editor window)
+#[derive(Default, Clone, Copy, Serialize, Deserialize)]
+struct EditorStatus {
+    unexported: bool,
+    exporting: bool,
+}
+
+#[tauri::command]
+fn set_video_editor_status(state: State<'_, Mutex<EditorStatus>>, status: EditorStatus) {
+    *state.lock().unwrap() = status;
+}
+
+#[tauri::command]
+fn video_editor_status(state: State<'_, Mutex<EditorStatus>>) -> EditorStatus {
+    *state.lock().unwrap()
+}
+
+#[tauri::command]
+fn file_exists(path: String) -> bool {
+    expand_home(&path).exists()
+}
+
+#[tauri::command]
+fn video_editor_current(state: State<'_, EditorVideo>) -> Option<EditorVideoPayload> {
+    state.0.lock().unwrap().clone()
+}
+
+#[tauri::command]
+async fn video_thumbnails(path: String, duration: f64, count: usize) -> Result<Vec<String>, String> {
+    blocking(move || video::thumbnails(&path, duration, count, 90)).await
+}
+
+#[tauri::command]
+async fn video_frame(path: String, time: f64, height: u32) -> Result<String, String> {
+    blocking(move || video::frame(&path, time, height.clamp(90, 1080))).await
+}
+
+/// Export the kept segments. Progress (0..1) is emitted as
+/// `video_export_progress`; the result is the output path.
+#[tauri::command]
+async fn export_video(app: AppHandle, job: video::ExportJob) -> Result<String, String> {
+    let handle = app.clone();
+    blocking(move || {
+        let state = handle.state::<Mutex<video::ExportState>>();
+        let mut last = -1.0;
+        video::run_export(&job, &state, |p| {
+            // At most ~100 events per export
+            if p - last >= 0.01 || p >= 1.0 {
+                last = p;
+                let _ = handle.emit("video_export_progress", p);
+            }
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+fn cancel_video_export(state: State<'_, Mutex<video::ExportState>>) -> bool {
+    video::cancel(&state)
 }
 
 // Countdown overlay window management
@@ -1349,6 +1780,99 @@ fn ensure_directories() -> Result<DirectoryPaths, String> {
     })
 }
 
+// ── System tray ──────────────────────────────────────────────────────────────
+//
+// Always-available controls, most importantly while recording (the main
+// window is hidden then). Actions other than Quit are forwarded to the main
+// window as `tray_action` so they behave exactly like the global shortcuts.
+
+struct Tray {
+    icon: tauri::tray::TrayIcon,
+    status: MenuItem<tauri::Wry>,
+    start_stop: MenuItem<tauri::Wry>,
+    pause_resume: MenuItem<tauri::Wry>,
+}
+
+fn setup_tray(app: &AppHandle) -> tauri::Result<Tray> {
+    let status = MenuItem::with_id(app, "status", "Ready", false, None::<&str>)?;
+    let start_stop = MenuItem::with_id(app, "startStop", "Start Recording", true, None::<&str>)?;
+    let pause_resume = MenuItem::with_id(app, "pauseResume", "Pause", false, None::<&str>)?;
+    let screenshot = MenuItem::with_id(app, "screenshot", "Take Screenshot", true, None::<&str>)?;
+    let show_hide = MenuItem::with_id(app, "showHide", "Show / Hide Window", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    let menu = Menu::with_items(
+        app,
+        &[
+            &status,
+            &PredefinedMenuItem::separator(app)?,
+            &start_stop,
+            &pause_resume,
+            &screenshot,
+            &show_hide,
+            &PredefinedMenuItem::separator(app)?,
+            &quit,
+        ],
+    )?;
+
+    let mut builder = tauri::tray::TrayIconBuilder::with_id("main")
+        .menu(&menu)
+        .tooltip("Linux Capture")
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "quit" => request_quit(app),
+            action => {
+                let _ = app.emit("tray_action", action);
+            }
+        });
+    if let Some(icon) = app.default_window_icon() {
+        builder = builder.icon(icon.clone());
+    }
+    let icon = builder.build(app)?;
+    Ok(Tray { icon, status, start_stop, pause_resume })
+}
+
+/// Reflect the recording state in the tray menu and tooltip.
+fn refresh_tray(app: &AppHandle) {
+    let Some(tray) = app.try_state::<Tray>() else { return };
+    let state = app.state::<Mutex<RecordingState>>();
+    let Ok(guard) = state.lock() else { return };
+    let (status, tooltip) = if guard.stopping {
+        ("Saving recording…".to_string(), "Linux Capture — saving recording")
+    } else if guard.paused_at.is_some() {
+        ("Recording paused".to_string(), "Linux Capture — recording paused")
+    } else if guard.is_recording() {
+        ("● Recording".to_string(), "Linux Capture — recording")
+    } else {
+        ("Ready".to_string(), "Linux Capture")
+    };
+    let recording = guard.is_recording();
+    let paused = guard.paused_at.is_some();
+    let busy = guard.busy;
+    drop(guard);
+
+    let _ = tray.status.set_text(status);
+    let _ = tray.start_stop.set_text(if recording { "Stop Recording" } else { "Start Recording" });
+    let _ = tray.start_stop.set_enabled(!busy);
+    let _ = tray.pause_resume.set_text(if paused { "Resume" } else { "Pause" });
+    let _ = tray.pause_resume.set_enabled(recording && !busy);
+    let _ = tray.icon.set_tooltip(Some(tooltip));
+}
+
+/// Stop any running recording and keep what was captured (used when the
+/// app quits, so ffmpeg is never orphaned and no hidden parts are left).
+fn shutdown_recording(app: &AppHandle) {
+    let Some(state) = app.try_state::<Mutex<RecordingState>>() else { return };
+    let Ok(mut guard) = state.lock() else { return };
+    let mut taken = std::mem::take(&mut *guard);
+    drop(guard);
+    if let Some(child) = taken.process.take() {
+        finish_segment_blocking(child);
+    }
+    if let Some(session) = &taken.session {
+        release_window(session);
+        let _ = join_segments(&taken.segments, &taken.output_path);
+    }
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
@@ -1356,30 +1880,41 @@ fn main() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
             app.manage(Mutex::new(RecordingState::default()));
+            app.manage(Mutex::new(video::ExportState::default()));
+            app.manage(EditorVideo::default());
+            app.manage(Mutex::new(EditorStatus::default()));
+            app.manage(media_server::MediaServer::start());
+            // The tray needs libayatana-appindicator at runtime; without it
+            // the app still works (windows + shortcuts), just without a tray.
+            let handle = app.handle().clone();
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| setup_tray(&handle))) {
+                Ok(Ok(tray)) => {
+                    app.manage(tray);
+                }
+                Ok(Err(e)) => eprintln!("System tray unavailable: {}", e),
+                Err(_) => eprintln!("System tray unavailable: appindicator library not found"),
+            }
             Ok(())
         })
         // Closing the main window quits the app; the hidden helper windows
         // (overlays, editor, selector) would otherwise keep it running invisibly.
         .on_window_event(|window, event| {
             if window.label() == "main" {
-                if let tauri::WindowEvent::Destroyed = event {
-                    // Don't leave an orphaned ffmpeg behind
-                    if let Some(state) = window.app_handle().try_state::<Mutex<RecordingState>>() {
-                        if let Ok(mut guard) = state.lock() {
-                            if let Some(mut child) = guard.process.take() {
-                                let _ = send_signal(child.id(), libc::SIGCONT);
-                                let _ = send_signal(child.id(), libc::SIGTERM);
-                                let _ = child.wait();
-                            }
-                        }
+                match event {
+                    // Alt+F4 / the window manager's close: confirm first
+                    tauri::WindowEvent::CloseRequested { api, .. } => {
+                        api.prevent_close();
+                        request_quit(window.app_handle());
                     }
-                    window.app_handle().exit(0);
+                    tauri::WindowEvent::Destroyed => quit_now(window.app_handle()),
+                    _ => {}
                 }
             }
         })
         .invoke_handler(tauri::generate_handler![
             take_screenshot,
             take_screenshot_region,
+            take_screenshot_window,
             copy_image_to_clipboard,
             resolve_output_path,
             move_file,
@@ -1406,6 +1941,17 @@ fn main() {
             show_webcam_bubble,
             show_countdown_window,
             open_folder,
+            open_video_editor,
+            video_editor_current,
+            file_exists,
+            set_video_editor_status,
+            video_editor_status,
+            acknowledge_quit_request,
+            quit_app,
+            video_thumbnails,
+            video_frame,
+            export_video,
+            cancel_video_export,
             ensure_directories,
         ])
         .run(tauri::generate_context!())
@@ -1468,6 +2014,79 @@ mod tests {
         assert!(webm.contains("libopus"));
         assert!(webm.contains("amix=inputs=2"));
         assert!(webm.contains("volume=1.50"));
+    }
+
+    /// Records two short segments with a gap between them (as pause/resume
+    /// does) and checks the joined file contains only the recorded time.
+    #[test]
+    fn paused_time_is_not_in_the_joined_recording() {
+        if Command::new("ffmpeg").arg("-version").output().is_err() {
+            eprintln!("ffmpeg not installed; skipping");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("lc-seg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("rec 'quoted'.mp4").to_string_lossy().to_string();
+        let segs: Vec<PathBuf> = (0..2).map(|i| segment_path(&out, i)).collect();
+        for seg in &segs {
+            let status = Command::new("ffmpeg")
+                .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=30:duration=1",
+                       "-c:v", "libx264", "-pix_fmt", "yuv420p"])
+                .arg(seg)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            std::thread::sleep(Duration::from_millis(300)); // the "pause"
+        }
+        join_segments(&segs, &out).unwrap();
+        let probe = Command::new("ffprobe")
+            .args(["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", &out])
+            .output()
+            .unwrap();
+        let secs: f64 = String::from_utf8_lossy(&probe.stdout).trim().parse().unwrap();
+        assert!((secs - 2.0).abs() < 0.2, "joined duration was {}", secs);
+        assert!(segs.iter().all(|s| !s.exists()), "segment files should be removed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn state_with(cmd: &str) -> RecordingState {
+        RecordingState {
+            session: Some(CaptureSession { x: 0, y: 0, width: 1, height: 1, settings: Settings::default(), window_id: None, kept_above: false }),
+            process: Some(Command::new("sh").args(["-c", cmd]).spawn().unwrap()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn watchdog_detects_ffmpeg_exiting_on_its_own() {
+        let mut running = state_with("sleep 5");
+        assert!(take_if_crashed(&mut running).is_none());
+        running.process.as_mut().unwrap().kill().unwrap();
+        running.process.as_mut().unwrap().wait().unwrap();
+
+        let mut crashed = state_with("exit 3");
+        std::thread::sleep(Duration::from_millis(200));
+        let (taken, status) = take_if_crashed(&mut crashed).expect("exit should be detected");
+        assert_eq!(status.code(), Some(3));
+        assert!(taken.is_recording());
+        assert!(!crashed.is_recording() && crashed.stopping, "state is left marked as stopping");
+
+        // Exits during a pause/resume/stop transition are not crashes
+        let mut busy = state_with("exit 0");
+        busy.busy = true;
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(take_if_crashed(&mut busy).is_none());
+    }
+
+    #[test]
+    fn disk_guard_warns_then_stops_before_the_disk_is_full() {
+        let mb = 1024 * 1024;
+        assert_eq!(disk_action(10_000 * mb, 500 * mb), DiskAction::Ok);
+        assert_eq!(disk_action(400 * mb, 500 * mb), DiskAction::Warn);
+        assert_eq!(disk_action(100 * mb, 500 * mb), DiskAction::Stop);
+        // A warning threshold below the stop floor still stops at the floor
+        assert_eq!(disk_action(100 * mb, 50 * mb), DiskAction::Stop);
     }
 
     #[test]

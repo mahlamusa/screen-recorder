@@ -1,4 +1,5 @@
 import { useEffect } from 'react'
+import { invoke } from '@tauri-apps/api/core'
 import { useAppStore } from './store/appStore'
 import { TitleBar } from './components/ui/TitleBar'
 import { Toaster } from './components/ui/Toaster'
@@ -6,10 +7,10 @@ import { MainCapture } from './components/MainCapture'
 import { CountdownOverlay } from './components/CountdownOverlay'
 import { Settings } from './components/Settings'
 import { ensureDefaultDirectories } from './utils/fs'
-import { notifyError } from './utils/notify'
-import { finishRecording, onCountdownFinished, startRecordingFlow } from './utils/captureActions'
+import { notifyError, notifyWarning } from './utils/notify'
+import { finishRecording, onCountdownFinished, requestQuit, startRecordingFlow } from './utils/captureActions'
 import { useSettingsLoader } from './hooks/useSettingsLoader'
-import { useGlobalShortcuts } from './hooks/useGlobalShortcuts'
+import { useGlobalShortcuts, SHORTCUT_ACTIONS } from './hooks/useGlobalShortcuts'
 import { useTauriEvent } from './hooks/useTauriEvent'
 
 function App() {
@@ -30,6 +31,11 @@ function App() {
   // All post-recording work (saving, prompts, errors) happens here, once.
   useTauriEvent('recording_started', () => { setRecording(true); setPaused(false) })
   useTauriEvent('recording_stopped', finishRecording)
+  useTauriEvent('recording_disk_low', (freeMB) => notifyWarning(
+    `Low disk space — ${freeMB} MB left`,
+    'The recording continues, but will be stopped and saved automatically before the disk is full.',
+    'Stop soon, or free up space on the drive holding your save location.'
+  ))
   useTauriEvent('recording_paused', () => setPaused(true))
   useTauriEvent('recording_resumed', () => setPaused(false))
   // The region selector hands back the area to record
@@ -37,6 +43,13 @@ function App() {
   // The countdown window reports when it runs, and when it reaches zero
   useTauriEvent('countdown_state', (payload) => setCountdownActive(!!payload?.active))
   useTauriEvent('countdown_finished', onCountdownFinished)
+  // System tray menu items run the same actions as the global shortcuts
+  useTauriEvent('tray_action', (action) => SHORTCUT_ACTIONS[action]?.())
+  // Tray Quit or the window manager's close button
+  useTauriEvent('quit_requested', () => {
+    invoke('acknowledge_quit_request').catch(() => {})
+    requestQuit()
+  })
 
   useEffect(() => {
     if (theme === 'dark') {

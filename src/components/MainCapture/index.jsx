@@ -11,7 +11,7 @@ import { notifyError } from '../../utils/notify'
 import { hideWindow } from '../../utils/windows'
 import { useRecordingClock, formatDuration } from '../../hooks/useRecordingClock'
 import {
-  takeScreenshot, startRecordingFlow, stopRecording, togglePause, openRecordingsFolder,
+  takeScreenshot, startRecordingFlow, stopRecording, togglePause, openRecordingsFolder, pickVideoToEdit,
 } from '../../utils/captureActions'
 
 const countdownOptions = [
@@ -25,7 +25,7 @@ export function MainCapture() {
   const savePath = useSettingsStore((state) => state.settings.storage.savePath)
   const diskWarningMB = useSettingsStore((state) => state.settings.storage.diskWarningMB)
   const countdownTimer = useSettingsStore((state) => state.settings.recording.countdownTimer)
-  const updateRecording = useSettingsStore((state) => state.updateRecording)
+  const persistQuickSetting = useSettingsStore((state) => state.persistQuickSetting)
 
   const activeTab = useAppStore((s) => s.activeTab)
   const setActiveTab = useAppStore((s) => s.setActiveTab)
@@ -81,7 +81,7 @@ export function MainCapture() {
             <button
               onClick={handlePauseResume}
               disabled={!!pending}
-              className="px-3 py-1.5 text-sm font-medium rounded bg-slate-800 text-slate-300 hover:bg-slate-700 transition-colors disabled:opacity-50"
+              className="px-3 py-1.5 text-sm font-medium rounded bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-700 transition-colors disabled:opacity-50"
             >
               {isPaused ? 'Resume' : 'Pause'}
             </button>
@@ -101,27 +101,27 @@ export function MainCapture() {
           <div className="space-y-6">
             <section>
               <h3 className="text-xs font-semibold text-slate-400 uppercase tracking-widest mb-3">Capture Type</h3>
-              <div className="flex bg-slate-800/40 p-1 rounded-lg">
+              <div className="flex bg-white dark:bg-slate-800/40 p-1 rounded-lg">
                 <button
                   onClick={() => setActiveTab('screenshot')}
-                  className={`flex-1 px-4 py-2 text-sm font-medium rounded-md transition-all ${
+                  className={`flex-1 flex items-center justify-center gap-2 px-4 py-2 text-sm font-medium rounded-md transition-all ${
                     activeTab === 'screenshot'
                       ? 'bg-background-dark text-white shadow-sm'
-                      : 'text-slate-400 hover:text-slate-200'
+                      : 'text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
                   }`}
                 >
-                  <MaterialSymbol icon="photo_camera" className="text-sm mr-2" />
+                  <MaterialSymbol icon="photo_camera" className="text-lg" />
                   Screenshot
                 </button>
                 <button
                   onClick={() => setActiveTab('recording')}
-                  className={`flex-1 px-4 py-2 text-sm font-medium rounded-md transition-all ${
+                  className={`flex-1 flex items-center justify-center gap-2 px-4 py-2 text-sm font-medium rounded-md transition-all ${
                     activeTab === 'recording'
                       ? 'bg-background-dark text-white shadow-sm'
-                      : 'text-slate-400 hover:text-slate-200'
+                      : 'text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
                   }`}
                 >
-                  <MaterialSymbol icon="videocam" className="text-sm mr-2" />
+                  <MaterialSymbol icon="videocam" className="text-lg" />
                   Screen Recording
                 </button>
               </div>
@@ -138,11 +138,11 @@ export function MainCapture() {
       </main>
 
       {/* Footer */}
-      <footer className="p-8 border-t border-slate-800/50 bg-background-dark/60 backdrop-blur-md">
+      <footer className="p-8 border-t border-slate-200 dark:border-slate-800/50 bg-white/70 dark:bg-background-dark/60 backdrop-blur-md">
         {isRecording ? (
           <div className="flex items-center justify-between gap-6">
             <div className="flex gap-4">
-              <button onClick={openRecordingsFolder} className="flex items-center gap-2 px-4 py-2 rounded-lg bg-slate-800/60 hover:bg-slate-800 text-slate-300 transition-all">
+              <button onClick={openRecordingsFolder} className="flex items-center gap-2 px-4 py-2 rounded-lg bg-slate-200 dark:bg-slate-800/60 hover:bg-slate-300 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 transition-all">
                 <MaterialSymbol icon="folder_open" className="text-lg" />
                 <span className="text-sm font-medium">Recordings</span>
               </button>
@@ -155,7 +155,7 @@ export function MainCapture() {
                 className={`flex items-center gap-3 px-8 h-14 rounded-xl font-bold text-lg transition-all disabled:opacity-60 ${
                   isPaused
                     ? 'bg-yellow-500 hover:bg-yellow-500/90 text-white shadow-lg shadow-yellow-500/20'
-                    : 'bg-slate-700 hover:bg-slate-600 text-slate-300'
+                    : 'bg-slate-700 hover:bg-slate-600 text-slate-600 dark:text-slate-300'
                 }`}
               >
                 {pending === 'pause' ? spinner : <MaterialSymbol icon={isPaused ? 'play_arrow' : 'pause'} className="text-2xl" />}
@@ -179,17 +179,26 @@ export function MainCapture() {
         ) : (
           <div className="flex items-center justify-between gap-6">
             <div className="flex gap-4">
-              <button onClick={openRecordingsFolder} className="flex items-center gap-2 px-4 py-2 rounded-lg bg-slate-800/60 hover:bg-slate-800 text-slate-300 transition-all">
+              <button onClick={openRecordingsFolder} className="flex items-center gap-2 px-4 py-2 rounded-lg bg-slate-200 dark:bg-slate-800/60 hover:bg-slate-300 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 transition-all">
                 <MaterialSymbol icon="folder_open" className="text-lg" />
                 <span className="text-sm font-medium">Recordings</span>
+              </button>
+              <button
+                onClick={pickVideoToEdit}
+                title="Trim, cut and export a recording"
+                className="flex items-center gap-2 px-4 py-2 rounded-lg bg-slate-200 dark:bg-slate-800/60 hover:bg-slate-300 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 transition-all"
+              >
+                <MaterialSymbol icon="movie_edit" className="text-lg" />
+                <span className="text-sm font-medium">Edit Video</span>
               </button>
               {activeTab === 'recording' && (
                 <div className="relative">
                   <select
                     value={countdownTimer}
-                    onChange={(e) => updateRecording('countdownTimer', e.target.value)}
+                    onChange={(e) => persistQuickSetting('recording', 'countdownTimer', e.target.value)
+                      .catch((err) => notifyError("Couldn't save the delay — it applies now but will reset on restart", err))}
                     title="Countdown before recording starts (also in Settings → General)"
-                    className="bg-slate-800/40 border border-slate-700/50 rounded-lg h-10 px-3 pr-8 text-sm appearance-none focus:ring-2 focus:ring-primary/50 outline-none transition-all text-slate-300 cursor-pointer"
+                    className="bg-white dark:bg-slate-800/40 border border-slate-300 dark:border-slate-700/50 rounded-lg h-10 px-3 pr-8 text-sm appearance-none focus:ring-2 focus:ring-primary/50 outline-none transition-all text-slate-600 dark:text-slate-300 cursor-pointer"
                   >
                     {countdownOptions.map((opt) => (
                       <option key={opt.value} value={opt.value}>{opt.label}</option>
@@ -215,9 +224,9 @@ export function MainCapture() {
 
             <div className="w-[120px] text-right" title={diskError || (disk ? `${formatBytes(disk.availableBytes)} free of ${formatBytes(disk.totalBytes)}` : '')}>
               <div className="text-xs text-slate-500 font-mono">AVAILABLE SPACE</div>
-              <div className={`text-sm font-bold ${lowDisk ? 'text-yellow-400' : diskError ? 'text-red-400' : 'text-slate-300'}`}>
+              <div className={`flex items-center justify-end gap-1 text-sm font-bold ${lowDisk ? 'text-yellow-400' : diskError ? 'text-red-400' : 'text-slate-600 dark:text-slate-300'}`}>
+                {lowDisk && <MaterialSymbol icon="warning" className="text-base" />}
                 {disk ? formatBytes(disk.availableBytes) : diskError ? 'Unknown' : '…'}
-                {lowDisk && <MaterialSymbol icon="warning" className="text-sm ml-1 align-middle" />}
               </div>
             </div>
           </div>
