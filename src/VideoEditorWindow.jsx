@@ -24,6 +24,25 @@ const QUALITIES = [
   { id: 'small', label: 'Small file' },
 ]
 
+const SPEEDS = [0.5, 1, 1.5, 2]
+const EXPORT_OPTS_KEY = 'videoEditor.exportOptions'
+
+// The last export format/quality is remembered per browser profile (a
+// convenience, so failures to read or write it are ignored)
+function loadExportOpts() {
+  const defaults = { format: 'mp4', quality: 'medium', removeAudio: false }
+  try {
+    const saved = JSON.parse(localStorage.getItem(EXPORT_OPTS_KEY) || '{}')
+    return {
+      ...defaults,
+      ...(FORMATS.some((f) => f.id === saved.format) && { format: saved.format }),
+      ...(QUALITIES.some((q) => q.id === saved.quality) && { quality: saved.quality }),
+    }
+  } catch {
+    return defaults
+  }
+}
+
 const baseName = (p) => p.split('/').pop()
 const dirName = (p) => p.substring(0, p.lastIndexOf('/'))
 const stem = (p) => baseName(p).replace(/\.[^.]+$/, '')
@@ -60,7 +79,9 @@ function VideoEditorWindow() {
   const [thumbs, setThumbs] = useState([])
   const [playbackError, setPlaybackError] = useState(null)
   const [stillFrame, setStillFrame] = useState(null)
-  const [exportOpts, setExportOpts] = useState({ format: 'mp4', quality: 'medium', removeAudio: false })
+  const [exportOpts, setExportOpts] = useState(loadExportOpts)
+  const [speed, setSpeed] = useState(1)
+  const [zoom, setZoom] = useState(1)
   const [exporting, setExporting] = useState(null) // { progress, output }
   const [result, setResult] = useState(null) // { type: 'success'|'error'|'info', message, detail?, hint?, path? }
   const [exportedSegments, setExportedSegments] = useState(null) // the edits last exported
@@ -80,11 +101,15 @@ function VideoEditorWindow() {
   }, [])
 
   // ── Loading ─────────────────────────────────────────────────────────────
+  const infoRef = useRef(null)
+  infoRef.current = info
+
   const load = useCallback((videoInfo) => {
     setInfo(videoInfo)
     setSegments(fullVideo(videoInfo.duration))
     setHistory({ past: [], future: [] })
     setSelection(null)
+    setZoom(1)
     setTime(0)
     setPlaying(false)
     setPlaybackError(videoInfo.previewUrl ? null : {
@@ -101,16 +126,38 @@ function VideoEditorWindow() {
       .catch((err) => say(`Timeline thumbnails unavailable: ${explainError(err).detail.split('\n')[0]}`, 'error'))
   }, [say])
 
-  useTauriEvent('video_editor_opened', load)
+  // Another video was opened (main window, toast, "Open result"): don't
+  // silently drop unexported edits or orphan a running export
+  const opened = async (next) => {
+    const current = infoRef.current
+    if (current && exporting) {
+      return say(`Finish or cancel the export before opening ${baseName(next.path)}`, 'error')
+    }
+    if (current && unexported) {
+      const open = await ask(`Your edits to ${baseName(current.path)} have not been exported and will be lost.`, {
+        title: `Open ${baseName(next.path)}?`, kind: 'warning', okLabel: 'Open', cancelLabel: 'Keep editing',
+      }).catch(() => false)
+      if (!open) return say(`Still editing ${baseName(current.path)}`)
+    }
+    load(next)
+  }
+  useTauriEvent('video_editor_opened', opened)
 
   // Pick up the current video if this window (re)loaded after it was opened
-  const infoRef = useRef(null)
-  infoRef.current = info
   useEffect(() => {
     invoke('video_editor_current')
       .then((current) => { if (current && !infoRef.current) load(current) })
       .catch(() => {})
   }, [load])
+
+  useEffect(() => {
+    try { localStorage.setItem(EXPORT_OPTS_KEY, JSON.stringify({ format: exportOpts.format, quality: exportOpts.quality })) } catch { /* not essential */ }
+  }, [exportOpts.format, exportOpts.quality])
+
+  // The <video> element is recreated per video, so re-apply the speed
+  useEffect(() => {
+    if (videoRef.current) videoRef.current.playbackRate = speed
+  }, [speed, info, playbackError])
 
   // Still-frame preview when the system can't play the video
   useEffect(() => {
@@ -227,6 +274,14 @@ function VideoEditorWindow() {
 
   const step = (seconds) => seek(snapToFrame(time + seconds, fps))
 
+  const maxZoom = Math.max(1, Math.min(64, duration / 2)) // at least ~2 s stays visible
+  const zoomBy = (factor) => setZoom((z) => clamp(z * factor, 1, maxZoom))
+  const changeSpeed = (dir) => {
+    const next = SPEEDS[clamp(SPEEDS.indexOf(speed) + dir, 0, SPEEDS.length - 1)]
+    setSpeed(next)
+    say(`Playback speed ${next}×`)
+  }
+
   const toggleMute = () => {
     if (!info?.hasAudio) return say('This video has no sound')
     setMuted((m) => !m)
@@ -337,6 +392,10 @@ function VideoEditorWindow() {
     if (k === 'Delete' || k === 'Backspace' || k === 'x') { handled(); return cutSelection() }
     if (k === 't') return trimToSelection()
     if (k === 'm') return toggleMute()
+    if (k === '=' || k === '+') return zoomBy(2)
+    if (k === '-') return zoomBy(0.5)
+    if (k === '0') return setZoom(1)
+    if (k === '>' || k === '<') return changeSpeed(k === '>' ? 1 : -1)
     if (k === 'Escape') {
       if (selection) return setSelection(null)
       return close()
@@ -441,6 +500,17 @@ function VideoEditorWindow() {
                 {formatTimecode(time)} <span className="text-slate-500">/ {formatTimecode(duration)}</span>
               </span>
               <div className="flex-1" />
+              <label className="relative flex items-center" title="Playback speed (< / >) — the export is not affected">
+                <select
+                  value={speed}
+                  onChange={(e) => setSpeed(Number(e.target.value))}
+                  disabled={!!playbackError}
+                  className="h-8 appearance-none rounded-lg bg-transparent hover:bg-white/10 pl-2.5 pr-6 text-xs text-slate-300 outline-none focus:ring-2 focus:ring-primary/50 disabled:opacity-40"
+                >
+                  {SPEEDS.map((v) => <option key={v} value={v}>{v}×</option>)}
+                </select>
+                <MaterialSymbol icon="expand_more" className="absolute right-1 pointer-events-none text-slate-500 text-sm" />
+              </label>
               <button
                 type="button"
                 onClick={() => setLoopSelection((l) => !l)}
@@ -459,6 +529,10 @@ function VideoEditorWindow() {
               segments={segments}
               selection={selection}
               thumbs={thumbs}
+              zoom={zoom}
+              maxZoom={maxZoom}
+              playing={playing}
+              onZoomChange={setZoom}
               onSeek={seek}
               onSelectionChange={setSelection}
             />
@@ -599,7 +673,9 @@ function VideoEditorWindow() {
                 <li><b>J / L</b> −/+ 5 s · <b>Home / End</b> start/end</li>
                 <li><b>I / O</b> set In/Out · <b>Del</b> cut · <b>T</b> trim</li>
                 <li><b>Ctrl+Z / Ctrl+Y</b> undo/redo · <b>Ctrl+E</b> export</li>
-                <li><b>M</b> mute · <b>Esc</b> clear selection / close</li>
+                <li><b>+ / −</b> zoom timeline · <b>0</b> fit · <b>Ctrl+wheel</b> zoom</li>
+                <li><b>&lt; / &gt;</b> playback speed · <b>M</b> mute</li>
+                <li><b>Esc</b> clear selection / close</li>
               </ul>
             </details>
           </aside>

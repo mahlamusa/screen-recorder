@@ -119,8 +119,20 @@ pub fn probe(path: &str) -> Result<VideoInfo> {
 
 /// One frame at `time` as a JPEG data URL (fast seek), scaled to `height`.
 pub fn frame(path: &str, time: f64, height: u32) -> Result<String> {
-    let out = Command::new("ffmpeg")
-        .args(["-hide_banner", "-loglevel", "error", "-ss", &format!("{:.3}", time.max(0.0)), "-i", path])
+    grab(path, time, height, false)
+}
+
+/// `keyframe_only` decodes just the keyframe at or before `time`: many
+/// times faster on recordings with long keyframe intervals, and close
+/// enough for a filmstrip.
+fn grab(path: &str, time: f64, height: u32, keyframe_only: bool) -> Result<String> {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-hide_banner", "-loglevel", "error"]);
+    if keyframe_only {
+        cmd.args(["-skip_frame", "nokey", "-noaccurate_seek"]);
+    }
+    let out = cmd
+        .args(["-ss", &format!("{:.3}", time.max(0.0)), "-i", path])
         .args(["-frames:v", "1", "-vf", &format!("scale=-2:{}", height), "-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "5", "-"])
         .stdin(Stdio::null())
         .output()
@@ -132,15 +144,31 @@ pub fn frame(path: &str, time: f64, height: u32) -> Result<String> {
 }
 
 /// `count` evenly spaced frames for the timeline filmstrip.
+/// Frames are extracted a few at a time in parallel. A frame that can't be
+/// read comes back as an empty string (a gap in the strip); it is an error
+/// only when none can be read.
 pub fn thumbnails(path: &str, duration: f64, count: usize, height: u32) -> Result<Vec<String>> {
     let count = count.clamp(1, 60);
-    (0..count)
-        .map(|i| {
-            // Sample the middle of each slot; stay clear of the very end
-            let t = ((i as f64 + 0.5) / count as f64 * duration).min((duration - 0.05).max(0.0));
-            frame(path, t, height)
-        })
-        .collect()
+    // Sample the middle of each slot; stay clear of the very end
+    let times: Vec<f64> = (0..count)
+        .map(|i| ((i as f64 + 0.5) / count as f64 * duration).min((duration - 0.05).max(0.0)))
+        .collect();
+    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 4);
+    let mut results: Vec<Result<String>> = Vec::with_capacity(count);
+    for chunk in times.chunks(workers) {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = chunk.iter().map(|&t| scope.spawn(move || {
+                // Keyframe-only finds nothing when the seek lands before
+                // the first keyframe's timestamp (short clips): decode normally
+                grab(path, t, height, true).or_else(|_| frame(path, t, height))
+            })).collect();
+            results.extend(handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err("frame extraction crashed".into()))));
+        });
+    }
+    if let Some(Err(e)) = results.first().filter(|_| results.iter().all(|r| r.is_err())) {
+        return Err(e.clone());
+    }
+    Ok(results.into_iter().map(|r| r.unwrap_or_default()).collect())
 }
 
 /// Validate and normalise the kept segments against the video length.
@@ -161,11 +189,19 @@ pub fn clean_segments(segments: &[Segment], duration: f64) -> Result<Vec<Segment
 pub fn export_args(job: &ExportJob, info: &VideoInfo, segments: &[Segment], output: &str) -> Result<Vec<String>> {
     let audio = info.has_audio && !job.remove_audio && job.format != "gif";
     let n = segments.len();
+    let mut args: Vec<String> = ["-y", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    // One input per kept part, opened with a seek, so ffmpeg decodes only
+    // what is kept (trimming a long recording no longer decodes all of it).
+    // Seeking an input that is re-encoded is frame-accurate.
     let mut filter = String::new();
     for (i, s) in segments.iter().enumerate() {
-        filter.push_str(&format!("[0:v]trim=start={:.3}:end={:.3},setpts=PTS-STARTPTS[v{}];", s.start, s.end, i));
+        args.extend(["-ss".into(), format!("{:.3}", s.start), "-t".into(), format!("{:.3}", s.end - s.start), "-i".into(), job.input.clone()]);
+        filter.push_str(&format!("[{}:v]setpts=PTS-STARTPTS[v{}];", i, i));
         if audio {
-            filter.push_str(&format!("[0:a]atrim=start={:.3}:end={:.3},asetpts=PTS-STARTPTS[a{}];", s.start, s.end, i));
+            filter.push_str(&format!("[{}:a]asetpts=PTS-STARTPTS[a{}];", i, i));
         }
     }
     for i in 0..n {
@@ -178,11 +214,6 @@ pub fn export_args(job: &ExportJob, info: &VideoInfo, segments: &[Segment], outp
     if audio {
         filter.push_str("[ac]");
     }
-
-    let mut args: Vec<String> = ["-y", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1", "-i", &job.input]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
 
     match job.format.as_str() {
         "gif" => {
@@ -348,6 +379,21 @@ mod tests {
         path.to_string_lossy().to_string()
     }
 
+    /// A tiny grayscale frame (accurate seek) for comparing pictures.
+    fn gray(path: &str, t: f64) -> Vec<u8> {
+        let out = Command::new("ffmpeg")
+            .args(["-loglevel", "error", "-i", path, "-ss", &t.to_string(), "-frames:v", "1"])
+            .args(["-vf", "scale=32:24", "-pix_fmt", "gray", "-f", "rawvideo", "-"])
+            .output()
+            .unwrap();
+        assert_eq!(out.stdout.len(), 32 * 24, "frame at {} of {}", t, path);
+        out.stdout
+    }
+
+    fn mean_abs_diff(a: &[u8], b: &[u8]) -> f64 {
+        a.iter().zip(b).map(|(x, y)| (*x as f64 - *y as f64).abs()).sum::<f64>() / a.len() as f64
+    }
+
     fn ffmpeg_available() -> bool {
         Command::new("ffmpeg").arg("-version").output().is_ok()
     }
@@ -394,6 +440,12 @@ mod tests {
             assert!((out.duration - 2.5).abs() < 0.25, "{}: duration {}", format, out.duration);
             assert_eq!(out.has_audio, format != "gif" && !remove_audio, "{} audio", format);
             assert!(!temp_output(&output).exists());
+            if format != "gif" {
+                // The join point shows the right picture: output 1.5 s = input 3.0 s
+                let diff = mean_abs_diff(&gray(&output, 1.6), &gray(&input, 3.1));
+                let wrong = mean_abs_diff(&gray(&output, 1.6), &gray(&input, 1.6));
+                assert!(diff < wrong / 3.0, "{}: join shows the wrong frame ({} vs {})", format, diff, wrong);
+            }
         }
 
         // Overwriting the input itself is safe: ffmpeg writes a temp file first

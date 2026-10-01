@@ -1,10 +1,11 @@
-// Serves the video open in the editor to the webview over loopback HTTP.
+// Serves the videos opened in the editor to the webview over loopback HTTP.
 //
 // WebKitGTK plays media through GStreamer, which can only fetch http(s),
 // file and blob URLs — not custom schemes such as Tauri's asset protocol —
-// so the editor's <video> element loads from here instead. Only the one
-// file the editor has open is served, only on 127.0.0.1, and only under an
-// unguessable per-run token. Range requests are supported so seeking works.
+// so the editor's <video> element loads from here instead. Only the last
+// few files opened in the editor are served (the editor may keep showing
+// one while asking whether to switch to the next), only on 127.0.0.1, and
+// only under an unguessable per-run token. Range requests are supported so seeking works.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -12,10 +13,14 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+/// Files that can be served, by the version number in their URL
+type Served = Arc<Mutex<Vec<(u64, PathBuf)>>>;
+const KEEP: usize = 4;
+
 pub struct MediaServer {
     port: u16,
     token: String,
-    file: Arc<Mutex<Option<PathBuf>>>,
+    files: Served,
 }
 
 impl MediaServer {
@@ -23,8 +28,8 @@ impl MediaServer {
         let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("Could not start the video preview server: {}", e))?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         let token = random_token()?;
-        let file: Arc<Mutex<Option<PathBuf>>> = Arc::default();
-        let (shared, prefix) = (file.clone(), format!("/{}/", token));
+        let files: Served = Arc::default();
+        let (shared, prefix) = (files.clone(), format!("/{}/", token));
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let (shared, prefix) = (shared.clone(), prefix.clone());
@@ -33,14 +38,17 @@ impl MediaServer {
                 });
             }
         });
-        Ok(Self { port, token, file })
+        Ok(Self { port, token, files })
     }
 
-    /// Serve `path` (replacing the previous file) and return its URL. The
-    /// `version` makes the URL change when the same file is reopened, so the
-    /// webview doesn't reuse stale cached data.
+    /// Serve `path` and return its URL. `version` (unique per call) makes
+    /// the URL change when the same file is reopened, so the webview doesn't
+    /// reuse stale cached data.
     pub fn serve(&self, path: &Path, version: u64) -> String {
-        *self.file.lock().unwrap() = Some(path.to_path_buf());
+        let mut files = self.files.lock().unwrap();
+        files.push((version, path.to_path_buf()));
+        let excess = files.len().saturating_sub(KEEP);
+        files.drain(..excess);
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         format!("http://127.0.0.1:{}/{}/{}/{}", self.port, self.token, version, percent_encode(&name))
     }
@@ -90,7 +98,7 @@ fn parse_range(value: &str, len: u64) -> Option<(u64, u64)> {
     (start <= end && end < len).then_some((start, end))
 }
 
-fn handle(stream: TcpStream, prefix: &str, file: &Mutex<Option<PathBuf>>) -> std::io::Result<()> {
+fn handle(stream: TcpStream, prefix: &str, files: &Mutex<Vec<(u64, PathBuf)>>) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut out = stream;
     let mut request_line = String::new();
@@ -116,9 +124,11 @@ fn handle(stream: TcpStream, prefix: &str, file: &Mutex<Option<PathBuf>>) -> std
     if method != "GET" && method != "HEAD" {
         return status(&mut out, "405 Method Not Allowed");
     }
-    let path = match file.lock().unwrap().clone() {
-        Some(p) if target.starts_with(prefix) => p,
-        _ => return status(&mut out, "404 Not Found"),
+    // /<token>/<version>/<name>
+    let version = target.strip_prefix(prefix).and_then(|rest| rest.split('/').next()).and_then(|v| v.parse::<u64>().ok());
+    let path = match version.and_then(|v| files.lock().unwrap().iter().find(|(n, _)| *n == v).map(|(_, p)| p.clone())) {
+        Some(p) => p,
+        None => return status(&mut out, "404 Not Found"),
     };
     let mut f = match File::open(&path) {
         Ok(f) => f,
@@ -199,6 +209,14 @@ mod tests {
 
         // Wrong token → nothing
         assert!(get("/nope/1/clip%20one.mp4", "").starts_with(b"HTTP/1.1 404"));
+
+        // Earlier files stay available for a while, then are dropped
+        for v in 2..=4 {
+            server.serve(&path, v);
+        }
+        assert!(get(&target, "").starts_with(b"HTTP/1.1 200"));
+        server.serve(&path, 5);
+        assert!(get(&target, "").starts_with(b"HTTP/1.1 404"));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

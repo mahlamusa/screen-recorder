@@ -1,13 +1,21 @@
-import { useRef } from 'react'
+import { useEffect, useLayoutEffect, useRef } from 'react'
 import { removedRanges, clamp, formatTimecode } from '../../utils/videoEdit'
+import { MaterialSymbol } from '../ui/MaterialSymbol'
 
 /**
  * Filmstrip timeline: thumbnails, removed parts (hatched), the In/Out
  * selection with draggable handles, and a draggable playhead.
  * Drag on the strip to scrub; Shift+drag to draw a selection.
+ * Zoomed in (`zoom` > 1) it scrolls sideways and keeps the playhead in view
+ * while playing; Ctrl+wheel zooms around the pointer.
  */
-export function Timeline({ duration, fps, time, segments, selection, thumbs, onSeek, onSelectionChange }) {
+export function Timeline({
+  duration, fps, time, segments, selection, thumbs, zoom = 1, maxZoom = 1, playing = false,
+  onZoomChange, onSeek, onSelectionChange,
+}) {
+  const scrollRef = useRef(null)
   const trackRef = useRef(null)
+  const anchorRef = useRef(null) // { t, x }: keep time t under pointer x after a zoom
   const dragRef = useRef(null) // { kind: 'scrub' | 'start' | 'end' | 'select', origin }
 
   const pct = (t) => `${(clamp(t, 0, duration) / duration) * 100}%`
@@ -45,13 +53,71 @@ export function Timeline({ duration, fps, time, segments, selection, thumbs, onS
     if (drag?.kind === 'select' && selection && selection.end - selection.start < 0.05) onSelectionChange(null)
   }
 
-  // Ruler: ~8 labelled ticks at a "nice" interval
-  const step = [0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600].find((s) => duration / s <= 8) || 1200
+  // Zoom around the pointer (Ctrl+wheel). A native listener, because
+  // React's wheel listener is passive and can't stop the page scrolling.
+  useEffect(() => {
+    const el = scrollRef.current
+    if (!el || !onZoomChange) return
+    const onWheel = (e) => {
+      if (!e.ctrlKey) return
+      e.preventDefault()
+      const rect = el.getBoundingClientRect()
+      const x = e.clientX - rect.left
+      anchorRef.current = { t: ((el.scrollLeft + x) / el.scrollWidth) * duration, x }
+      const next = Math.min(maxZoom, Math.max(1, zoom * (e.deltaY < 0 ? 1.25 : 0.8)))
+      if (next !== zoom) onZoomChange(next)
+    }
+    el.addEventListener('wheel', onWheel, { passive: false })
+    return () => el.removeEventListener('wheel', onWheel)
+  }, [zoom, maxZoom, duration, onZoomChange])
+
+  // After a zoom: keep the pointer's time in place, or else the playhead
+  useLayoutEffect(() => {
+    const el = scrollRef.current
+    if (!el) return
+    const anchor = anchorRef.current
+    anchorRef.current = null
+    if (anchor) el.scrollLeft = (anchor.t / duration) * el.scrollWidth - anchor.x
+    else el.scrollLeft = (time / duration) * el.scrollWidth - el.clientWidth / 2
+    // Only re-run when the zoom changes
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [zoom])
+
+  // While playing, page along so the playhead stays visible
+  useEffect(() => {
+    const el = scrollRef.current
+    if (!el || zoom <= 1 || dragRef.current) return
+    const x = (time / duration) * el.scrollWidth
+    if (x < el.scrollLeft || x > el.scrollLeft + el.clientWidth - 8) {
+      el.scrollLeft = playing ? x - 16 : x - el.clientWidth / 2
+    }
+  }, [time, zoom, duration, playing])
+
+  // Ruler: ~8 labelled ticks per visible width at a "nice" interval
+  const visible = duration / zoom
+  const step = [0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600].find((s) => visible / s <= 8) || 1200
   const ticks = []
-  for (let t = 0; t <= duration + 1e-6; t += step) ticks.push(t)
+  for (let i = 0; i * step <= duration + 1e-6; i++) ticks.push(i * step)
 
   return (
     <div className="select-none">
+      {onZoomChange && (
+        <div className="flex items-center justify-end gap-1 mb-0.5">
+          <ZoomButton icon="zoom_out" title="Zoom out (−)" onClick={() => onZoomChange(Math.max(1, zoom / 2))} disabled={zoom <= 1} />
+          <button
+            type="button"
+            onClick={() => onZoomChange(1)}
+            disabled={zoom <= 1}
+            title="Fit the whole video (0)"
+            className="h-5 min-w-10 px-1 rounded text-[10px] font-mono text-slate-400 hover:text-white hover:bg-white/10 disabled:hover:bg-transparent disabled:hover:text-slate-400"
+          >
+            {zoom <= 1 ? 'Fit' : `${zoom < 10 ? zoom.toFixed(1) : Math.round(zoom)}×`}
+          </button>
+          <ZoomButton icon="zoom_in" title="Zoom in (+) · Ctrl+wheel" onClick={() => onZoomChange(Math.min(maxZoom, zoom * 2))} disabled={zoom >= maxZoom} />
+        </div>
+      )}
+      <div ref={scrollRef} className={zoom > 1 ? 'overflow-x-auto pb-1' : 'overflow-hidden'}>
+      <div style={{ width: `${zoom * 100}%` }}>
       {/* Ruler */}
       <div className="relative h-5 text-[10px] font-mono text-slate-500">
         {ticks.map((t) => (
@@ -112,7 +178,23 @@ export function Timeline({ duration, fps, time, segments, selection, thumbs, onS
           <div className="absolute -top-0.5 -left-[5px] size-3 rotate-45 bg-white" />
         </div>
       </div>
+      </div>
+      </div>
     </div>
+  )
+}
+
+function ZoomButton({ icon, title, onClick, disabled }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={disabled}
+      title={title}
+      className="size-5 flex items-center justify-center rounded text-slate-400 hover:text-white hover:bg-white/10 disabled:opacity-30 disabled:hover:bg-transparent"
+    >
+      <MaterialSymbol icon={icon} className="text-sm" />
+    </button>
   )
 }
 
