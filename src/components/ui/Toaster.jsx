@@ -44,14 +44,19 @@ export function Toaster() {
                   <span>{t.hint}</span>
                 </p>
               )}
-              {t.action && (
-                <button
-                  onClick={() => { dismiss(t.id); t.action.run() }}
-                  className="mt-2 inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md text-xs font-semibold text-slate-100 bg-white/10 hover:bg-white/20"
-                >
-                  {t.action.icon && <MaterialSymbol icon={t.action.icon} className="text-sm" />}
-                  {t.action.label}
-                </button>
+              {t.actions?.length > 0 && (
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {t.actions.map((action) => (
+                    <button
+                      key={action.label}
+                      onClick={() => { if (!action.keepOpen) dismiss(t.id); action.run() }}
+                      className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md text-xs font-semibold text-slate-100 bg-white/10 hover:bg-white/20"
+                    >
+                      {action.icon && <MaterialSymbol icon={action.icon} className="text-sm" />}
+                      {action.label}
+                    </button>
+                  ))}
+                </div>
               )}
             </div>
             <button

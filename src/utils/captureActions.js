@@ -362,7 +362,7 @@ export async function finishRecording({ path, error, saved }) {
     }
   }
 
-  notifySuccess('Recording saved', finalPath, editVideoAction(finalPath))
+  notifySuccess('Recording saved', finalPath, recordingActions(finalPath))
   await revealFile(finalPath)
 }
 
@@ -429,7 +429,31 @@ export async function openRecordingsFolder() {
 
 // ── Video editor ───────────────────────────────────────────────────────────
 
-const editVideoAction = (path) => ({ label: 'Edit video', icon: 'movie_edit', run: () => openVideoEditor(path) })
+/** Buttons on the "Recording saved" message. */
+const recordingActions = (path) => [
+  { label: 'Play', icon: 'play_arrow', keepOpen: true, run: () => playFile(path) },
+  { label: 'Edit video', icon: 'movie_edit', run: () => openVideoEditor(path) },
+  { label: 'Copy path', icon: 'content_copy', keepOpen: true, run: () => copyPath(path) },
+]
+
+/** Open a recording in the desktop's default video player. */
+export async function playFile(path) {
+  try {
+    await invoke('open_file', { path })
+  } catch (err) {
+    notifyError(`Couldn't play ${path.split('/').pop()}`, err)
+  }
+}
+
+/** Put a file's path on the clipboard. */
+export async function copyPath(path) {
+  try {
+    await invoke('copy_text_to_clipboard', { text: path })
+    notifyInfo('Path copied to the clipboard', path)
+  } catch (err) {
+    notifyError("Couldn't copy the path", err)
+  }
+}
 
 const VIDEO_EXTENSIONS = ['mp4', 'webm', 'mkv', 'mov', 'avi', 'm4v']
 

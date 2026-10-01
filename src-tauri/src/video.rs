@@ -54,7 +54,7 @@ pub struct Segment {
     pub end: f64,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportJob {
     pub input: String,
@@ -66,6 +66,86 @@ pub struct ExportJob {
     pub quality: String,
     #[serde(default)]
     pub remove_audio: bool,
+    /// Text burned into the picture
+    #[serde(default)]
+    pub titles: Vec<Title>,
+    /// original | 1080 | 720 | 480 (height, never upscaled) | vertical (1080×1920)
+    #[serde(default = "original_size")]
+    pub size: String,
+}
+
+fn original_size() -> String {
+    "original".into()
+}
+
+/// A caption shown over the source time range `start`–`end` (the parts of
+/// it that survive the cuts).
+#[derive(Debug, Clone, Deserialize)]
+pub struct Title {
+    pub text: String,
+    pub start: f64,
+    pub end: f64,
+    /// top | center | bottom
+    #[serde(default)]
+    pub position: String,
+    /// small | medium | large
+    #[serde(default)]
+    pub size: String,
+}
+
+/// Where the source range `start`–`end` ends up in the exported video,
+/// given the kept segments (sorted): one output range per kept piece.
+pub fn output_ranges(segments: &[Segment], start: f64, end: f64) -> Vec<(f64, f64)> {
+    let mut offset = 0.0;
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    for s in segments {
+        let (a, b) = (start.max(s.start), end.min(s.end));
+        if b - a > 0.001 {
+            let range = (offset + a - s.start, offset + b - s.start);
+            // Pieces that touch across a cut become one range
+            match out.last_mut() {
+                Some(last) if (range.0 - last.1).abs() < 0.001 => last.1 = range.1,
+                _ => out.push(range),
+            }
+        }
+        offset += s.end - s.start;
+    }
+    out
+}
+
+/// Filters applied to the joined video before encoding: text overlays,
+/// then the output size. `text_files` holds each title's text (drawtext
+/// reads it from a file, so no character needs escaping).
+fn picture_filters(job: &ExportJob, info: &VideoInfo, segments: &[Segment], text_files: &[PathBuf]) -> Result<Vec<String>> {
+    let mut filters = Vec::new();
+    // Padding and line spacing take whole pixels, not expressions
+    let unit = |fraction: f64| ((info.height.max(1) as f64 * fraction).round() as u32).max(1);
+    for (title, file) in job.titles.iter().zip(text_files) {
+        let ranges = output_ranges(segments, title.start, title.end);
+        if title.text.trim().is_empty() || ranges.is_empty() {
+            continue;
+        }
+        let file = file.to_string_lossy();
+        if file.contains('\'') {
+            return Err(format!("The temporary text file path is unusable: {}", file));
+        }
+        let enable = ranges.iter().map(|(a, b)| format!("between(t,{:.3},{:.3})", a, b)).collect::<Vec<_>>().join("+");
+        let size = match title.size.as_str() { "small" => "0.045", "large" => "0.09", _ => "0.065" };
+        let y = match title.position.as_str() { "top" => "h*0.06", "center" => "(h-text_h)/2", _ => "h*0.94-text_h" };
+        filters.push(format!(
+            "drawtext=textfile='{}':expansion=none:fontcolor=white:fontsize=h*{}:x=(w-text_w)/2:y={}:box=1:boxcolor=black@0.55:boxborderw={}:line_spacing={}:enable='{}'",
+            file, size, y, unit(0.012), unit(0.01), enable
+        ));
+    }
+    match job.size.as_str() {
+        "original" | "" => {}
+        "1080" | "720" | "480" => filters.push(format!("scale=-2:'min({},ih)':flags=lanczos", job.size)),
+        "vertical" => filters.push(
+            "scale=1080:1920:force_original_aspect_ratio=decrease:flags=lanczos,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1".into(),
+        ),
+        other => return Err(format!("Unsupported output size: {}", other)),
+    }
+    Ok(filters)
 }
 
 /// The running export (at most one), so it can be cancelled.
@@ -255,7 +335,7 @@ pub fn clean_segments(segments: &[Segment], duration: f64) -> Result<Vec<Segment
 }
 
 /// ffmpeg arguments that export the kept segments joined together.
-pub fn export_args(job: &ExportJob, info: &VideoInfo, segments: &[Segment], output: &str) -> Result<Vec<String>> {
+pub fn export_args(job: &ExportJob, info: &VideoInfo, segments: &[Segment], text_files: &[PathBuf], output: &str) -> Result<Vec<String>> {
     let audio = info.has_audio && !job.remove_audio && job.format != "gif";
     let n = segments.len();
     let mut args: Vec<String> = ["-y", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1"]
@@ -305,10 +385,12 @@ pub fn export_args(job: &ExportJob, info: &VideoInfo, segments: &[Segment], outp
             filter.push_str(&format!("[a{}]", i));
         }
     }
-    filter.push_str(&format!("concat=n={}:v=1:a={}[vc]", n, audio as u8));
+    filter.push_str(&format!("concat=n={}:v=1:a={}[vj]", n, audio as u8));
     if audio {
         filter.push_str("[ac]");
     }
+    let picture = picture_filters(job, info, segments, text_files)?;
+    filter.push_str(&format!(";[vj]{}[vc]", if picture.is_empty() { "null".to_string() } else { picture.join(",") }));
 
     match job.format.as_str() {
         "gif" => {
@@ -360,6 +442,40 @@ pub fn export_args(job: &ExportJob, info: &VideoInfo, segments: &[Segment], outp
     Ok(args)
 }
 
+/// Each title's text in its own file for drawtext, removed when dropped.
+struct TitleFiles {
+    dir: Option<PathBuf>,
+    paths: Vec<PathBuf>,
+}
+
+impl TitleFiles {
+    fn write(titles: &[Title]) -> Result<Self> {
+        if titles.is_empty() {
+            return Ok(Self { dir: None, paths: Vec::new() });
+        }
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("linux-capture-titles-{}-{}", std::process::id(), n));
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Could not prepare the text overlays: {}", e))?;
+        // Created before writing, so a failure part-way still cleans up
+        let mut files = Self { dir: Some(dir.clone()), paths: Vec::new() };
+        for (i, title) in titles.iter().enumerate() {
+            let path = dir.join(format!("{}.txt", i));
+            std::fs::write(&path, title.text.trim()).map_err(|e| format!("Could not prepare the text overlays: {}", e))?;
+            files.paths.push(path);
+        }
+        Ok(files)
+    }
+}
+
+impl Drop for TitleFiles {
+    fn drop(&mut self) {
+        if let Some(dir) = &self.dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
 /// Where ffmpeg writes while exporting: a hidden file next to the target,
 /// renamed into place only on success (so the original is never clobbered
 /// by a failed or cancelled export, even when overwriting it).
@@ -392,7 +508,8 @@ pub fn run_export(
     }
     let tmp = temp_output(&job.output);
     // ffmpeg picks the muxer from the extension; ".exporting" has none
-    let mut args = export_args(job, &info, &segments, &tmp.to_string_lossy())?;
+    let texts = TitleFiles::write(&job.titles)?;
+    let mut args = export_args(job, &info, &segments, &texts.paths, &tmp.to_string_lossy())?;
     let muxer = match job.format.as_str() { "gif" => "gif", "webm" => "webm", _ => "mp4" };
     let out = args.pop().unwrap();
     args.extend(["-f".into(), muxer.into(), out]);
@@ -567,7 +684,7 @@ mod tests {
         let state = Mutex::new(ExportState::default());
         let export = |segments: Vec<Segment>, name: &str| {
             let output = dir.join(name).to_string_lossy().to_string();
-            let job = ExportJob { input: input.clone(), output: output.clone(), segments, format: "mp4".into(), quality: "small".into(), remove_audio: false };
+            let job = ExportJob { input: input.clone(), output: output.clone(), segments, format: "mp4".into(), quality: "small".into(), remove_audio: false, ..Default::default() };
             run_export(&job, &state, |_| {}).unwrap();
             output
         };
@@ -612,7 +729,7 @@ mod tests {
         assert!(status.success());
         for format in ["mp4", "webm"] {
             let output = dir.join(format!("pcm6-out.{}", format)).to_string_lossy().to_string();
-            let job = ExportJob { input: pcm.clone(), output: output.clone(), segments: vec![Segment { start: 0.5, end: 1.0 }, Segment { start: 3.0, end: 3.5 }], format: format.into(), quality: "small".into(), remove_audio: false };
+            let job = ExportJob { input: pcm.clone(), output: output.clone(), segments: vec![Segment { start: 0.5, end: 1.0 }, Segment { start: 3.0, end: 3.5 }], format: format.into(), quality: "small".into(), remove_audio: false, ..Default::default() };
             run_export(&job, &state, |_| {}).unwrap_or_else(|e| panic!("{}: {}", format, e));
             assert!(probe(&output).unwrap().has_audio);
         }
@@ -627,7 +744,7 @@ mod tests {
         assert!(status.success());
         assert!(probe(&late_video).unwrap().video_delay > 0.4);
         let output = dir.join("late-video-out.mp4").to_string_lossy().to_string();
-        let job = ExportJob { input: late_video.clone(), output: output.clone(), segments: vec![Segment { start: 0.0, end: 3.0 }], format: "mp4".into(), quality: "small".into(), remove_audio: false };
+        let job = ExportJob { input: late_video.clone(), output: output.clone(), segments: vec![Segment { start: 0.0, end: 3.0 }], format: "mp4".into(), quality: "small".into(), remove_audio: false, ..Default::default() };
         run_export(&job, &state, |_| {}).unwrap();
         let right = mean_abs_diff(&gray(&output, 1.6), &gray(&late_video, 1.6));
         let shifted = mean_abs_diff(&gray(&output, 1.6), &gray(&late_video, 2.1));
@@ -637,7 +754,7 @@ mod tests {
         // Cancelling before ffmpeg has started still cancels
         state.lock().unwrap().running = false;
         let output = dir.join("cancelled.mp4").to_string_lossy().to_string();
-        let job = ExportJob { input: input.clone(), output: output.clone(), segments: vec![Segment { start: 0.0, end: 6.0 }], format: "webm".into(), quality: "high".into(), remove_audio: false };
+        let job = ExportJob { input: input.clone(), output: output.clone(), segments: vec![Segment { start: 0.0, end: 6.0 }], format: "webm".into(), quality: "high".into(), remove_audio: false, ..Default::default() };
         std::thread::scope(|scope| {
             let run = scope.spawn(|| run_export(&job, &state, |_| {}));
             while !state.lock().unwrap().running && !run.is_finished() {
@@ -648,6 +765,72 @@ mod tests {
         });
         assert!(!Path::new(&output).exists() && !temp_output(&output).exists());
         assert!(!cancel(&state), "nothing left running");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn titles_follow_the_cuts() {
+        let segs = [Segment { start: 0.0, end: 2.0 }, Segment { start: 5.0, end: 8.0 }];
+        // Spans the cut: one continuous output range
+        assert_eq!(output_ranges(&segs, 1.0, 6.0), vec![(1.0, 3.0)]);
+        // Inside the second part: shifted by the 3 s that were removed
+        assert_eq!(output_ranges(&segs, 6.0, 7.0), vec![(3.0, 4.0)]);
+        // Entirely in the removed part: not shown at all
+        assert!(output_ranges(&segs, 2.5, 4.5).is_empty());
+        // Two separate pieces stay separate
+        let segs = [Segment { start: 0.0, end: 1.0 }, Segment { start: 2.0, end: 3.0 }, Segment { start: 4.0, end: 5.0 }];
+        assert_eq!(output_ranges(&segs, 0.5, 2.5), vec![(0.5, 1.5)]);
+        assert_eq!(output_ranges(&segs, 0.5, 4.5).len(), 1);
+    }
+
+    #[test]
+    fn burns_in_text_and_resizes() {
+        if !ffmpeg_available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("lc-video-titles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = make_test_video(&dir, true);
+        let state = Mutex::new(ExportState::default());
+        let export = |name: &str, format: &str, size: &str, titles: Vec<Title>| {
+            let output = dir.join(name).to_string_lossy().to_string();
+            let job = ExportJob {
+                input: input.clone(),
+                output: output.clone(),
+                segments: vec![Segment { start: 0.0, end: 2.0 }, Segment { start: 4.0, end: 6.0 }],
+                format: format.into(),
+                quality: "small".into(),
+                titles,
+                size: size.into(),
+                ..Default::default()
+            };
+            run_export(&job, &state, |_| {}).unwrap_or_else(|e| panic!("{}: {}", name, e));
+            output
+        };
+        // Characters that would break a filter if passed inline
+        let tricky = "It's 100% done: a\\b; [x], 'quoted'";
+        let title = |position: &str| Title { text: tricky.into(), start: 0.5, end: 1.5, position: position.into(), size: "large".into() };
+        let plain = export("plain.mp4", "mp4", "original", vec![]);
+        let titled = export("titled.mp4", "mp4", "original", vec![title("top")]);
+        // The text is in the picture while it is shown, and gone after
+        assert!(mean_abs_diff(&gray(&titled, 1.0), &gray(&plain, 1.0)) > 2.0, "no text burned in");
+        assert!(mean_abs_diff(&gray(&titled, 3.0), &gray(&plain, 3.0)) < 1.0, "text shown too long");
+        // Every format accepts the overlay; the text files are cleaned up
+        export("titled.gif", "gif", "original", vec![title("center")]);
+        export("titled.webm", "webm", "original", vec![title("bottom")]);
+        assert!(std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().all(|e| {
+            !e.file_name().to_string_lossy().starts_with(&format!("linux-capture-titles-{}-", std::process::id()))
+        }));
+
+        // Size presets keep the aspect ratio and never upscale; vertical pads to 9:16
+        let small = export("small.mp4", "mp4", "1080", vec![]);
+        let info = probe(&small).unwrap();
+        assert_eq!((info.width, info.height), (320, 240), "upscaled");
+        let vertical = probe(&export("vertical.mp4", "mp4", "vertical", vec![])).unwrap();
+        assert_eq!((vertical.width, vertical.height), (1080, 1920));
+        let bad = ExportJob { input: input.clone(), output: dir.join("x.mp4").to_string_lossy().to_string(), segments: vec![Segment { start: 0.0, end: 1.0 }], format: "mp4".into(), quality: "small".into(), size: "huge".into(), ..Default::default() };
+        assert!(run_export(&bad, &state, |_| {}).unwrap_err().contains("Unsupported output size"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -674,6 +857,7 @@ mod tests {
                 format: format.into(),
                 quality: "medium".into(),
                 remove_audio,
+                ..Default::default()
             };
             let mut last = 0.0;
             run_export(&job, &state, |p| last = p).unwrap_or_else(|e| panic!("{} export failed: {}", format, e));
@@ -698,6 +882,7 @@ mod tests {
             format: "mp4".into(),
             quality: "small".into(),
             remove_audio: false,
+            ..Default::default()
         };
         run_export(&job, &state, |_| {}).unwrap();
         assert!((probe(&input).unwrap().duration - 2.0).abs() < 0.25);

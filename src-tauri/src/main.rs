@@ -4,7 +4,7 @@ mod media_server;
 mod video;
 mod x11;
 
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -511,6 +511,51 @@ async fn copy_image_to_clipboard(path: String) -> Result<(), String> {
         Err("Failed to copy image to clipboard. Install xclip or wl-clipboard.".to_string())
     })
     .await
+}
+
+/// Copy text (e.g. a file path) to the clipboard with wl-copy or xclip.
+#[tauri::command]
+async fn copy_text_to_clipboard(text: String) -> Result<(), String> {
+    blocking(move || {
+        let pipe_to = |program: &str, args: &[&str]| -> bool {
+            let Ok(mut child) = Command::new(program)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            else {
+                return false;
+            };
+            let written = child.stdin.take().map(|mut stdin| stdin.write_all(text.as_bytes()).is_ok()).unwrap_or(false);
+            written && child.wait().map(|s| s.success()).unwrap_or(false)
+        };
+        if std::env::var("WAYLAND_DISPLAY").is_ok() && pipe_to("wl-copy", &[]) {
+            return Ok(());
+        }
+        if pipe_to("xclip", &["-selection", "clipboard"]) {
+            return Ok(());
+        }
+        Err("Failed to copy to the clipboard. Install xclip or wl-clipboard.".to_string())
+    })
+    .await
+}
+
+/// Open a file with the desktop's default application (e.g. a video player).
+#[tauri::command]
+fn open_file(path: String) -> Result<(), String> {
+    let file = expand_home(&path);
+    if !file.is_file() {
+        return Err(format!("The file was not found: {}", file.display()));
+    }
+    Command::new("xdg-open")
+        .arg(&file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Could not open the file with its default app (xdg-open): {}", e))?;
+    Ok(())
 }
 
 // ── File naming ──────────────────────────────────────────────────────────────
@@ -1942,6 +1987,8 @@ fn main() {
             show_countdown_window,
             open_folder,
             open_video_editor,
+            copy_text_to_clipboard,
+            open_file,
             video_editor_current,
             file_exists,
             set_video_editor_status,
