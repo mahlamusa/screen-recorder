@@ -10,7 +10,7 @@ import { MaterialSymbol } from '../ui/MaterialSymbol'
  * while playing; Ctrl+wheel zooms around the pointer.
  */
 export function Timeline({
-  duration, fps, time, segments, selection, thumbs, zoom = 1, maxZoom = 1, playing = false,
+  duration, fps, time, segments, selection, thumbs, titles = [], zoom = 1, maxZoom = 1, playing = false,
   onZoomChange, onSeek, onSelectionChange,
 }) {
   const scrollRef = useRef(null)
@@ -159,6 +159,16 @@ export function Timeline({
               backgroundImage: 'repeating-linear-gradient(135deg, rgba(248,113,113,0.35) 0 2px, transparent 2px 8px)',
             }}
             title={`Removed ${formatTimecode(g.start)} – ${formatTimecode(g.end)}`}
+          />
+        ))}
+
+        {/* Captions */}
+        {titles.map((t, i) => (
+          <div
+            key={t.id}
+            className="absolute h-1.5 rounded-full bg-violet-400/90 pointer-events-none"
+            style={{ left: pct(t.start), width: `calc(${pct(t.end)} - ${pct(t.start)})`, bottom: 2 + (i % 3) * 7 }}
+            title={t.text}
           />
         ))}
 

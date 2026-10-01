@@ -80,3 +80,58 @@ export function formatBytesShort(bytes) {
   const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1)
   return `${(bytes / 1024 ** i).toFixed(i ? 1 : 0)} ${units[i]}`
 }
+
+// ── Text overlays ─────────────────────────────────────────────────────────
+
+export const TITLE_POSITIONS = ['top', 'center', 'bottom']
+export const TITLE_SIZES = { small: 0.045, medium: 0.065, large: 0.09 } // × video height, as in the export
+
+let titleIds = 0
+
+/** A new caption over the selection, or the next 3 s from the playhead. */
+export function newTitle(selection, time, duration) {
+  const span = selection && selection.end - selection.start >= 0.05
+    ? selection
+    : { start: Math.min(time, Math.max(0, duration - 3)), end: Math.min(duration, Math.min(time, Math.max(0, duration - 3)) + 3) }
+  return { id: ++titleIds, text: 'Your text', start: span.start, end: span.end, position: 'bottom', size: 'medium' }
+}
+
+/** Captions shown at source time `t`. */
+export const titlesAt = (titles, t) => titles.filter((title) => t >= title.start && t < title.end && title.text.trim())
+
+/** Fit a w×h picture inside a box; returns the shown size. */
+export function fitInside(boxW, boxH, w, h) {
+  if (!boxW || !boxH || !w || !h) return { width: 0, height: 0 }
+  const scale = Math.min(boxW / w, boxH / h)
+  return { width: w * scale, height: h * scale }
+}
+
+/**
+ * Characters per caption line (drawtext never wraps, so captions are
+ * wrapped to 90% of the frame width). Kept in step with caption_max_chars
+ * in src-tauri/src/video.rs.
+ */
+export function captionMaxChars(frameW, frameH, size) {
+  const glyph = 0.55 * frameH * (TITLE_SIZES[size] || TITLE_SIZES.medium)
+  return Math.max(8, Math.floor((0.9 * frameW) / glyph))
+}
+
+/** Word-wrap like wrap_text in src-tauri/src/video.rs. */
+export function wrapCaption(text, max) {
+  const lines = []
+  for (const paragraph of text.trim().split('\n')) {
+    let line = ''
+    for (let word of paragraph.split(/\s+/).filter(Boolean)) {
+      while (word.length > max) {
+        if (line) { lines.push(line); line = '' }
+        lines.push(word.slice(0, max))
+        word = word.slice(max)
+      }
+      if (!word) continue
+      if (line && line.length + 1 + word.length > max) { lines.push(line); line = '' }
+      line = line ? `${line} ${word}` : word
+    }
+    lines.push(line)
+  }
+  return lines.join('\n')
+}

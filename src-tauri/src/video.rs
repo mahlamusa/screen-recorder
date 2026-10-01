@@ -54,7 +54,7 @@ pub struct Segment {
     pub end: f64,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportJob {
     pub input: String,
@@ -66,6 +66,172 @@ pub struct ExportJob {
     pub quality: String,
     #[serde(default)]
     pub remove_audio: bool,
+    /// Text burned into the picture
+    #[serde(default)]
+    pub titles: Vec<Title>,
+    /// original | 1080 | 720 | 480 (height, never upscaled) | vertical (1080×1920)
+    #[serde(default = "original_size")]
+    pub size: String,
+}
+
+fn original_size() -> String {
+    "original".into()
+}
+
+/// A caption shown over the source time range `start`–`end` (the parts of
+/// it that survive the cuts).
+#[derive(Debug, Clone, Deserialize)]
+pub struct Title {
+    pub text: String,
+    pub start: f64,
+    pub end: f64,
+    /// top | center | bottom
+    #[serde(default)]
+    pub position: String,
+    /// small | medium | large
+    #[serde(default)]
+    pub size: String,
+}
+
+/// Where the source range `start`–`end` ends up in the exported video,
+/// given the kept segments (sorted): one output range per kept piece.
+pub fn output_ranges(segments: &[Segment], start: f64, end: f64) -> Vec<(f64, f64)> {
+    let mut offset = 0.0;
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    for s in segments {
+        let (a, b) = (start.max(s.start), end.min(s.end));
+        if b - a > 0.001 {
+            let range = (offset + a - s.start, offset + b - s.start);
+            // Pieces that touch across a cut become one range
+            match out.last_mut() {
+                Some(last) if (range.0 - last.1).abs() < 0.001 => last.1 = range.1,
+                _ => out.push(range),
+            }
+        }
+        offset += s.end - s.start;
+    }
+    out
+}
+
+/// Caption font size as a fraction of the frame height (as in the preview).
+fn caption_scale(size: &str) -> f64 {
+    match size {
+        "small" => 0.045,
+        "large" => 0.09,
+        _ => 0.065,
+    }
+}
+
+/// How many characters fit on one caption line: drawtext never wraps, so
+/// captions are wrapped to 90% of the frame width (average glyph ≈ 0.55 em).
+/// Kept in step with captionMaxChars in src/utils/videoEdit.js.
+pub fn caption_max_chars(frame_w: u32, frame_h: u32, size: &str) -> usize {
+    let glyph = 0.55 * frame_h as f64 * caption_scale(size);
+    ((0.9 * frame_w as f64 / glyph).floor() as usize).max(8)
+}
+
+/// Word-wrap `text` to `max` characters per line, keeping the user's line
+/// breaks and splitting words that are longer than a line.
+/// Kept in step with wrapCaption in src/utils/videoEdit.js.
+pub fn wrap_text(text: &str, max: usize) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for paragraph in text.trim().lines() {
+        let mut line = String::new();
+        for word in paragraph.split_whitespace() {
+            let mut word: Vec<char> = word.chars().collect();
+            while word.len() > max {
+                if !line.is_empty() {
+                    lines.push(std::mem::take(&mut line));
+                }
+                lines.push(word.drain(..max).collect());
+            }
+            let word: String = word.into_iter().collect();
+            if word.is_empty() {
+                continue;
+            }
+            if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > max {
+                lines.push(std::mem::take(&mut line));
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(&word);
+        }
+        lines.push(line);
+    }
+    lines.join("\n")
+}
+
+/// The frame captions are drawn on: the source picture, or the 9:16 frame
+/// for vertical exports (captions sit on the frame, not the letterboxed video).
+fn caption_frame(job: &ExportJob, info: &VideoInfo) -> (u32, u32) {
+    if job.size == "vertical" { (1080, 1920) } else { (info.width.max(1), info.height.max(1)) }
+}
+
+/// Each caption's text as drawn: wrapped to fit the frame.
+fn caption_texts(job: &ExportJob, info: &VideoInfo) -> Vec<String> {
+    let (w, h) = caption_frame(job, info);
+    job.titles.iter().map(|t| wrap_text(&t.text, caption_max_chars(w, h, &t.size))).collect()
+}
+
+/// drawtext can centre each line of a multi-line caption from ffmpeg 6.1;
+/// older builds draw them left-aligned rather than fail.
+fn drawtext_can_center() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        Command::new("ffmpeg")
+            .args(["-hide_banner", "-h", "filter=drawtext"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains("text_align"))
+            .unwrap_or(false)
+    })
+}
+
+/// A path inside a quoted filter option: the filtergraph parser removes
+/// the quotes, then drawtext splits options at ':' and unescapes '\'.
+fn filter_path(path: &Path) -> Result<String> {
+    let path = path.to_string_lossy();
+    if path.contains('\'') {
+        return Err(format!("The temporary text file path is unusable: {}", path));
+    }
+    Ok(format!("'{}'", path.replace('\\', "\\\\").replace(':', "\\:")))
+}
+
+/// Filters applied to the joined video before encoding: the output size
+/// and the captions. `text_files` holds each caption's (wrapped) text:
+/// drawtext reads it from a file, so no character needs escaping.
+fn picture_filters(job: &ExportJob, info: &VideoInfo, segments: &[Segment], text_files: &[PathBuf]) -> Result<Vec<String>> {
+    let (_, frame_h) = caption_frame(job, info);
+    // Padding and line spacing take whole pixels, not expressions
+    let unit = |fraction: f64| ((frame_h as f64 * fraction).round() as u32).max(1);
+    let align = if drawtext_can_center() { ":text_align=C" } else { "" };
+    let mut captions = Vec::new();
+    for (title, file) in job.titles.iter().zip(text_files) {
+        let ranges = output_ranges(segments, title.start, title.end);
+        if title.text.trim().is_empty() || ranges.is_empty() {
+            continue;
+        }
+        let enable = ranges.iter().map(|(a, b)| format!("between(t,{:.3},{:.3})", a, b)).collect::<Vec<_>>().join("+");
+        let y = match title.position.as_str() { "top" => "h*0.06", "center" => "(h-text_h)/2", _ => "h*0.94-text_h" };
+        captions.push(format!(
+            "drawtext=textfile={}:expansion=none{}:fontcolor=white:fontsize=h*{}:x=(w-text_w)/2:y={}:box=1:boxcolor=black@0.55:boxborderw={}:line_spacing={}:enable='{}'",
+            filter_path(file)?, align, caption_scale(&title.size), y, unit(0.012), unit(0.01), enable
+        ));
+    }
+    let size = match job.size.as_str() {
+        "original" | "" => None,
+        "1080" | "720" | "480" => Some(format!("scale=-2:'min({},ih)':flags=lanczos", job.size)),
+        "vertical" => Some(
+            "scale=1080:1920:force_original_aspect_ratio=decrease:flags=lanczos,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1".into(),
+        ),
+        other => return Err(format!("Unsupported output size: {}", other)),
+    };
+    // Vertical: captions go on the 9:16 frame, so draw them after padding;
+    // otherwise draw them at full size, then scale
+    Ok(match (job.size.as_str(), size) {
+        ("vertical", Some(size)) => std::iter::once(size).chain(captions).collect(),
+        (_, size) => captions.into_iter().chain(size).collect(),
+    })
 }
 
 /// The running export (at most one), so it can be cancelled.
@@ -255,7 +421,7 @@ pub fn clean_segments(segments: &[Segment], duration: f64) -> Result<Vec<Segment
 }
 
 /// ffmpeg arguments that export the kept segments joined together.
-pub fn export_args(job: &ExportJob, info: &VideoInfo, segments: &[Segment], output: &str) -> Result<Vec<String>> {
+pub fn export_args(job: &ExportJob, info: &VideoInfo, segments: &[Segment], text_files: &[PathBuf], output: &str) -> Result<Vec<String>> {
     let audio = info.has_audio && !job.remove_audio && job.format != "gif";
     let n = segments.len();
     let mut args: Vec<String> = ["-y", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1"]
@@ -305,10 +471,12 @@ pub fn export_args(job: &ExportJob, info: &VideoInfo, segments: &[Segment], outp
             filter.push_str(&format!("[a{}]", i));
         }
     }
-    filter.push_str(&format!("concat=n={}:v=1:a={}[vc]", n, audio as u8));
+    filter.push_str(&format!("concat=n={}:v=1:a={}[vj]", n, audio as u8));
     if audio {
         filter.push_str("[ac]");
     }
+    let picture = picture_filters(job, info, segments, text_files)?;
+    filter.push_str(&format!(";[vj]{}[vc]", if picture.is_empty() { "null".to_string() } else { picture.join(",") }));
 
     match job.format.as_str() {
         "gif" => {
@@ -360,6 +528,43 @@ pub fn export_args(job: &ExportJob, info: &VideoInfo, segments: &[Segment], outp
     Ok(args)
 }
 
+/// Each title's text in its own file for drawtext, removed when dropped.
+struct TitleFiles {
+    dir: Option<PathBuf>,
+    paths: Vec<PathBuf>,
+}
+
+impl TitleFiles {
+    /// Write each text to its own file in a new private directory under
+    /// `base`. The name is random and the directory must not exist yet, so
+    /// another user can't plant it (or symlinks in it) beforehand.
+    fn write(base: &Path, texts: &[String]) -> Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        if texts.is_empty() {
+            return Ok(Self { dir: None, paths: Vec::new() });
+        }
+        let fail = |e: std::io::Error| format!("Could not prepare the text overlays: {}", e);
+        let dir = base.join(format!("linux-capture-titles-{}", crate::media_server::random_token().map_err(fail)?));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).map_err(fail)?;
+        // Owned before writing, so a failure part-way still cleans up
+        let mut files = Self { dir: Some(dir.clone()), paths: Vec::new() };
+        for (i, text) in texts.iter().enumerate() {
+            let path = dir.join(format!("{}.txt", i));
+            std::fs::write(&path, text).map_err(fail)?;
+            files.paths.push(path);
+        }
+        Ok(files)
+    }
+}
+
+impl Drop for TitleFiles {
+    fn drop(&mut self) {
+        if let Some(dir) = &self.dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
 /// Where ffmpeg writes while exporting: a hidden file next to the target,
 /// renamed into place only on success (so the original is never clobbered
 /// by a failed or cancelled export, even when overwriting it).
@@ -392,7 +597,8 @@ pub fn run_export(
     }
     let tmp = temp_output(&job.output);
     // ffmpeg picks the muxer from the extension; ".exporting" has none
-    let mut args = export_args(job, &info, &segments, &tmp.to_string_lossy())?;
+    let texts = TitleFiles::write(&std::env::temp_dir(), &caption_texts(job, &info))?;
+    let mut args = export_args(job, &info, &segments, &texts.paths, &tmp.to_string_lossy())?;
     let muxer = match job.format.as_str() { "gif" => "gif", "webm" => "webm", _ => "mp4" };
     let out = args.pop().unwrap();
     args.extend(["-f".into(), muxer.into(), out]);
@@ -567,7 +773,7 @@ mod tests {
         let state = Mutex::new(ExportState::default());
         let export = |segments: Vec<Segment>, name: &str| {
             let output = dir.join(name).to_string_lossy().to_string();
-            let job = ExportJob { input: input.clone(), output: output.clone(), segments, format: "mp4".into(), quality: "small".into(), remove_audio: false };
+            let job = ExportJob { input: input.clone(), output: output.clone(), segments, format: "mp4".into(), quality: "small".into(), remove_audio: false, ..Default::default() };
             run_export(&job, &state, |_| {}).unwrap();
             output
         };
@@ -612,7 +818,7 @@ mod tests {
         assert!(status.success());
         for format in ["mp4", "webm"] {
             let output = dir.join(format!("pcm6-out.{}", format)).to_string_lossy().to_string();
-            let job = ExportJob { input: pcm.clone(), output: output.clone(), segments: vec![Segment { start: 0.5, end: 1.0 }, Segment { start: 3.0, end: 3.5 }], format: format.into(), quality: "small".into(), remove_audio: false };
+            let job = ExportJob { input: pcm.clone(), output: output.clone(), segments: vec![Segment { start: 0.5, end: 1.0 }, Segment { start: 3.0, end: 3.5 }], format: format.into(), quality: "small".into(), remove_audio: false, ..Default::default() };
             run_export(&job, &state, |_| {}).unwrap_or_else(|e| panic!("{}: {}", format, e));
             assert!(probe(&output).unwrap().has_audio);
         }
@@ -627,7 +833,7 @@ mod tests {
         assert!(status.success());
         assert!(probe(&late_video).unwrap().video_delay > 0.4);
         let output = dir.join("late-video-out.mp4").to_string_lossy().to_string();
-        let job = ExportJob { input: late_video.clone(), output: output.clone(), segments: vec![Segment { start: 0.0, end: 3.0 }], format: "mp4".into(), quality: "small".into(), remove_audio: false };
+        let job = ExportJob { input: late_video.clone(), output: output.clone(), segments: vec![Segment { start: 0.0, end: 3.0 }], format: "mp4".into(), quality: "small".into(), remove_audio: false, ..Default::default() };
         run_export(&job, &state, |_| {}).unwrap();
         let right = mean_abs_diff(&gray(&output, 1.6), &gray(&late_video, 1.6));
         let shifted = mean_abs_diff(&gray(&output, 1.6), &gray(&late_video, 2.1));
@@ -637,7 +843,7 @@ mod tests {
         // Cancelling before ffmpeg has started still cancels
         state.lock().unwrap().running = false;
         let output = dir.join("cancelled.mp4").to_string_lossy().to_string();
-        let job = ExportJob { input: input.clone(), output: output.clone(), segments: vec![Segment { start: 0.0, end: 6.0 }], format: "webm".into(), quality: "high".into(), remove_audio: false };
+        let job = ExportJob { input: input.clone(), output: output.clone(), segments: vec![Segment { start: 0.0, end: 6.0 }], format: "webm".into(), quality: "high".into(), remove_audio: false, ..Default::default() };
         std::thread::scope(|scope| {
             let run = scope.spawn(|| run_export(&job, &state, |_| {}));
             while !state.lock().unwrap().running && !run.is_finished() {
@@ -648,6 +854,106 @@ mod tests {
         });
         assert!(!Path::new(&output).exists() && !temp_output(&output).exists());
         assert!(!cancel(&state), "nothing left running");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn captions_wrap_to_the_frame() {
+        assert_eq!(wrap_text("one two three four", 9), "one two\nthree\nfour");
+        assert_eq!(wrap_text("  keep\nmy   breaks ", 20), "keep\nmy breaks");
+        assert_eq!(wrap_text("abcdefghijkl x", 5), "abcde\nfghij\nkl x");
+        // A 1280×720 frame fits ~50 medium characters; a vertical frame fewer
+        assert_eq!(caption_max_chars(1280, 720, "medium"), 44);
+        assert!(caption_max_chars(1080, 1920, "medium") < 20);
+        assert_eq!(caption_max_chars(100, 1000, "large"), 8);
+    }
+
+    #[test]
+    fn caption_files_work_from_any_temp_folder() {
+        if !ffmpeg_available() {
+            return;
+        }
+        // ':' and '\' in the path must not break the filter
+        let base = std::env::temp_dir().join(format!("lc a:b\\c,d;e-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let files = TitleFiles::write(&base, &["Hello".to_string()]).unwrap();
+        let filter = format!("drawtext=textfile={}:expansion=none", filter_path(&files.paths[0]).unwrap());
+        let out = Command::new("ffmpeg")
+            .args(["-loglevel", "error", "-f", "lavfi", "-i", "color=black:s=160x90:d=0.1", "-vf", &filter, "-frames:v", "1", "-f", "null", "-"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        // The directory is private and removed with the files
+        use std::os::unix::fs::PermissionsExt;
+        let dir = files.dir.clone().unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        drop(files);
+        assert!(!dir.exists());
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn titles_follow_the_cuts() {
+        let segs = [Segment { start: 0.0, end: 2.0 }, Segment { start: 5.0, end: 8.0 }];
+        // Spans the cut: one continuous output range
+        assert_eq!(output_ranges(&segs, 1.0, 6.0), vec![(1.0, 3.0)]);
+        // Inside the second part: shifted by the 3 s that were removed
+        assert_eq!(output_ranges(&segs, 6.0, 7.0), vec![(3.0, 4.0)]);
+        // Entirely in the removed part: not shown at all
+        assert!(output_ranges(&segs, 2.5, 4.5).is_empty());
+        // Two separate pieces stay separate
+        let segs = [Segment { start: 0.0, end: 1.0 }, Segment { start: 2.0, end: 3.0 }, Segment { start: 4.0, end: 5.0 }];
+        assert_eq!(output_ranges(&segs, 0.5, 2.5), vec![(0.5, 1.5)]);
+        assert_eq!(output_ranges(&segs, 0.5, 4.5).len(), 1);
+    }
+
+    #[test]
+    fn burns_in_text_and_resizes() {
+        if !ffmpeg_available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("lc-video-titles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = make_test_video(&dir, true);
+        let state = Mutex::new(ExportState::default());
+        let export = |name: &str, format: &str, size: &str, titles: Vec<Title>| {
+            let output = dir.join(name).to_string_lossy().to_string();
+            let job = ExportJob {
+                input: input.clone(),
+                output: output.clone(),
+                segments: vec![Segment { start: 0.0, end: 2.0 }, Segment { start: 4.0, end: 6.0 }],
+                format: format.into(),
+                quality: "small".into(),
+                titles,
+                size: size.into(),
+                ..Default::default()
+            };
+            run_export(&job, &state, |_| {}).unwrap_or_else(|e| panic!("{}: {}", name, e));
+            output
+        };
+        // Characters that would break a filter if passed inline
+        let tricky = "It's 100% done: a\\b; [x], 'quoted'";
+        let title = |position: &str| Title { text: tricky.into(), start: 0.5, end: 1.5, position: position.into(), size: "large".into() };
+        let plain = export("plain.mp4", "mp4", "original", vec![]);
+        let titled = export("titled.mp4", "mp4", "original", vec![title("top")]);
+        // The text is in the picture while it is shown, and gone after
+        assert!(mean_abs_diff(&gray(&titled, 1.0), &gray(&plain, 1.0)) > 2.0, "no text burned in");
+        assert!(mean_abs_diff(&gray(&titled, 3.0), &gray(&plain, 3.0)) < 1.0, "text shown too long");
+        // Every format accepts the overlay; the text files are cleaned up
+        export("titled.gif", "gif", "original", vec![title("center")]);
+        export("titled.webm", "webm", "original", vec![title("bottom")]);
+        let leftovers = || std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("linux-capture-titles-")).count();
+        assert_eq!(leftovers(), 0, "caption text files left behind");
+
+        // Size presets keep the aspect ratio and never upscale; vertical pads to 9:16
+        let small = export("small.mp4", "mp4", "1080", vec![]);
+        let info = probe(&small).unwrap();
+        assert_eq!((info.width, info.height), (320, 240), "upscaled");
+        let vertical = probe(&export("vertical.mp4", "mp4", "vertical", vec![])).unwrap();
+        assert_eq!((vertical.width, vertical.height), (1080, 1920));
+        let bad = ExportJob { input: input.clone(), output: dir.join("x.mp4").to_string_lossy().to_string(), segments: vec![Segment { start: 0.0, end: 1.0 }], format: "mp4".into(), quality: "small".into(), size: "huge".into(), ..Default::default() };
+        assert!(run_export(&bad, &state, |_| {}).unwrap_err().contains("Unsupported output size"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -674,6 +980,7 @@ mod tests {
                 format: format.into(),
                 quality: "medium".into(),
                 remove_audio,
+                ..Default::default()
             };
             let mut last = 0.0;
             run_export(&job, &state, |p| last = p).unwrap_or_else(|e| panic!("{} export failed: {}", format, e));
@@ -698,6 +1005,7 @@ mod tests {
             format: "mp4".into(),
             quality: "small".into(),
             remove_audio: false,
+            ..Default::default()
         };
         run_export(&job, &state, |_| {}).unwrap();
         assert!((probe(&input).unwrap().duration - 2.0).abs() < 0.25);

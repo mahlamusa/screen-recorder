@@ -5,12 +5,13 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 import { MaterialSymbol } from './components/ui/MaterialSymbol'
 import { Toggle } from './components/ui/Toggle'
 import { Timeline } from './components/VideoEditor/Timeline'
+import { TitlePreview, TitlesPanel } from './components/VideoEditor/TextOverlays'
 import { useTauriEvent } from './hooks/useTauriEvent'
 import { hideWindow } from './utils/windows'
 import { explainError } from './utils/errors'
 import { notifyError, notifySuccess } from './utils/notify'
 import {
-  clamp, cutRange, formatBytesShort, formatTimecode, fullVideo, isUnedited, keptDuration, nextPlayable, snapToFrame, trimTo,
+  clamp, cutRange, fitInside, newTitle, formatBytesShort, formatTimecode, fullVideo, isUnedited, keptDuration, nextPlayable, snapToFrame, trimTo,
 } from './utils/videoEdit'
 
 const FORMATS = [
@@ -24,19 +25,27 @@ const QUALITIES = [
   { id: 'small', label: 'Small file' },
 ]
 
+const SIZES = [
+  { id: 'original', label: 'Original size' },
+  { id: '1080', label: '1080p (max)' },
+  { id: '720', label: '720p (max)' },
+  { id: '480', label: '480p (max)' },
+  { id: 'vertical', label: 'Vertical 9:16 — Shorts, Reels' },
+]
 const SPEEDS = [0.5, 1, 1.5, 2]
 const EXPORT_OPTS_KEY = 'videoEditor.exportOptions'
 
 // The last export format/quality is remembered per browser profile (a
 // convenience, so failures to read or write it are ignored)
 function loadExportOpts() {
-  const defaults = { format: 'mp4', quality: 'medium', removeAudio: false }
+  const defaults = { format: 'mp4', quality: 'medium', size: 'original', removeAudio: false }
   try {
     const saved = JSON.parse(localStorage.getItem(EXPORT_OPTS_KEY) || '{}')
     return {
       ...defaults,
       ...(FORMATS.some((f) => f.id === saved.format) && { format: saved.format }),
       ...(QUALITIES.some((q) => q.id === saved.quality) && { quality: saved.quality }),
+      ...(SIZES.some((z) => z.id === saved.size) && { size: saved.size }),
     }
   } catch {
     return defaults
@@ -85,14 +94,18 @@ function VideoEditorWindow() {
   const [zoom, setZoom] = useState(1)
   const [exporting, setExporting] = useState(null) // { progress, output }
   const [result, setResult] = useState(null) // { type: 'success'|'error'|'info', message, detail?, hint?, path? }
-  const [exportedSegments, setExportedSegments] = useState(null) // the edits last exported
+  const [titles, setTitles] = useState([])
+  const [focusTitle, setFocusTitle] = useState(null) // caption whose text box gets focus
+  const [exportedEdits, setExportedEdits] = useState(null) // the edits last exported
   const [flash, setFlash] = useState(null) // short inline feedback for edit actions
   const flashTimer = useRef(null)
 
   const duration = info?.duration || 0
   const fps = info?.fps || 30
   const edited = info && !isUnedited(segments, duration)
-  const unexported = edited && exportedSegments !== segments
+  // Empty captions are not exported, so they are not edits to lose
+  const hasEdits = !!info && (edited || titles.some((t) => t.text.trim()))
+  const unexported = hasEdits && exportedEdits !== JSON.stringify({ segments, titles })
   const kept = keptDuration(segments)
 
   const say = useCallback((message, tone = 'info') => {
@@ -104,6 +117,22 @@ function VideoEditorWindow() {
   // ── Loading ─────────────────────────────────────────────────────────────
   const infoRef = useRef(null)
   infoRef.current = info
+  // Size of the preview area, to draw captions over the shown picture
+  const previewRef = useRef(null)
+  const [previewBox, setPreviewBox] = useState({ width: 0, height: 0 })
+  useEffect(() => {
+    const el = previewRef.current
+    if (!el) return
+    const observer = new ResizeObserver(([entry]) => setPreviewBox({ width: entry.contentRect.width, height: entry.contentRect.height }))
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [info])
+  // The frame being exported: the video itself, or the 9:16 vertical frame
+  // (the preview then shows the video inside that frame, like the export)
+  const vertical = exportOpts.size === 'vertical'
+  const frame = vertical ? { width: 1080, height: 1920 } : { width: info?.width || 16, height: info?.height || 9 }
+  const frameBox = fitInside(previewBox.width, previewBox.height, frame.width, frame.height)
+  const pictureFit = vertical ? { maxWidth: frameBox.width } : undefined
   const loadId = useRef(0) // ignore late results for a previously opened video
 
   const load = useCallback((videoInfo) => {
@@ -122,7 +151,8 @@ function VideoEditorWindow() {
     setStillFrame(null)
     setStillFailed(false)
     setResult(null)
-    setExportedSegments(null)
+    setExportedEdits(null)
+    setTitles([])
     setThumbs([])
     const id = ++loadId.current
     invoke('video_thumbnails', { path: videoInfo.path, duration: videoInfo.duration, count: 16 })
@@ -160,8 +190,8 @@ function VideoEditorWindow() {
   }, [unexported, exporting])
 
   useEffect(() => {
-    try { localStorage.setItem(EXPORT_OPTS_KEY, JSON.stringify({ format: exportOpts.format, quality: exportOpts.quality })) } catch { /* not essential */ }
-  }, [exportOpts.format, exportOpts.quality])
+    try { localStorage.setItem(EXPORT_OPTS_KEY, JSON.stringify({ format: exportOpts.format, quality: exportOpts.quality, size: exportOpts.size })) } catch { /* not essential */ }
+  }, [exportOpts.format, exportOpts.quality, exportOpts.size])
 
   // The <video> element is recreated per video, so re-apply the speed
   useEffect(() => {
@@ -297,6 +327,20 @@ function VideoEditorWindow() {
     say(`Playback speed ${next}×`)
   }
 
+  // ── Text overlays ───────────────────────────────────────────────────────
+  const addTitle = () => {
+    const title = newTitle(selection, time, duration)
+    setTitles((list) => [...list, title])
+    setFocusTitle(title.id)
+    if (!selection) setSelection({ start: title.start, end: title.end })
+    say(`Caption added ${formatTimecode(title.start)} – ${formatTimecode(title.end)} — type its text on the right`)
+  }
+  const updateTitle = (id, patch) => setTitles((list) => list.map((t) => (t.id === id ? { ...t, ...patch } : t)))
+  const removeTitle = (id) => {
+    setTitles((list) => list.filter((t) => t.id !== id))
+    say('Caption removed')
+  }
+
   const toggleMute = () => {
     if (!info?.hasAudio) return say('This video has no sound')
     setMuted((m) => !m)
@@ -345,12 +389,14 @@ function VideoEditorWindow() {
           input: info.path,
           output,
           segments,
+          titles: titles.map(({ text, start, end, position, size }) => ({ text, start, end, position, size })),
+          size: exportOpts.size,
           format: exportOpts.format,
           quality: exportOpts.quality,
           removeAudio: exportOpts.removeAudio,
         },
       })
-      setExportedSegments(segments)
+      setExportedEdits(JSON.stringify({ segments, titles }))
       setResult({ type: 'success', message: `Exported ${formatTimecode(kept)} to ${baseName(path)}`, path })
       notifySuccess('Video exported', path)
       if (path === info.path) {
@@ -399,6 +445,8 @@ function VideoEditorWindow() {
     }
     if (discarded) {
       // Forget the edits so they don't come back next time
+      setTitles([])
+      setExportedEdits(null)
       loadId.current++
       setInfo(null)
       setSegments([])
@@ -410,7 +458,9 @@ function VideoEditorWindow() {
   // ── Keyboard ────────────────────────────────────────────────────────────
   const keyRef = useRef(null)
   keyRef.current = (e) => {
-    if (e.target.tagName === 'SELECT' || e.target.tagName === 'INPUT') return
+    // Export works from anywhere; other keys belong to the focused field
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'e') { e.preventDefault(); return exportVideo() }
+    if (['SELECT', 'INPUT', 'TEXTAREA'].includes(e.target.tagName)) return
     const ctrl = e.ctrlKey || e.metaKey
     const k = e.key.length === 1 ? e.key.toLowerCase() : e.key
     const handled = () => e.preventDefault()
@@ -429,6 +479,7 @@ function VideoEditorWindow() {
     if (k === 'o') return setOut()
     if (k === 'Delete' || k === 'Backspace' || k === 'x') { handled(); return cutSelection() }
     if (k === 't') return trimToSelection()
+    if (k === 'a') { handled(); return addTitle() }
     if (k === 'm') return toggleMute()
     if (k === '=' || k === '+') return zoomBy(2)
     if (k === '-') return zoomBy(0.5)
@@ -479,10 +530,10 @@ function VideoEditorWindow() {
               <Banner tone="warning" icon="warning" message={playbackError.message} detail={playbackError.detail} hint={playbackError.hint} />
             )}
 
-            <div className="relative flex-1 min-h-0 rounded-xl bg-black flex items-center justify-center overflow-hidden" onDoubleClick={togglePlay}>
+            <div ref={previewRef} className="relative flex-1 min-h-0 rounded-xl bg-black flex items-center justify-center overflow-hidden" onDoubleClick={togglePlay}>
               {playbackError ? (
                 stillFrame
-                  ? <img src={stillFrame} alt="" className="max-w-full max-h-full object-contain" />
+                  ? <img src={stillFrame} alt="" className="max-w-full max-h-full object-contain" style={pictureFit} />
                   : stillFailed
                     ? (
                       <div className="flex flex-col items-center gap-2 text-slate-500 text-sm">
@@ -499,6 +550,7 @@ function VideoEditorWindow() {
                   muted={muted}
                   preload="auto"
                   className="max-w-full max-h-full"
+                  style={pictureFit}
                   onClick={togglePlay}
                   onPlay={() => setPlaying(true)}
                   onPause={() => setPlaying(false)}
@@ -507,6 +559,10 @@ function VideoEditorWindow() {
                   onError={(e) => setPlaybackError(playbackProblem(e.currentTarget, info))}
                 />
               )}
+              {vertical && (
+                <div className="absolute pointer-events-none ring-1 ring-white/30" style={{ width: frameBox.width, height: frameBox.height }} title="The 9:16 frame of a vertical export" />
+              )}
+              <TitlePreview titles={titles} time={time} {...frameBox} frameW={frame.width} frameH={frame.height} />
               {!playing && !playbackError && (
                 <button
                   type="button"
@@ -574,6 +630,7 @@ function VideoEditorWindow() {
               segments={segments}
               selection={selection}
               thumbs={thumbs}
+              titles={titles}
               zoom={zoom}
               maxZoom={maxZoom}
               playing={playing}
@@ -587,12 +644,14 @@ function VideoEditorWindow() {
               <ToolButton icon="first_page" label="Set In" kbd="I" onClick={setIn} />
               <ToolButton icon="last_page" label="Set Out" kbd="O" onClick={setOut} />
               <span className="w-px h-6 bg-white/10 mx-1" />
-              <ToolButton icon="content_cut" label="Cut selection" kbd="Del" onClick={cutSelection} disabled={!selection} />
-              <ToolButton icon="crop" label="Trim to selection" kbd="T" onClick={trimToSelection} disabled={!selection} />
+              <ToolButton icon="content_cut" label="Cut" kbd="Del" onClick={cutSelection} disabled={!selection} />
+              <ToolButton icon="crop" label="Trim" kbd="T" onClick={trimToSelection} disabled={!selection} />
               <span className="w-px h-6 bg-white/10 mx-1" />
               <ToolButton icon="undo" label="Undo" onClick={undo} disabled={history.past.length === 0} />
               <ToolButton icon="redo" label="Redo" onClick={redo} disabled={history.future.length === 0} />
               <ToolButton icon="restart_alt" label="Reset" onClick={resetEdits} disabled={!edited} />
+              <span className="w-px h-6 bg-white/10 mx-1" />
+              <ToolButton icon="title" label="Add text" kbd="A" onClick={addTitle} />
               <div className="flex-1" />
               <span className="text-xs text-slate-400">
                 {selection
@@ -620,6 +679,23 @@ function VideoEditorWindow() {
               <span className="text-slate-500">Codec</span><span className="uppercase">{info.videoCodec}{info.audioCodec ? ` / ${info.audioCodec}` : ''}</span>
               <span className="text-slate-500">Audio</span><span>{info.hasAudio ? 'Yes' : 'None'}</span>
               <span className="text-slate-500">File size</span><span>{formatBytesShort(info.sizeBytes)}</span>
+            </section>
+
+            <hr className="border-white/10" />
+
+            <section className="space-y-2">
+              <div className="flex items-center justify-between">
+                <h3 className="text-xs font-semibold uppercase tracking-widest text-slate-400">Text</h3>
+                <SmallButton icon="add" label="Add text" onClick={addTitle} />
+              </div>
+              <TitlesPanel
+                titles={titles}
+                selection={selection}
+                focusId={focusTitle}
+                onChange={updateTitle}
+                onRemove={removeTitle}
+                onSeek={seek}
+              />
             </section>
 
             <hr className="border-white/10" />
@@ -652,6 +728,27 @@ function VideoEditorWindow() {
                   </select>
                   <MaterialSymbol icon="expand_more" className="absolute right-2 top-2 pointer-events-none text-slate-400 text-base" />
                 </div>
+              </label>
+
+              <label className="flex flex-col gap-1 text-xs text-slate-400">
+                Size
+                <div className="relative">
+                  <select
+                    value={exportOpts.size}
+                    onChange={(e) => setExportOpts((o) => ({ ...o, size: e.target.value }))}
+                    className="w-full h-9 appearance-none rounded-lg bg-slate-800 border border-slate-700 pl-3 pr-8 text-sm text-slate-100 outline-none focus:ring-2 focus:ring-primary/50"
+                  >
+                    {SIZES.map((z) => <option key={z.id} value={z.id}>{z.label}</option>)}
+                  </select>
+                  <MaterialSymbol icon="expand_more" className="absolute right-2 top-2 pointer-events-none text-slate-400 text-base" />
+                </div>
+                <span className="text-[11px] text-slate-500">
+                  {exportOpts.size === 'vertical'
+                    ? '1080×1920, the video centred with black bars'
+                    : exportOpts.size === 'original'
+                      ? `${info.width}×${info.height}`
+                      : info.height > Number(exportOpts.size) ? `Scaled down to ${exportOpts.size}p, same shape` : 'Already this size or smaller — kept as is'}
+                </span>
               </label>
 
               <div className={`flex items-center justify-between text-xs ${!info.hasAudio || exportOpts.format === 'gif' ? 'opacity-50' : ''}`}>

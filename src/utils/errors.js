@@ -64,6 +64,11 @@ const RULES = [
     hint: 'The file may be damaged here. Move the playhead a little; exporting still works for the readable parts.',
   },
   {
+    test: /text overlays|drawtext|Cannot find a valid font|fontconfig/i,
+    cause: 'The text overlays could not be drawn',
+    hint: 'Install fonts ("sudo apt install fonts-dejavu-core") and an ffmpeg built with text support, or remove the captions and export again.',
+  },
+  {
     test: /export failed[\s\S]*(No space left|ENOSPC)/i,
     cause: 'The disk filled up during the export',
     hint: 'Free up space or export to a folder on another drive. The partial file was removed.',
@@ -165,8 +170,23 @@ const RULES = [
   },
   {
     test: /xclip|wl-copy|wl-clipboard|clipboard/i,
-    cause: 'The image could not be copied to the clipboard',
-    hint: 'Install a clipboard tool: "sudo apt install xclip" (X11) or "sudo apt install wl-clipboard" (Wayland). You can still Save the image.',
+    cause: 'Nothing could be copied to the clipboard',
+    hint: 'Install a clipboard tool: "sudo apt install xclip" (X11) or "sudo apt install wl-clipboard" (Wayland). Saving still works.',
+  },
+  {
+    test: /with its default app/i,
+    cause: 'No app could be started to open this file',
+    hint: 'Install a video player (for example "sudo apt install mpv" or "sudo apt install vlc") and xdg-utils, then try again.',
+  },
+  {
+    test: /The file was not found/i,
+    cause: 'The file no longer exists',
+    hint: 'It may have been moved, renamed or deleted. Click "Recordings" to look in the save folder.',
+  },
+  {
+    test: /Unsupported output size/i,
+    cause: 'That export size is not supported',
+    hint: 'Choose Original, 1080p, 720p, 480p or Vertical in the export options.',
   },
   {
     test: /xdg-open|file manager/i,
