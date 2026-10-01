@@ -33,10 +33,12 @@ pub struct VideoInfo {
     pub audio_format: Option<(u32, String)>,
 }
 
-/// A stream's duration: the `duration` field, or the `DURATION` tag that
-/// Matroska/WebM use instead ("00:00:03.500000000").
-fn stream_duration(stream: &serde_json::Value) -> Option<f64> {
-    stream["duration"].as_str().and_then(|v| v.parse().ok()).or_else(|| {
+/// Where a stream ends: its start plus the `duration` field, or else the
+/// `DURATION` tag Matroska/WebM use instead ("00:00:03.500000000"), which
+/// already is the end time (it includes the start offset).
+fn stream_end(stream: &serde_json::Value) -> Option<f64> {
+    let duration = stream["duration"].as_str().and_then(|v| v.parse::<f64>().ok());
+    duration.map(|d| start_of(stream) + d).or_else(|| {
         let tag = stream["tags"]["DURATION"].as_str()?;
         let mut parts = tag.split(':').rev();
         let secs: f64 = parts.next()?.parse().ok()?;
@@ -157,11 +159,16 @@ pub fn probe(path: &str) -> Result<VideoInfo> {
         video_codec: video["codec_name"].as_str().unwrap_or("?").to_string(),
         audio_codec: audio.and_then(|a| a["codec_name"].as_str()).map(String::from),
         size_bytes: json["format"]["size"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0),
-        audio_end: audio.and_then(|a| stream_duration(a).map(|d| start_of(a) + d)),
+        audio_end: audio.and_then(stream_end),
         video_delay: (start_of(video) - start_of(&json["format"])).max(0.0),
         audio_format: audio.map(|a| {
             let rate = a["sample_rate"].as_str().and_then(|v| v.parse().ok()).unwrap_or(48000);
-            let layout = a["channel_layout"].as_str().filter(|l| !l.is_empty()).unwrap_or("stereo").to_string();
+            // ffprobe says "unknown" for e.g. multichannel PCM; anullsrc
+            // needs a real layout, and a channel count works
+            let layout = match a["channel_layout"].as_str() {
+                Some(l) if !l.is_empty() && l != "unknown" => l.to_string(),
+                _ => a["channels"].as_u64().map(|c| format!("{}c", c)).unwrap_or_else(|| "stereo".into()),
+            };
             (rate, layout)
         }),
     })
@@ -172,7 +179,16 @@ pub fn frame(path: &str, time: f64, height: u32) -> Result<String> {
     // At (or within the last frame of) the end there is nothing to decode:
     // show the last frame instead
     grab(path, time, height, false)
-        .or_else(|e| if time > 0.0 { grab(path, (time - 0.25).max(0.0), height, false).map_err(|_| e) } else { Err(e) })
+        .or_else(|e| {
+            // Usually the last frame is just before; when the video stops
+            // well before the file ends (longer audio, very low frame
+            // rate) look further back
+            [0.25, 1.0]
+                .iter()
+                .filter(|_| time > 0.0)
+                .find_map(|back| grab(path, (time - back).max(0.0), height, false).ok())
+                .ok_or(e)
+        })
 }
 
 /// `keyframe_only` decodes just the keyframe at or before `time`: many
@@ -310,9 +326,13 @@ pub fn export_args(job: &ExportJob, info: &VideoInfo, segments: &[Segment], outp
         "webm" => {
             let crf = match job.quality.as_str() { "high" => "28", "small" => "42", _ => "35" };
             filter.push_str(";[vc]format=yuv420p[vo]");
+            if audio {
+                // libopus rejects many surround layouts (e.g. 5.1(side))
+                filter.push_str(";[ac]aformat=channel_layouts=mono|stereo[ao]");
+            }
             args.extend(["-filter_complex".into(), filter, "-map".into(), "[vo]".into()]);
             if audio {
-                args.extend(["-map".into(), "[ac]".into(), "-c:a".into(), "libopus".into(), "-b:a".into(), "128k".into()]);
+                args.extend(["-map".into(), "[ao]".into(), "-c:a".into(), "libopus".into(), "-b:a".into(), "128k".into()]);
             }
             args.extend(
                 ["-c:v", "libvpx-vp9", "-crf", crf, "-b:v", "0", "-deadline", "good", "-cpu-used", "5", "-row-mt", "1"]
@@ -567,6 +587,35 @@ mod tests {
         assert!(Command::new("ffmpeg").args(["-y", "-loglevel", "error", "-i", &input, "-c", "copy", &mkv]).status().unwrap().success());
         let end = probe(&mkv).unwrap().audio_end.expect("audio end from the DURATION tag");
         assert!((end - 3.5).abs() < 0.1, "mkv audio end {}", end);
+
+        // In Matroska the DURATION tag is the end time: with audio that
+        // starts late it must not be counted twice
+        let offset_mkv = dir.join("offset.mkv").to_string_lossy().to_string();
+        let status = Command::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=6"])
+            .args(["-f", "lavfi", "-itsoffset", "0.5", "-i", "sine=frequency=440:duration=3"])
+            .args(["-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", &offset_mkv])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let end = probe(&offset_mkv).unwrap().audio_end.unwrap();
+        assert!((end - 3.5).abs() < 0.1, "offset mkv audio end {}", end);
+
+        // Multichannel PCM (layout "unknown"): a silence part still exports, to MP4 and WebM
+        let pcm = dir.join("pcm6.mkv").to_string_lossy().to_string();
+        let status = Command::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=4"])
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-filter_complex", "[1:a]pan=6c|c0=c0|c1=c0|c2=c0|c3=c0|c4=c0|c5=c0[a]"])
+            .args(["-map", "0:v", "-map", "[a]", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", &pcm])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        for format in ["mp4", "webm"] {
+            let output = dir.join(format!("pcm6-out.{}", format)).to_string_lossy().to_string();
+            let job = ExportJob { input: pcm.clone(), output: output.clone(), segments: vec![Segment { start: 0.5, end: 1.0 }, Segment { start: 3.0, end: 3.5 }], format: format.into(), quality: "small".into(), remove_audio: false };
+            run_export(&job, &state, |_| {}).unwrap_or_else(|e| panic!("{}: {}", format, e));
+            assert!(probe(&output).unwrap().has_audio);
+        }
 
         // A video that starts late stays in step: output 1.6 s shows input 1.6 s
         let late_video = dir.join("late-video.mp4").to_string_lossy().to_string();
