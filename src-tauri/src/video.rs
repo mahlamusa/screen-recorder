@@ -25,6 +25,25 @@ pub struct VideoInfo {
     /// Where the audio stream ends (it can stop before the video)
     #[serde(skip)]
     pub audio_end: Option<f64>,
+    /// How late the video starts relative to the file (and the audio)
+    #[serde(skip)]
+    pub video_delay: f64,
+    /// Sample rate and channel layout, so silence matches the real audio
+    #[serde(skip)]
+    pub audio_format: Option<(u32, String)>,
+}
+
+/// A stream's duration: the `duration` field, or the `DURATION` tag that
+/// Matroska/WebM use instead ("00:00:03.500000000").
+fn stream_duration(stream: &serde_json::Value) -> Option<f64> {
+    stream["duration"].as_str().and_then(|v| v.parse().ok()).or_else(|| {
+        let tag = stream["tags"]["DURATION"].as_str()?;
+        let mut parts = tag.split(':').rev();
+        let secs: f64 = parts.next()?.parse().ok()?;
+        let mins: f64 = parts.next().unwrap_or("0").parse().ok()?;
+        let hours: f64 = parts.next().unwrap_or("0").parse().ok()?;
+        Some(hours * 3600.0 + mins * 60.0 + secs)
+    })
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq)]
@@ -90,6 +109,10 @@ fn parse_rate(r: &str) -> f64 {
     }
 }
 
+fn start_of(v: &serde_json::Value) -> f64 {
+    v["start_time"].as_str().and_then(|t| t.parse().ok()).unwrap_or(0.0)
+}
+
 /// Read duration, size, frame rate and streams with ffprobe.
 pub fn probe(path: &str) -> Result<VideoInfo> {
     if !Path::new(path).is_file() {
@@ -134,9 +157,12 @@ pub fn probe(path: &str) -> Result<VideoInfo> {
         video_codec: video["codec_name"].as_str().unwrap_or("?").to_string(),
         audio_codec: audio.and_then(|a| a["codec_name"].as_str()).map(String::from),
         size_bytes: json["format"]["size"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0),
-        audio_end: audio.and_then(|a| {
-            let start = a["start_time"].as_str().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
-            a["duration"].as_str().and_then(|v| v.parse::<f64>().ok()).map(|d| start + d)
+        audio_end: audio.and_then(|a| stream_duration(a).map(|d| start_of(a) + d)),
+        video_delay: (start_of(video) - start_of(&json["format"])).max(0.0),
+        audio_format: audio.map(|a| {
+            let rate = a["sample_rate"].as_str().and_then(|v| v.parse().ok()).unwrap_or(48000);
+            let layout = a["channel_layout"].as_str().filter(|l| !l.is_empty()).unwrap_or("stereo").to_string();
+            (rate, layout)
         }),
     })
 }
@@ -146,7 +172,7 @@ pub fn frame(path: &str, time: f64, height: u32) -> Result<String> {
     // At (or within the last frame of) the end there is nothing to decode:
     // show the last frame instead
     grab(path, time, height, false)
-        .or_else(|e| if time > 0.0 { grab(path, (time - 1.0).max(0.0), height, false) } else { Err(e) })
+        .or_else(|e| if time > 0.0 { grab(path, (time - 0.25).max(0.0), height, false).map_err(|_| e) } else { Err(e) })
 }
 
 /// `keyframe_only` decodes just the keyframe at or before `time`: many
@@ -232,13 +258,21 @@ pub fn export_args(job: &ExportJob, info: &VideoInfo, segments: &[Segment], outp
             args.extend(["-threads".into(), "1".into()]);
         }
         args.extend(["-ss".into(), format!("{:.3}", s.start), "-t".into(), len.clone(), "-i".into(), job.input.clone()]);
-        filter.push_str(&format!("[{}:v]setpts=PTS-STARTPTS[v{}];", input, i));
+        // Seeking keeps each stream's offset from the start of the file, so
+        // reset the video to 0 and pad back any delay it had (a video that
+        // starts late), keeping it in step with the audio
+        let delay = (info.video_delay - s.start).max(0.0);
+        let pad = if delay > 0.001 { format!(",tpad=start_duration={:.3}:start_mode=clone", delay) } else { String::new() };
+        filter.push_str(&format!("[{}:v]setpts=PTS-STARTPTS{},trim=duration={}[v{}];", input, pad, len, i));
         if audio {
             if info.audio_end.is_some_and(|end| s.start >= end - 0.05) {
                 // No sound left in this part (the audio stopped early): an
                 // empty audio input would drop the sound from the whole
                 // export, so use silence of the same length
-                args.extend(["-f".into(), "lavfi".into(), "-t".into(), len, "-i".into(), "anullsrc=r=48000:cl=stereo".into()]);
+                args.extend(["-f".into(), "lavfi".into(), "-t".into(), len, "-i".into(), {
+                    let (rate, layout) = info.audio_format.clone().unwrap_or((48000, "stereo".into()));
+                    format!("anullsrc=r={}:cl={}", rate, layout)
+                }]);
                 input += 1;
                 filter.push_str(&format!("[{}:a]anull[a{}];", input, i));
             } else {
@@ -527,6 +561,29 @@ mod tests {
         let info = probe(&out).unwrap();
         assert!(info.has_audio);
         assert!((info.audio_end.unwrap() - 2.0).abs() < 0.15, "audio ends at {:?}", info.audio_end);
+
+        // Matroska/WebM keep stream durations in tags: the audio end is still known
+        let mkv = dir.join("late.mkv").to_string_lossy().to_string();
+        assert!(Command::new("ffmpeg").args(["-y", "-loglevel", "error", "-i", &input, "-c", "copy", &mkv]).status().unwrap().success());
+        let end = probe(&mkv).unwrap().audio_end.expect("audio end from the DURATION tag");
+        assert!((end - 3.5).abs() < 0.1, "mkv audio end {}", end);
+
+        // A video that starts late stays in step: output 1.6 s shows input 1.6 s
+        let late_video = dir.join("late-video.mp4").to_string_lossy().to_string();
+        let status = Command::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-itsoffset", "0.5", "-i", &input, "-i", &input])
+            .args(["-map", "0:v", "-map", "1:a", "-c", "copy", &late_video])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(probe(&late_video).unwrap().video_delay > 0.4);
+        let output = dir.join("late-video-out.mp4").to_string_lossy().to_string();
+        let job = ExportJob { input: late_video.clone(), output: output.clone(), segments: vec![Segment { start: 0.0, end: 3.0 }], format: "mp4".into(), quality: "small".into(), remove_audio: false };
+        run_export(&job, &state, |_| {}).unwrap();
+        let right = mean_abs_diff(&gray(&output, 1.6), &gray(&late_video, 1.6));
+        let shifted = mean_abs_diff(&gray(&output, 1.6), &gray(&late_video, 2.1));
+        assert!(right < shifted / 3.0, "late video out of step ({} vs {})", right, shifted);
+        assert!((probe(&output).unwrap().duration - 3.0).abs() < 0.15);
 
         // Cancelling before ffmpeg has started still cancels
         state.lock().unwrap().running = false;

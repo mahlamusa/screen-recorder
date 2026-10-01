@@ -480,6 +480,9 @@ export async function requestQuit() {
   if (editor?.exporting) warnings.push('A video export is running. It will be cancelled and its partial file removed.')
   else if (editor?.unexported) warnings.push('The video editor has edits that have not been exported. They will be lost.')
   if (warnings.length > 0) {
+    // Hidden while recording: show it to ask, and hide it again on Cancel
+    // so it doesn't end up in the recording
+    const wasVisible = await getCurrentWindow().isVisible().catch(() => true)
     await restoreMainWindow()
     let confirmed
     try {
@@ -489,12 +492,15 @@ export async function requestQuit() {
     } catch {
       confirmed = window.confirm(`${warnings.join('\n\n')}\n\nQuit anyway?`)
     }
-    if (!confirmed) return
+    if (!confirmed) {
+      if (!wasVisible) await hideWindow('main').catch(() => {})
+      return
+    }
   }
   if (recording) await stopRecording()
   try {
-    await getCurrentWindow().close()
+    await invoke('quit_app')
   } catch (err) {
-    notifyError("Couldn't close the window", err, 'Use your window manager to close it (for example Alt+F4).')
+    notifyError("Couldn't quit", err, 'Try again. If the app stops responding, use the tray icon\'s Quit twice.')
   }
 }

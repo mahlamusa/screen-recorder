@@ -1619,6 +1619,48 @@ async fn open_video_editor(app: AppHandle, path: String) -> Result<video::VideoI
     Ok(info)
 }
 
+// ── Quitting ────────────────────────────────────────────────────────────────
+
+/// When the main window was last asked to confirm quitting and hasn't
+/// acknowledged yet.
+static QUIT_REQUESTED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Tray "Quit" or a window-manager close of the main window: ask the main
+/// window to confirm (it knows about recordings, unsaved settings and the
+/// editor's work). If its page doesn't respond, asking again within a few
+/// seconds quits anyway, so a hung page can't trap the user.
+fn request_quit(app: &AppHandle) {
+    let mut pending = QUIT_REQUESTED.lock().unwrap();
+    if pending.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
+        drop(pending);
+        quit_now(app);
+        return;
+    }
+    *pending = Some(Instant::now());
+    let _ = app.emit("quit_requested", ());
+}
+
+/// The main window got the request (and will ask the user itself).
+#[tauri::command]
+fn acknowledge_quit_request() {
+    *QUIT_REQUESTED.lock().unwrap() = None;
+}
+
+fn quit_now(app: &AppHandle) {
+    // Don't leave an orphaned ffmpeg or a partial export behind
+    shutdown_recording(app);
+    if let Some(state) = app.try_state::<Mutex<video::ExportState>>() {
+        video::shutdown(&state);
+    }
+    app.exit(0);
+}
+
+/// Quit after the user confirmed (or there was nothing to lose).
+#[tauri::command]
+fn quit_app(app: AppHandle) {
+    quit_now(&app);
+}
+
 /// Whether quitting would lose editor work (reported by the editor window)
 #[derive(Default, Clone, Copy, Serialize, Deserialize)]
 struct EditorStatus {
@@ -1776,11 +1818,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<Tray> {
         .menu(&menu)
         .tooltip("Linux Capture")
         .on_menu_event(|app, event| match event.id().as_ref() {
-            // The main window confirms first (recording, unsaved settings,
-            // editor edits) and then quits by closing itself
-            "quit" => {
-                let _ = app.emit("tray_action", "quit");
-            }
+            "quit" => request_quit(app),
             action => {
                 let _ = app.emit("tray_action", action);
             }
@@ -1862,13 +1900,14 @@ fn main() {
         // (overlays, editor, selector) would otherwise keep it running invisibly.
         .on_window_event(|window, event| {
             if window.label() == "main" {
-                if let tauri::WindowEvent::Destroyed = event {
-                    // Don't leave an orphaned ffmpeg behind
-                    shutdown_recording(window.app_handle());
-                    if let Some(state) = window.app_handle().try_state::<Mutex<video::ExportState>>() {
-                        video::shutdown(&state);
+                match event {
+                    // Alt+F4 / the window manager's close: confirm first
+                    tauri::WindowEvent::CloseRequested { api, .. } => {
+                        api.prevent_close();
+                        request_quit(window.app_handle());
                     }
-                    window.app_handle().exit(0);
+                    tauri::WindowEvent::Destroyed => quit_now(window.app_handle()),
+                    _ => {}
                 }
             }
         })
@@ -1907,6 +1946,8 @@ fn main() {
             file_exists,
             set_video_editor_status,
             video_editor_status,
+            acknowledge_quit_request,
+            quit_app,
             video_thumbnails,
             video_frame,
             export_video,

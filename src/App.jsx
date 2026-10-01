@@ -1,4 +1,5 @@
 import { useEffect } from 'react'
+import { invoke } from '@tauri-apps/api/core'
 import { useAppStore } from './store/appStore'
 import { TitleBar } from './components/ui/TitleBar'
 import { Toaster } from './components/ui/Toaster'
@@ -43,7 +44,12 @@ function App() {
   useTauriEvent('countdown_state', (payload) => setCountdownActive(!!payload?.active))
   useTauriEvent('countdown_finished', onCountdownFinished)
   // System tray menu items run the same actions as the global shortcuts
-  useTauriEvent('tray_action', (action) => (action === 'quit' ? requestQuit() : SHORTCUT_ACTIONS[action]?.()))
+  useTauriEvent('tray_action', (action) => SHORTCUT_ACTIONS[action]?.())
+  // Tray Quit or the window manager's close button
+  useTauriEvent('quit_requested', () => {
+    invoke('acknowledge_quit_request').catch(() => {})
+    requestQuit()
+  })
 
   useEffect(() => {
     if (theme === 'dark') {

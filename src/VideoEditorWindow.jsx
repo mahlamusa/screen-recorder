@@ -79,6 +79,7 @@ function VideoEditorWindow() {
   const [thumbs, setThumbs] = useState([])
   const [playbackError, setPlaybackError] = useState(null)
   const [stillFrame, setStillFrame] = useState(null)
+  const [stillFailed, setStillFailed] = useState(false)
   const [exportOpts, setExportOpts] = useState(loadExportOpts)
   const [speed, setSpeed] = useState(1)
   const [zoom, setZoom] = useState(1)
@@ -119,6 +120,7 @@ function VideoEditorWindow() {
       hint: `Restart the app to try again. ${STILL_FRAMES}`,
     })
     setStillFrame(null)
+    setStillFailed(false)
     setResult(null)
     setExportedSegments(null)
     setThumbs([])
@@ -172,9 +174,13 @@ function VideoEditorWindow() {
     let current = true
     const handle = setTimeout(() => {
       invoke('video_frame', { path: info.path, time, height: 540 })
-        .then((frame) => current && setStillFrame(frame))
+        .then((frame) => { if (current) { setStillFrame(frame); setStillFailed(false) } })
         // Keep showing the previous frame rather than an endless spinner
-        .catch((err) => current && say(`No preview at ${formatTimecode(time)}: ${explainError(err).detail.split('\n')[0]}`, 'error'))
+        .catch((err) => {
+          if (!current) return
+          setStillFailed(true)
+          say(`No preview at ${formatTimecode(time)}: ${explainError(err).detail.split('\n')[0]}`, 'error')
+        })
     }, 120)
     return () => { current = false; clearTimeout(handle) }
   }, [playbackError, info, time])
@@ -371,6 +377,7 @@ function VideoEditorWindow() {
 
   // ── Window ──────────────────────────────────────────────────────────────
   const close = async () => {
+    let discarded = false
     if (exporting) {
       const stop = await ask('An export is still running. Cancel it and close the editor?', {
         title: 'Export in progress', kind: 'warning', okLabel: 'Cancel export', cancelLabel: 'Keep exporting',
@@ -382,6 +389,7 @@ function VideoEditorWindow() {
         title: 'Close the editor?', kind: 'warning', okLabel: 'Discard edits', cancelLabel: 'Keep editing',
       }).catch(() => window.confirm('Discard your edits?'))
       if (!discard) return
+      discarded = true
     }
     videoRef.current?.pause()
     try {
@@ -389,8 +397,8 @@ function VideoEditorWindow() {
     } catch (err) {
       return say(`Could not close: ${explainError(err).detail}`, 'error')
     }
-    if (unexported) {
-      // Discarded: forget the edits so they don't come back next time
+    if (discarded) {
+      // Forget the edits so they don't come back next time
       loadId.current++
       setInfo(null)
       setSegments([])
@@ -475,7 +483,14 @@ function VideoEditorWindow() {
               {playbackError ? (
                 stillFrame
                   ? <img src={stillFrame} alt="" className="max-w-full max-h-full object-contain" />
-                  : <MaterialSymbol icon="progress_activity" className="text-4xl text-slate-500 animate-spin" />
+                  : stillFailed
+                    ? (
+                      <div className="flex flex-col items-center gap-2 text-slate-500 text-sm">
+                        <MaterialSymbol icon="image_not_supported" className="text-4xl" />
+                        No preview here — move the playhead to try another spot
+                      </div>
+                    )
+                    : <MaterialSymbol icon="progress_activity" className="text-4xl text-slate-500 animate-spin" />
               ) : (
                 <video
                   key={info.previewUrl}
