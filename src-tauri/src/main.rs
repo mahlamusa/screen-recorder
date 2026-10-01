@@ -1619,6 +1619,28 @@ async fn open_video_editor(app: AppHandle, path: String) -> Result<video::VideoI
     Ok(info)
 }
 
+/// Whether quitting would lose editor work (reported by the editor window)
+#[derive(Default, Clone, Copy, Serialize, Deserialize)]
+struct EditorStatus {
+    unexported: bool,
+    exporting: bool,
+}
+
+#[tauri::command]
+fn set_video_editor_status(state: State<'_, Mutex<EditorStatus>>, status: EditorStatus) {
+    *state.lock().unwrap() = status;
+}
+
+#[tauri::command]
+fn video_editor_status(state: State<'_, Mutex<EditorStatus>>) -> EditorStatus {
+    *state.lock().unwrap()
+}
+
+#[tauri::command]
+fn file_exists(path: String) -> bool {
+    expand_home(&path).exists()
+}
+
 #[tauri::command]
 fn video_editor_current(state: State<'_, EditorVideo>) -> Option<EditorVideoPayload> {
     state.0.lock().unwrap().clone()
@@ -1754,9 +1776,10 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<Tray> {
         .menu(&menu)
         .tooltip("Linux Capture")
         .on_menu_event(|app, event| match event.id().as_ref() {
+            // The main window confirms first (recording, unsaved settings,
+            // editor edits) and then quits by closing itself
             "quit" => {
-                shutdown_recording(app);
-                app.exit(0);
+                let _ = app.emit("tray_action", "quit");
             }
             action => {
                 let _ = app.emit("tray_action", action);
@@ -1821,6 +1844,7 @@ fn main() {
             app.manage(Mutex::new(RecordingState::default()));
             app.manage(Mutex::new(video::ExportState::default()));
             app.manage(EditorVideo::default());
+            app.manage(Mutex::new(EditorStatus::default()));
             app.manage(media_server::MediaServer::start());
             // The tray needs libayatana-appindicator at runtime; without it
             // the app still works (windows + shortcuts), just without a tray.
@@ -1842,7 +1866,7 @@ fn main() {
                     // Don't leave an orphaned ffmpeg behind
                     shutdown_recording(window.app_handle());
                     if let Some(state) = window.app_handle().try_state::<Mutex<video::ExportState>>() {
-                        video::cancel(&state);
+                        video::shutdown(&state);
                     }
                     window.app_handle().exit(0);
                 }
@@ -1880,6 +1904,9 @@ fn main() {
             open_folder,
             open_video_editor,
             video_editor_current,
+            file_exists,
+            set_video_editor_status,
+            video_editor_status,
             video_thumbnails,
             video_frame,
             export_video,

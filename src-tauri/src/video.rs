@@ -22,6 +22,9 @@ pub struct VideoInfo {
     pub video_codec: String,
     pub audio_codec: Option<String>,
     pub size_bytes: u64,
+    /// Where the audio stream ends (it can stop before the video)
+    #[serde(skip)]
+    pub audio_end: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq)]
@@ -47,8 +50,25 @@ pub struct ExportJob {
 /// The running export (at most one), so it can be cancelled.
 #[derive(Default)]
 pub struct ExportState {
-    pub child: Option<Child>,
-    pub cancelled: bool,
+    /// From the start of run_export until it returns
+    running: bool,
+    child: Option<Child>,
+    cancelled: bool,
+    /// The hidden file being written, removed on cancel/failure/shutdown
+    tmp: Option<PathBuf>,
+}
+
+/// Clears the running export when run_export returns, however it returns.
+struct RunningExport<'a>(&'a Mutex<ExportState>);
+
+impl Drop for RunningExport<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.0.lock() {
+            guard.running = false;
+            guard.child = None;
+            guard.tmp = None;
+        }
+    }
 }
 
 fn missing_tool(tool: &str, e: std::io::Error) -> String {
@@ -114,12 +134,19 @@ pub fn probe(path: &str) -> Result<VideoInfo> {
         video_codec: video["codec_name"].as_str().unwrap_or("?").to_string(),
         audio_codec: audio.and_then(|a| a["codec_name"].as_str()).map(String::from),
         size_bytes: json["format"]["size"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0),
+        audio_end: audio.and_then(|a| {
+            let start = a["start_time"].as_str().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+            a["duration"].as_str().and_then(|v| v.parse::<f64>().ok()).map(|d| start + d)
+        }),
     })
 }
 
 /// One frame at `time` as a JPEG data URL (fast seek), scaled to `height`.
 pub fn frame(path: &str, time: f64, height: u32) -> Result<String> {
+    // At (or within the last frame of) the end there is nothing to decode:
+    // show the last frame instead
     grab(path, time, height, false)
+        .or_else(|e| if time > 0.0 { grab(path, (time - 1.0).max(0.0), height, false) } else { Err(e) })
 }
 
 /// `keyframe_only` decodes just the keyframe at or before `time`: many
@@ -195,14 +222,32 @@ pub fn export_args(job: &ExportJob, info: &VideoInfo, segments: &[Segment], outp
         .collect();
     // One input per kept part, opened with a seek, so ffmpeg decodes only
     // what is kept (trimming a long recording no longer decodes all of it).
-    // Seeking an input that is re-encoded is frame-accurate.
+    // Seeking an input that is re-encoded is frame-accurate. With many
+    // parts, one decoder thread each keeps memory use bounded.
     let mut filter = String::new();
+    let mut input = 0;
     for (i, s) in segments.iter().enumerate() {
-        args.extend(["-ss".into(), format!("{:.3}", s.start), "-t".into(), format!("{:.3}", s.end - s.start), "-i".into(), job.input.clone()]);
-        filter.push_str(&format!("[{}:v]setpts=PTS-STARTPTS[v{}];", i, i));
-        if audio {
-            filter.push_str(&format!("[{}:a]asetpts=PTS-STARTPTS[a{}];", i, i));
+        let len = format!("{:.3}", s.end - s.start);
+        if n > 4 {
+            args.extend(["-threads".into(), "1".into()]);
         }
+        args.extend(["-ss".into(), format!("{:.3}", s.start), "-t".into(), len.clone(), "-i".into(), job.input.clone()]);
+        filter.push_str(&format!("[{}:v]setpts=PTS-STARTPTS[v{}];", input, i));
+        if audio {
+            if info.audio_end.is_some_and(|end| s.start >= end - 0.05) {
+                // No sound left in this part (the audio stopped early): an
+                // empty audio input would drop the sound from the whole
+                // export, so use silence of the same length
+                args.extend(["-f".into(), "lavfi".into(), "-t".into(), len, "-i".into(), "anullsrc=r=48000:cl=stereo".into()]);
+                input += 1;
+                filter.push_str(&format!("[{}:a]anull[a{}];", input, i));
+            } else {
+                // Keep the audio's offset from the video (recordings often
+                // start the sound a little late): pad the gap with silence
+                filter.push_str(&format!("[{}:a]aresample=async=1:first_pts=0[a{}];", input, i));
+            }
+        }
+        input += 1;
     }
     for i in 0..n {
         filter.push_str(&format!("[v{}]", i));
@@ -276,6 +321,15 @@ pub fn run_export(
     state: &Mutex<ExportState>,
     mut on_progress: impl FnMut(f64),
 ) -> Result<String> {
+    {
+        let mut guard = state.lock().map_err(|e| e.to_string())?;
+        if guard.running {
+            return Err("Another export is already running".into());
+        }
+        guard.running = true;
+        guard.cancelled = false;
+    }
+    let _running = RunningExport(state);
     let info = probe(&job.input)?;
     let segments = clean_segments(&job.segments, info.duration)?;
     let total: f64 = segments.iter().map(|s| s.end - s.start).sum();
@@ -306,12 +360,15 @@ pub fn run_export(
     });
     {
         let mut guard = state.lock().map_err(|e| e.to_string())?;
-        if guard.child.is_some() {
+        guard.tmp = Some(tmp.clone());
+        if guard.cancelled {
+            // Cancelled while it was starting
             let _ = child.kill();
-            return Err("Another export is already running".into());
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&tmp);
+            return Err("Export cancelled".into());
         }
         guard.child = Some(child);
-        guard.cancelled = false;
     }
 
     // -progress lines: out_time_us=12345678 … progress=continue|end
@@ -349,17 +406,31 @@ pub fn run_export(
     Ok(job.output.clone())
 }
 
-/// Stop the running export, if any. Returns whether one was running.
+/// Stop the running export, if any (also one that is still starting).
+/// Returns whether one was running.
 pub fn cancel(state: &Mutex<ExportState>) -> bool {
     let Ok(mut guard) = state.lock() else { return false };
-    let ExportState { child, cancelled } = &mut *guard;
-    match child.as_mut() {
-        Some(child) => {
-            *cancelled = true;
-            let _ = child.kill();
-            true
-        }
-        None => false,
+    if !guard.running {
+        return false;
+    }
+    guard.cancelled = true;
+    if let Some(child) = guard.child.as_mut() {
+        let _ = child.kill();
+    }
+    true
+}
+
+/// App is exiting: stop any export now and remove its partial file (the
+/// export thread may not get to run its own cleanup).
+pub fn shutdown(state: &Mutex<ExportState>) {
+    let Ok(mut guard) = state.lock() else { return };
+    guard.cancelled = true;
+    if let Some(mut child) = guard.child.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    if let Some(tmp) = guard.tmp.take() {
+        let _ = std::fs::remove_file(tmp);
     }
 }
 
@@ -407,6 +478,71 @@ mod tests {
         .unwrap();
         assert_eq!(segs, vec![Segment { start: 0.0, end: 1.0 }, Segment { start: 4.0, end: 6.0 }]);
         assert!(clean_segments(&[], 6.0).unwrap_err().contains("Nothing is left"));
+    }
+
+    /// Leading silence (seconds) in a file's audio
+    fn leading_silence(path: &str) -> f64 {
+        let out = Command::new("ffmpeg")
+            .args(["-i", path, "-af", "silencedetect=n=-40dB:d=0.1", "-f", "null", "-"])
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&out.stderr);
+        if !log.contains("silence_start: 0") {
+            return 0.0;
+        }
+        log.split("silence_end: ").nth(1).and_then(|r| r.split_whitespace().next()).and_then(|v| v.parse().ok()).unwrap_or(0.0)
+    }
+
+    #[test]
+    fn keeps_sound_in_sync_and_never_drops_it() {
+        if !ffmpeg_available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("lc-video-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 6 s of video; the sound starts 0.5 s late and stops at 3.5 s
+        let input = dir.join("late.mp4").to_string_lossy().to_string();
+        let status = Command::new("ffmpeg")
+            .args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=6"])
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=3", "-filter_complex", "[1:a]adelay=500|500[a]"])
+            .args(["-map", "0:v", "-map", "[a]", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", &input])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let state = Mutex::new(ExportState::default());
+        let export = |segments: Vec<Segment>, name: &str| {
+            let output = dir.join(name).to_string_lossy().to_string();
+            let job = ExportJob { input: input.clone(), output: output.clone(), segments, format: "mp4".into(), quality: "small".into(), remove_audio: false };
+            run_export(&job, &state, |_| {}).unwrap();
+            output
+        };
+
+        // Trimming only the end keeps the late start: the sound must not move earlier
+        let out = export(vec![Segment { start: 0.0, end: 3.0 }], "start.mp4");
+        assert!((leading_silence(&out) - 0.5).abs() < 0.1, "sound moved: {}", leading_silence(&out));
+
+        // A part with no sound left (after 3.5 s) still gets an audio track
+        let out = export(vec![Segment { start: 1.0, end: 2.0 }, Segment { start: 4.0, end: 5.0 }], "gap.mp4");
+        let info = probe(&out).unwrap();
+        assert!(info.has_audio);
+        assert!((info.audio_end.unwrap() - 2.0).abs() < 0.15, "audio ends at {:?}", info.audio_end);
+
+        // Cancelling before ffmpeg has started still cancels
+        state.lock().unwrap().running = false;
+        let output = dir.join("cancelled.mp4").to_string_lossy().to_string();
+        let job = ExportJob { input: input.clone(), output: output.clone(), segments: vec![Segment { start: 0.0, end: 6.0 }], format: "webm".into(), quality: "high".into(), remove_audio: false };
+        std::thread::scope(|scope| {
+            let run = scope.spawn(|| run_export(&job, &state, |_| {}));
+            while !state.lock().unwrap().running && !run.is_finished() {
+                std::thread::yield_now();
+            }
+            assert!(cancel(&state));
+            assert_eq!(run.join().unwrap().unwrap_err(), "Export cancelled");
+        });
+        assert!(!Path::new(&output).exists() && !temp_output(&output).exists());
+        assert!(!cancel(&state), "nothing left running");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -462,6 +598,8 @@ mod tests {
 
         assert_eq!(thumbnails(&input, 2.0, 4, 60).unwrap().len(), 4);
         assert!(frame(&input, 1.0, 60).unwrap().starts_with("data:image/jpeg;base64,/9j/"));
+        // At the very end there is no frame to decode: the last one is shown
+        assert!(frame(&input, 2.0, 60).is_ok());
         assert!(probe(&dir.join("missing.mp4").to_string_lossy()).unwrap_err().contains("not found"));
         let _ = std::fs::remove_dir_all(&dir);
     }

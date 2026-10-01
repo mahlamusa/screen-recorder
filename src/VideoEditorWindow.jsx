@@ -103,6 +103,7 @@ function VideoEditorWindow() {
   // ── Loading ─────────────────────────────────────────────────────────────
   const infoRef = useRef(null)
   infoRef.current = info
+  const loadId = useRef(0) // ignore late results for a previously opened video
 
   const load = useCallback((videoInfo) => {
     setInfo(videoInfo)
@@ -121,9 +122,10 @@ function VideoEditorWindow() {
     setResult(null)
     setExportedSegments(null)
     setThumbs([])
+    const id = ++loadId.current
     invoke('video_thumbnails', { path: videoInfo.path, duration: videoInfo.duration, count: 16 })
-      .then(setThumbs)
-      .catch((err) => say(`Timeline thumbnails unavailable: ${explainError(err).detail.split('\n')[0]}`, 'error'))
+      .then((t) => id === loadId.current && setThumbs(t))
+      .catch((err) => id === loadId.current && say(`Timeline thumbnails unavailable: ${explainError(err).detail.split('\n')[0]}`, 'error'))
   }, [say])
 
   // Another video was opened (main window, toast, "Open result"): don't
@@ -150,6 +152,11 @@ function VideoEditorWindow() {
       .catch(() => {})
   }, [load])
 
+  // Tell the backend, so quitting the app can warn about losing this work
+  useEffect(() => {
+    invoke('set_video_editor_status', { status: { unexported: !!unexported, exporting: !!exporting } }).catch(() => {})
+  }, [unexported, exporting])
+
   useEffect(() => {
     try { localStorage.setItem(EXPORT_OPTS_KEY, JSON.stringify({ format: exportOpts.format, quality: exportOpts.quality })) } catch { /* not essential */ }
   }, [exportOpts.format, exportOpts.quality])
@@ -162,12 +169,14 @@ function VideoEditorWindow() {
   // Still-frame preview when the system can't play the video
   useEffect(() => {
     if (!playbackError || !info) return
+    let current = true
     const handle = setTimeout(() => {
       invoke('video_frame', { path: info.path, time, height: 540 })
-        .then(setStillFrame)
-        .catch(() => setStillFrame(null))
+        .then((frame) => current && setStillFrame(frame))
+        // Keep showing the previous frame rather than an endless spinner
+        .catch((err) => current && say(`No preview at ${formatTimecode(time)}: ${explainError(err).detail.split('\n')[0]}`, 'error'))
     }, 120)
-    return () => clearTimeout(handle)
+    return () => { current = false; clearTimeout(handle) }
   }, [playbackError, info, time])
 
   // ── Edits (with undo) ───────────────────────────────────────────────────
@@ -304,7 +313,16 @@ function VideoEditorWindow() {
       return setResult({ type: 'error', message: "The save dialog couldn't be opened", detail: e.detail, hint: e.hint })
     }
     if (!output) return say('Export cancelled')
-    if (!output.toLowerCase().endsWith(`.${ext}`)) output = `${output}.${ext}`
+    if (!output.toLowerCase().endsWith(`.${ext}`)) {
+      // The save dialog only checked the name without the extension
+      output = `${output}.${ext}`
+      if (output !== info.path && await invoke('file_exists', { path: output }).catch(() => false)) {
+        const replace = await ask(`${baseName(output)} already exists. Replace it?`, {
+          title: 'Replace file?', kind: 'warning', okLabel: 'Replace', cancelLabel: 'Cancel',
+        }).catch(() => false)
+        if (!replace) return say('Export cancelled')
+      }
+    }
     if (output === info.path) {
       const replace = await ask('This replaces the original video with the edited version. This cannot be undone.', {
         title: 'Replace the original?', kind: 'warning', okLabel: 'Replace', cancelLabel: 'Cancel',
@@ -366,7 +384,19 @@ function VideoEditorWindow() {
       if (!discard) return
     }
     videoRef.current?.pause()
-    await hideWindow('video-editor').catch((err) => say(`Could not close: ${explainError(err).detail}`, 'error'))
+    try {
+      await hideWindow('video-editor')
+    } catch (err) {
+      return say(`Could not close: ${explainError(err).detail}`, 'error')
+    }
+    if (unexported) {
+      // Discarded: forget the edits so they don't come back next time
+      loadId.current++
+      setInfo(null)
+      setSegments([])
+      setHistory({ past: [], future: [] })
+      setSelection(null)
+    }
   }
 
   // ── Keyboard ────────────────────────────────────────────────────────────

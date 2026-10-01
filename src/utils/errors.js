@@ -234,7 +234,7 @@ const RULES = [
     hint: 'Allow camera/microphone access for Linux Capture in your system privacy settings, then restart the app.',
   },
   {
-    test: /device was not found|already in use|could not be opened/i,
+    test: /device was not found|already in use|device .*could not be opened/i,
     cause: 'The camera or microphone is unavailable',
     hint: 'Check it is plugged in and not being used by another application, then pick it again under Input Devices.',
   },

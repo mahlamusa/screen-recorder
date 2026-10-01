@@ -16,6 +16,7 @@ const cases = [
   ['Could not list windows — install wmctrl (No such file or directory (os error 2))', /wmctrl is not installed/],
   ['Failed to copy image to clipboard. Install xclip or wl-clipboard.', /clipboard/],
   ['The recorder is busy finishing the previous action — try again in a moment', /still finishing/],
+  ['The device is already in use or could not be opened', /camera or microphone is unavailable/],
   ['Joining the recorded parts failed: [concat @ 0x1] Impossible to open', /parts could not be joined/],
   ['The video file was not found: /home/u/a.mp4', /no longer exists/],
   ['This file could not be read as a video: /home/u/notes.txt: Invalid data found when processing input', /not a video the editor can read/],
@@ -45,6 +46,9 @@ describe('explainError', () => {
     // the log tail mentions pulse, but the headline is the interruption
     expect(explainError('The recording stopped unexpectedly: [pulse @ 0x1] Input/output error').detail)
       .toMatch(/^The recorder stopped on its own/)
+    // a window that failed to open is not a camera problem
+    expect(explainError('The region selector could not be opened: window not found').detail)
+      .not.toMatch(/camera or microphone/)
     expect(explainError('The recording was stopped automatically because the disk is almost full (only 120 MB free).').detail)
       .toMatch(/^The disk was about to fill up/)
   })

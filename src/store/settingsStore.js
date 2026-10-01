@@ -140,5 +140,5 @@ export const useSettingsStore = create(
 )
 
 /** True when the in-memory settings differ from what was last saved to disk. */
-export const useHasUnsavedChanges = () =>
-  useSettingsStore((s) => s.savedSnapshot !== null && snapshot(s.settings) !== s.savedSnapshot)
+export const hasUnsavedChanges = (s) => s.savedSnapshot !== null && snapshot(s.settings) !== s.savedSnapshot
+export const useHasUnsavedChanges = () => useSettingsStore(hasUnsavedChanges)

@@ -5,9 +5,10 @@
 import { invoke } from '@tauri-apps/api/core'
 import { emit } from '@tauri-apps/api/event'
 import { homeDir } from '@tauri-apps/api/path'
-import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog'
+import { getCurrentWindow } from '@tauri-apps/api/window'
+import { ask, open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog'
 import { useAppStore } from '../store/appStore'
-import { countdownSeconds, useSettingsStore } from '../store/settingsStore'
+import { countdownSeconds, hasUnsavedChanges, useSettingsStore } from '../store/settingsStore'
 import { buildOutputPath, currentSettings } from './fs'
 import { notifyError, notifyInfo, notifySuccess, notifyWarning, warnAboutError } from './notify'
 import { rawErrorMessage } from './errors'
@@ -461,4 +462,39 @@ export async function pickVideoToEdit() {
   }
   if (!path) return // chooser closed
   await openVideoEditor(typeof path === 'string' ? path : path.path)
+}
+
+// ── Quitting ───────────────────────────────────────────────────────────────
+
+/**
+ * Quit the app (main window's close button, tray "Quit"), first warning
+ * about anything that would be lost: a recording, unsaved settings, or
+ * the video editor's unexported edits or running export.
+ */
+export async function requestQuit() {
+  const recording = useAppStore.getState().isRecording
+  const editor = await invoke('video_editor_status').catch(() => null)
+  const warnings = []
+  if (recording) warnings.push('A recording is in progress. It will be stopped and saved before quitting.')
+  if (hasUnsavedChanges(useSettingsStore.getState())) warnings.push('You have settings changes that are not saved to disk.')
+  if (editor?.exporting) warnings.push('A video export is running. It will be cancelled and its partial file removed.')
+  else if (editor?.unexported) warnings.push('The video editor has edits that have not been exported. They will be lost.')
+  if (warnings.length > 0) {
+    await restoreMainWindow()
+    let confirmed
+    try {
+      confirmed = await ask(`${warnings.join('\n\n')}\n\nQuit anyway?`, {
+        title: 'Quit Linux Capture?', kind: 'warning', okLabel: 'Quit', cancelLabel: 'Cancel',
+      })
+    } catch {
+      confirmed = window.confirm(`${warnings.join('\n\n')}\n\nQuit anyway?`)
+    }
+    if (!confirmed) return
+  }
+  if (recording) await stopRecording()
+  try {
+    await getCurrentWindow().close()
+  } catch (err) {
+    notifyError("Couldn't close the window", err, 'Use your window manager to close it (for example Alt+F4).')
+  }
 }
