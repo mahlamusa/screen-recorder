@@ -1,3 +1,4 @@
+import { DEFAULT_BACKGROUND } from '../utils/backgroundEffects'
 import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
 
@@ -28,6 +29,7 @@ export const useAppStore = create(
       webcamSize: 25,              // 10–50 percentage
       webcamBorderColor: '#110df2',
       webcamBorderOpacity: 40,     // 0–100
+      webcamBackground: DEFAULT_BACKGROUND, // blur / gradient / image / cut-out behind the person
 
       // ── Actions ──────────────────────────────────────────────────────────
       setActiveView: (view) => set({ activeView: view }),
@@ -49,6 +51,7 @@ export const useAppStore = create(
       setWebcamSize: (size) => set({ webcamSize: size }),
       setWebcamBorderColor: (color) => set({ webcamBorderColor: color }),
       setWebcamBorderOpacity: (opacity) => set({ webcamBorderOpacity: opacity }),
+      updateWebcamBackground: (patch) => set((state) => ({ webcamBackground: { ...state.webcamBackground, ...patch } })),
     }),
     {
       name: 'linux-capture-app-state',
@@ -64,6 +67,13 @@ export const useAppStore = create(
         webcamSize: state.webcamSize,
         webcamBorderColor: state.webcamBorderColor,
         webcamBorderOpacity: state.webcamBorderOpacity,
+        webcamBackground: state.webcamBackground,
+      }),
+      // Fill in background options added after the state was saved
+      merge: (persisted, current) => ({
+        ...current,
+        ...(persisted || {}),
+        webcamBackground: { ...DEFAULT_BACKGROUND, ...(persisted?.webcamBackground || {}) },
       }),
     }
   )

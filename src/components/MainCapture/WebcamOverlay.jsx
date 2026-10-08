@@ -4,9 +4,12 @@ import { MaterialSymbol } from '../ui/MaterialSymbol'
 import { Toggle } from '../ui/Toggle'
 import { webcamShapeClass, webcamBorder } from '../../utils/webcamStyle'
 import { explainError } from '../../utils/errors'
+import { useBackgroundEffect } from '../../hooks/useBackgroundEffect'
+import { BackgroundPicker } from './BackgroundPicker'
 
 export function WebcamOverlay() {
   const videoRef = useRef(null)
+  const canvasRef = useRef(null)
   const streamRef = useRef(null)
   const [cameraError, setCameraError] = useState(null)
 
@@ -25,7 +28,10 @@ export function WebcamOverlay() {
     selectedVideoDevice,
     isRecording,
     toggleWebcamEnabled,
+    webcamBackground,
   } = useAppStore()
+  const effect = useBackgroundEffect(videoRef, canvasRef, webcamBackground, webcamEnabled && !isRecording && !cameraError)
+  const showEffect = effect.status === 'on' 
 
   // Start/restart the preview whenever the enabled state or device changes.
   // The preview is released while recording so the on-screen webcam window
@@ -123,7 +129,7 @@ export function WebcamOverlay() {
         {/* Webcam Frame */}
         {webcamEnabled && (
           <div
-            className={`absolute bg-slate-800 overflow-hidden shadow-lg ${webcamShapeClass(webcamShape)}`}
+            className={`absolute overflow-hidden shadow-lg ${webcamShapeClass(webcamShape)} ${webcamBackground.mode === 'cutout' && showEffect ? 'bg-[repeating-conic-gradient(#33415580_0_25%,transparent_0_50%)] bg-[length:12px_12px]' : 'bg-slate-800'}`}
             style={{
               ...getPositionStyle(),
               width: `${webcamSize}%`,
@@ -136,8 +142,9 @@ export function WebcamOverlay() {
               autoPlay
               muted
               playsInline
-              className="w-full h-full object-cover"
+              className={`w-full h-full object-cover ${showEffect ? 'invisible' : ''}`}
             />
+            <canvas ref={canvasRef} className={`absolute inset-0 w-full h-full object-cover ${showEffect ? '' : 'hidden'}`} />
             {(cameraError || isRecording) && (
               <div className="absolute inset-0 flex items-center justify-center p-2 text-center">
                 <span className={`text-[10px] leading-tight ${cameraError ? 'text-red-400' : 'text-slate-400'}`}>
@@ -253,6 +260,8 @@ export function WebcamOverlay() {
           </div>
         </div>
       </div>
+
+      <BackgroundPicker status={effect.status} error={effect.error} />
     </section>
   )
 }

@@ -532,6 +532,8 @@ fn allow_camera_and_microphone(window: &WebviewWindow) {
         let view = webview.inner();
         if let Some(settings) = WebViewExt::settings(&view) {
             settings.set_enable_media_stream(true);
+            // Background effects (MediaPipe) process camera frames with WebGL
+            settings.set_enable_webgl(true);
         }
         view.connect_permission_request(|_, request| {
             if let Some(media) = request.downcast_ref::<UserMediaPermissionRequest>() {
