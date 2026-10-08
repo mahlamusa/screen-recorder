@@ -107,6 +107,12 @@ pub struct ExportJob {
     /// Caption times are timeline (output) times rather than source times
     #[serde(default)]
     pub titles_on_timeline: bool,
+    /// Music and other sounds on the audio tracks
+    #[serde(default)]
+    pub audio_clips: Vec<AudioClip>,
+    /// Volume of the recording's own sound (1 = unchanged, 0 = silent; absent = 1)
+    #[serde(default)]
+    pub video_volume: Option<f64>,
     /// original | 1080 | 720 | 480 (height, never upscaled) | vertical (1080×1920)
     #[serde(default = "original_size")]
     pub size: String,
@@ -114,6 +120,110 @@ pub struct ExportJob {
 
 fn original_size() -> String {
     "original".into()
+}
+
+fn unit_volume() -> f64 {
+    1.0
+}
+
+/// A sound on an audio track: the part `start`–`end` (seconds) of the file
+/// at `path`, placed at timeline time `at`, with a volume and fades.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioClip {
+    pub path: String,
+    pub start: f64,
+    pub end: f64,
+    pub at: f64,
+    #[serde(default = "unit_volume")]
+    pub volume: f64,
+    #[serde(default)]
+    pub fade_in: f64,
+    #[serde(default)]
+    pub fade_out: f64,
+}
+
+/// A file imported into the editor (music, another video, a picture).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaInfo {
+    pub path: String,
+    /// video | audio | image
+    pub kind: String,
+    pub duration: f64,
+    pub width: u32,
+    pub height: u32,
+    pub has_audio: bool,
+}
+
+/// Peak loudness (0–1, relative to the loudest moment) of a file's sound
+/// in `buckets` equal slices, for drawing a waveform.
+pub fn audio_peaks(path: &str, buckets: usize) -> Result<Vec<f32>> {
+    let buckets = buckets.clamp(1, 4000);
+    let out = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-i", path, "-vn", "-ac", "1", "-ar", "2000", "-f", "s16le", "-"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| missing_tool("ffmpeg", e))?;
+    if !out.status.success() {
+        return Err(format!("The sound of {} could not be read: {}", path, tail(&String::from_utf8_lossy(&out.stderr), 2)));
+    }
+    let samples: Vec<f32> = out.stdout.chunks_exact(2).map(|b| (i16::from_le_bytes([b[0], b[1]]) as f32).abs()).collect();
+    if samples.is_empty() {
+        return Ok(vec![0.0; buckets]);
+    }
+    let per = samples.len() as f64 / buckets as f64;
+    let mut peaks: Vec<f32> = (0..buckets)
+        .map(|i| {
+            let a = (i as f64 * per) as usize;
+            let b = (((i + 1) as f64 * per) as usize).clamp(a + 1, samples.len());
+            samples[a.min(samples.len() - 1)..b].iter().cloned().fold(0.0, f32::max)
+        })
+        .collect();
+    let max = peaks.iter().cloned().fold(0.0, f32::max);
+    if max > 0.0 {
+        peaks.iter_mut().for_each(|p| *p /= max);
+    }
+    Ok(peaks)
+}
+
+/// Probe a file for the editor's tracks: any video, audio or still image.
+pub fn probe_media(path: &str) -> Result<MediaInfo> {
+    if !Path::new(path).is_file() {
+        return Err(format!("The file was not found: {}", path));
+    }
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams", path])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| missing_tool("ffprobe", e))?;
+    if !out.status.success() {
+        return Err(format!("This file could not be read as audio, video or an image: {}", tail(&String::from_utf8_lossy(&out.stderr), 2)));
+    }
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("Unexpected ffprobe output: {}", e))?;
+    let streams = json["streams"].as_array().cloned().unwrap_or_default();
+    let video = streams.iter().find(|s| s["codec_type"] == "video" && s["disposition"]["attached_pic"] != 1);
+    let has_audio = streams.iter().any(|s| s["codec_type"] == "audio");
+    let duration = json["format"]["duration"].as_str().and_then(|d| d.parse::<f64>().ok()).unwrap_or(0.0);
+    let format = json["format"]["format_name"].as_str().unwrap_or("");
+    let still = video.is_some() && (format.contains("image2") || format.contains("_pipe") || duration <= 0.0);
+    let kind = match (video, has_audio) {
+        (Some(_), _) if still => "image",
+        (Some(_), _) => "video",
+        (None, true) => "audio",
+        (None, false) => return Err("This file has no sound or picture the editor can use".into()),
+    };
+    if kind != "image" && duration <= 0.0 {
+        return Err("The file's length could not be determined (it may be incomplete)".into());
+    }
+    Ok(MediaInfo {
+        path: path.to_string(),
+        kind: kind.into(),
+        duration: if kind == "image" { 0.0 } else { duration },
+        width: video.and_then(|v| v["width"].as_u64()).unwrap_or(0) as u32,
+        height: video.and_then(|v| v["height"].as_u64()).unwrap_or(0) as u32,
+        has_audio,
+    })
 }
 
 /// A caption shown over the source time range `start`–`end` (the parts of
@@ -551,8 +661,50 @@ pub fn export_args(job: &ExportJob, info: &VideoInfo, segments: &[Segment], text
     }
     filter.push_str(&format!("concat=n={}:v=1:a={}[vj]", n, audio as u8));
     if audio {
-        filter.push_str("[ac]");
+        filter.push_str("[ar]");
     }
+
+    // Sound: the recording's own (at its track volume), mixed with the
+    // audio tracks' clips, each with its volume and fades, placed at its
+    // timeline position over a silent bed as long as the video
+    let music: Vec<&AudioClip> = if job.format == "gif" { Vec::new() } else { job.audio_clips.iter().filter(|c| c.end - c.start > 0.01).collect() };
+    let total = segments.last().map(|s| s.timeline_end()).unwrap_or(0.0);
+    if audio && music.is_empty() {
+        filter.push_str(&format!(";[ar]volume={:.3}[ac]", job.video_volume.unwrap_or(1.0).max(0.0)));
+    } else if !music.is_empty() {
+        args.extend(["-f".into(), "lavfi".into(), "-t".into(), format!("{:.3}", total), "-i".into(), "anullsrc=r=48000:cl=stereo".into()]);
+        let bed = input;
+        input += 1;
+        let mut mix = format!("[{}:a]", bed);
+        if audio {
+            filter.push_str(&format!(";[ar]aresample=48000,aformat=channel_layouts=stereo,volume={:.3}[orig]", job.video_volume.unwrap_or(1.0).max(0.0)));
+            mix.push_str("[orig]");
+        }
+        for (k, c) in music.iter().enumerate() {
+            let len = c.end - c.start;
+            args.extend(["-ss".into(), format!("{:.3}", c.start.max(0.0)), "-t".into(), format!("{:.3}", len), "-i".into(), c.path.clone()]);
+            let mut chain = format!(
+                ";[{}:a]aresample=48000,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS,volume={:.3}",
+                input, c.volume.max(0.0)
+            );
+            if c.fade_in > 0.01 {
+                chain.push_str(&format!(",afade=t=in:st=0:d={:.3}", c.fade_in.min(len)));
+            }
+            if c.fade_out > 0.01 {
+                let d = c.fade_out.min(len);
+                chain.push_str(&format!(",afade=t=out:st={:.3}:d={:.3}", len - d, d));
+            }
+            let delay = (c.at.max(0.0) * 1000.0).round() as u64;
+            chain.push_str(&format!(",adelay=delays={}:all=1[m{}]", delay, k));
+            filter.push_str(&chain);
+            mix.push_str(&format!("[m{}]", k));
+            input += 1;
+        }
+        let inputs = 1 + audio as usize + music.len();
+        filter.push_str(&format!(";{}amix=inputs={}:duration=first:normalize=0[ac]", mix, inputs));
+    }
+    // From here on, "audio" means the export has a sound track
+    let audio = audio || !music.is_empty();
     let picture = picture_filters(job, info, segments, text_files)?;
     filter.push_str(&format!(";[vj]{}[vc]", if picture.is_empty() { "null".to_string() } else { picture.join(",") }));
 
@@ -979,6 +1131,58 @@ mod tests {
             // Output 3.5 s shows source 0.5 s
             assert!(mean_abs_diff(&gray(&output, 3.5), &gray(&input, 0.5)) < 6.0, "{}: second clip wrong", format);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (start, end) of the silent stretches in a file's audio
+    fn silences(path: &str) -> Vec<(f64, f64)> {
+        let out = Command::new("ffmpeg").args(["-i", path, "-af", "silencedetect=n=-40dB:d=0.2", "-f", "null", "-"]).output().unwrap();
+        let log = String::from_utf8_lossy(&out.stderr);
+        let num = |s: &str| s.split_whitespace().next().and_then(|v| v.trim_end_matches(|c: char| !c.is_ascii_digit()).parse::<f64>().ok());
+        let starts: Vec<f64> = log.split("silence_start: ").skip(1).filter_map(num).collect();
+        let ends: Vec<f64> = log.split("silence_end: ").skip(1).filter_map(num).collect();
+        starts.iter().enumerate().map(|(i, s)| (*s, ends.get(i).copied().unwrap_or(f64::INFINITY))).collect()
+    }
+
+    #[test]
+    fn mixes_music_with_volume_and_fades() {
+        if !ffmpeg_available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("lc-video-music-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = make_test_video(&dir, false); // 6 s, no sound of its own
+        let music = dir.join("music.wav").to_string_lossy().to_string();
+        assert!(Command::new("ffmpeg").args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=660:duration=10", &music]).status().unwrap().success());
+        let info = probe_media(&music).unwrap();
+        let peaks = audio_peaks(&music, 100).unwrap();
+        assert_eq!(peaks.len(), 100);
+        assert!(peaks.iter().all(|p| *p > 0.5), "a steady tone is loud throughout");
+        assert_eq!((info.kind.as_str(), info.has_audio), ("audio", true));
+        assert_eq!(probe_media(&input).unwrap().kind, "video");
+
+        let state = Mutex::new(ExportState::default());
+        let output = dir.join("music.mp4").to_string_lossy().to_string();
+        let job = ExportJob {
+            input: input.clone(),
+            output: output.clone(),
+            segments: vec![Segment { start: 0.0, end: 6.0, at: Some(0.0) }],
+            format: "mp4".into(),
+            quality: "small".into(),
+            // 3 s of music from 4 s into the file, starting at 2 s on the timeline
+            audio_clips: vec![AudioClip { path: music.clone(), start: 4.0, end: 7.0, at: 2.0, volume: 0.8, fade_in: 0.5, fade_out: 0.5 }],
+            video_volume: Some(1.0),
+            ..Default::default()
+        };
+        run_export(&job, &state, |_| {}).unwrap();
+        let out = probe(&output).unwrap();
+        assert!(out.has_audio, "the music gives a video without sound a sound track");
+        assert!((out.duration - 6.0).abs() < 0.2);
+        // Silent before 2 s and after 5 s; sound in between (fades soften the edges)
+        let quiet = silences(&output);
+        assert!(quiet.iter().any(|(s, e)| *s < 0.1 && (1.9..2.6).contains(e)), "silences {:?}", quiet);
+        assert!(quiet.iter().any(|(s, _)| (4.4..5.2).contains(s)), "silences {:?}", quiet);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

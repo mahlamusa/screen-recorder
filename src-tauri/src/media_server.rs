@@ -15,7 +15,8 @@ use std::sync::{Arc, Mutex};
 
 /// Files that can be served, by the version number in their URL
 type Served = Arc<Mutex<Vec<(u64, PathBuf)>>>;
-const KEEP: usize = 4;
+/// The editor may use many files at once (the video, music, overlays)
+const KEEP: usize = 64;
 
 pub struct MediaServer {
     port: u16,
@@ -77,6 +78,16 @@ fn content_type(path: &Path) -> &'static str {
         Some("mkv") => "video/x-matroska",
         Some("mov") => "video/quicktime",
         Some("avi") => "video/x-msvideo",
+        Some("mp3") => "audio/mpeg",
+        Some("wav") => "audio/wav",
+        Some("ogg") | Some("oga") => "audio/ogg",
+        Some("opus") => "audio/opus",
+        Some("flac") => "audio/flac",
+        Some("m4a") | Some("aac") => "audio/mp4",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
         _ => "application/octet-stream",
     }
 }
@@ -210,11 +221,11 @@ mod tests {
         assert!(get("/nope/1/clip%20one.mp4", "").starts_with(b"HTTP/1.1 404"));
 
         // Earlier files stay available for a while, then are dropped
-        for v in 2..=4 {
+        for v in 2..=KEEP as u64 {
             server.serve(&path, v);
         }
         assert!(get(&target, "").starts_with(b"HTTP/1.1 200"));
-        server.serve(&path, 5);
+        server.serve(&path, KEEP as u64 + 1);
         assert!(get(&target, "").starts_with(b"HTTP/1.1 404"));
         std::fs::remove_dir_all(&dir).ok();
     }

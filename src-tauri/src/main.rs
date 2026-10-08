@@ -1822,6 +1822,36 @@ fn video_editor_current(state: State<'_, EditorVideo>) -> Option<EditorVideoPayl
     state.0.lock().unwrap().clone()
 }
 
+/// A file added to one of the editor's tracks (music, video, picture).
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportedMedia {
+    #[serde(flatten)]
+    info: video::MediaInfo,
+    /// Where the preview loads it from (see media_server.rs)
+    url: Option<String>,
+}
+
+#[tauri::command]
+async fn import_media(app: AppHandle, path: String) -> Result<ImportedMedia, String> {
+    static IMPORTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 32);
+    let p = path.clone();
+    let info = blocking(move || video::probe_media(&p)).await?;
+    let version = IMPORTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let url = app
+        .state::<Result<media_server::MediaServer, String>>()
+        .inner()
+        .as_ref()
+        .ok()
+        .map(|server| server.serve(Path::new(&info.path), version));
+    Ok(ImportedMedia { info, url })
+}
+
+#[tauri::command]
+async fn audio_peaks(path: String, buckets: usize) -> Result<Vec<f32>, String> {
+    blocking(move || video::audio_peaks(&path, buckets)).await
+}
+
 #[tauri::command]
 async fn video_thumbnails(path: String, duration: f64, count: usize) -> Result<Vec<String>, String> {
     blocking(move || video::thumbnails(&path, duration, count, 90)).await
@@ -2073,6 +2103,8 @@ fn main() {
             show_countdown_window,
             open_folder,
             open_video_editor,
+            import_media,
+            audio_peaks,
             list_cameras,
             copy_text_to_clipboard,
             open_file,

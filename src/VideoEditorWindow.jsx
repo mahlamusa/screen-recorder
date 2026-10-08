@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
-import { ask, save as saveDialog } from '@tauri-apps/plugin-dialog'
+import { ask, open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { MaterialSymbol } from './components/ui/MaterialSymbol'
 import { Toggle } from './components/ui/Toggle'
 import { Timeline } from './components/VideoEditor/Timeline'
 import { TitlePreview, TitlesPanel } from './components/VideoEditor/TextOverlays'
+import { addTrack, audioEnd, defaultTracks, exportAudio, fadeGain, newAudioClip, removeTrack } from './utils/tracks'
 import { useTauriEvent } from './hooks/useTauriEvent'
 import { hideWindow } from './utils/windows'
 import { explainError } from './utils/errors'
@@ -82,8 +83,11 @@ function VideoEditorWindow() {
   const videoRef = useRef(null)
   const [info, setInfo] = useState(null)
   const [clips, setClips] = useState([])
-  const [selectedClip, setSelectedClip] = useState(null)
-  const [selectedTitle, setSelectedTitle] = useState(null)
+  const [selected, setSelected] = useState(null) // { kind: 'clip' | 'title' | 'audio', id }
+  const [tracks, setTracks] = useState(defaultTracks)
+  const [audioClips, setAudioClips] = useState([])
+  const [peaks, setPeaks] = useState({}) // waveform per sound file
+  const audioRefs = useRef({}) // <audio> per audio clip, for the preview
   const [tool, setTool] = useState('select') // select | move
   const [autoClose, setAutoClose] = useState(() => readFlag(AUTO_CLOSE_KEY))
   const [history, setHistory] = useState({ past: [], future: [] })
@@ -109,10 +113,14 @@ function VideoEditorWindow() {
 
   const duration = info?.duration || 0
   const fps = info?.fps || 30
+  const selectedClip = selected?.kind === 'clip' ? selected.id : null
+  const selectedTitle = selected?.kind === 'title' ? selected.id : null
+  const selectedAudio = selected?.kind === 'audio' ? audioClips.find((c) => c.id === selected.id) : null
+  const mainTrack = tracks.find((t) => t.main) || { volume: 1, muted: false }
   const edited = info && clips.length > 0 && !isUnedited(clips, duration)
   // Empty captions are not exported, so they are not edits to lose
-  const hasEdits = !!info && (edited || titles.some((t) => t.text.trim()))
-  const editsKey = JSON.stringify({ clips: clips.map(({ start, end, at }) => ({ start, end, at })), titles })
+  const hasEdits = !!info && (edited || titles.some((t) => t.text.trim()) || audioClips.length > 0 || mainTrack.muted || mainTrack.volume !== 1)
+  const editsKey = JSON.stringify({ clips: clips.map(({ start, end, at }) => ({ start, end, at })), titles, audio: exportAudio(tracks, audioClips), main: [mainTrack.muted, mainTrack.volume] })
   const unexported = hasEdits && exportedEdits !== editsKey
   // The exported video ends where the last clip ends (captions past it are cut off)
   const resultLength = timelineEnd(clips)
@@ -150,8 +158,10 @@ function VideoEditorWindow() {
   const load = useCallback((videoInfo) => {
     setInfo(videoInfo)
     setClips(initialClips(videoInfo.duration))
-    setSelectedClip(null)
-    setSelectedTitle(null)
+    setSelected(null)
+    setTracks(defaultTracks())
+    setAudioClips([])
+    setPeaks({})
     setHistory({ past: [], future: [] })
     setSelection(null)
     setZoom(1)
@@ -207,6 +217,11 @@ function VideoEditorWindow() {
     try { localStorage.setItem(EXPORT_OPTS_KEY, JSON.stringify({ format: exportOpts.format, quality: exportOpts.quality, size: exportOpts.size })) } catch { /* not essential */ }
   }, [exportOpts.format, exportOpts.quality, exportOpts.size])
 
+  // The recording's sound in the preview follows its track (preview can't go above 100%)
+  useEffect(() => {
+    if (videoRef.current) videoRef.current.volume = mainTrack.muted ? 0 : clamp(mainTrack.volume, 0, 1)
+  }, [mainTrack.muted, mainTrack.volume, info, playbackError])
+
   // The <video> element is recreated per video, so re-apply the speed
   useEffect(() => {
     if (videoRef.current) videoRef.current.playbackRate = speed
@@ -241,15 +256,23 @@ function VideoEditorWindow() {
       return false
     }
     const final = autoClose ? closeGaps(next) : next
-    setHistory((h) => ({ past: [...h.past, clips], future: [] }))
+    setHistory((h) => ({ past: [...h.past, { clips, audioClips }], future: [] }))
     setClips(final)
     if (!keepSelection) setSelection(null)
-    if (selectedClip && !final.some((c) => c.id === selectedClip)) setSelectedClip(null)
+    if (selectedClip && !final.some((c) => c.id === selectedClip)) setSelected(null)
     say(autoClose && gaps(next).length ? `${message} — gaps closed` : message)
     return true
   }
 
   const hasSelection = selection && selection.end - selection.start >= 0.05
+
+  /** Apply an edit to the audio clips, with undo. */
+  const applyAudio = (next, message) => {
+    setHistory((h) => ({ past: [...h.past, { clips, audioClips }], future: [] }))
+    setAudioClips(next)
+    if (selectedAudio && !next.some((c) => c.id === selectedAudio.id)) setSelected(null)
+    say(message)
+  }
 
   /** X / Cut: with a selection, cut it out; otherwise split the clip at the playhead. */
   const cut = () => {
@@ -267,8 +290,9 @@ function VideoEditorWindow() {
   const remove = () => {
     if (hasSelection) return cut()
     if (selectedTitle) return removeTitle(selectedTitle)
+    if (selectedAudio) return applyAudio(audioClips.filter((c) => c.id !== selectedAudio.id), `${selectedAudio.name} removed`)
     if (!selectedClip) return say('Click a clip to select it (or select a part), then delete', 'error')
-    if (applyEdit(deleteClip(clips, selectedClip), autoClose ? 'Clip deleted' : 'Clip deleted — the gap can be closed with Close gaps')) setSelectedClip(null)
+    if (applyEdit(deleteClip(clips, selectedClip), autoClose ? 'Clip deleted' : 'Clip deleted — the gap can be closed with Close gaps')) setSelected(null)
   }
 
   const trimToSelection = () => {
@@ -285,7 +309,7 @@ function VideoEditorWindow() {
     const on = !autoClose
     setAutoClose(on)
     if (on && gapList.length) {
-      setHistory((h) => ({ past: [...h.past, clips], future: [] }))
+      setHistory((h) => ({ past: [...h.past, { clips, audioClips }], future: [] }))
       setClips(closeGaps(clips))
       say('Auto close gaps on — gaps closed, and future cuts close up automatically')
     } else {
@@ -296,16 +320,20 @@ function VideoEditorWindow() {
   /** Clips changed by dragging on the timeline (trim, move, drop). */
   const onTimelineEdit = (next, message) => applyEdit(next, message, { keepSelection: true })
 
+  const restore = (state) => {
+    setClips(state.clips)
+    setAudioClips(state.audioClips)
+  }
   const undo = () => {
     if (history.past.length === 0) return say('Nothing to undo')
-    setHistory((h) => ({ past: h.past.slice(0, -1), future: [clips, ...h.future] }))
-    setClips(history.past[history.past.length - 1])
+    setHistory((h) => ({ past: h.past.slice(0, -1), future: [{ clips, audioClips }, ...h.future] }))
+    restore(history.past[history.past.length - 1])
     say('Undone')
   }
   const redo = () => {
     if (history.future.length === 0) return say('Nothing to redo')
-    setHistory((h) => ({ past: [...h.past, clips], future: h.future.slice(1) }))
-    setClips(history.future[0])
+    setHistory((h) => ({ past: [...h.past, { clips, audioClips }], future: h.future.slice(1) }))
+    restore(history.future[0])
     say('Redone')
   }
   const resetEdits = () => {
@@ -324,6 +352,62 @@ function VideoEditorWindow() {
     setSelection({ start, end: time })
     say(`Out point set at ${formatTimecode(time)}`)
   }
+  // ── Tracks & audio ──────────────────────────────────────────────────────
+  const onAddTrack = (kind) => {
+    const { tracks: next, track } = addTrack(tracks, kind)
+    setTracks(next)
+    say(`${track.name} added${kind === 'audio' ? ' — add music with its ♪ button' : ''}`)
+  }
+  const onRemoveTrack = (id) => {
+    const track = tracks.find((t) => t.id === id)
+    const used = titles.some((t) => t.trackId === id) || audioClips.some((c) => c.trackId === id)
+    if (used) return say(`Move or delete what's on ${track.name} first`, 'error')
+    setTracks(removeTrack(tracks, id))
+    say(`${track.name} removed`)
+  }
+  const onTrackChange = (id, patch, message) => {
+    setTracks((list) => list.map((t) => (t.id === id ? { ...t, ...patch } : t)))
+    if (message) say(message)
+  }
+  const onAudioChange = (id, clip, message) => applyAudio(audioClips.map((c) => (c.id === id ? clip : c)), message)
+  const updateAudioClip = (id, patch) => setAudioClips((list) => list.map((c) => (c.id === id ? { ...c, ...patch } : c)))
+
+  /** Pick a sound file and put it on an audio track at the playhead. */
+  const addMusic = async (trackId) => {
+    let track = tracks.find((t) => t.id === trackId) || tracks.find((t) => t.kind === 'audio')
+    let path
+    try {
+      path = await openDialog({
+        title: 'Add music or a sound',
+        multiple: false,
+        directory: false,
+        filters: [{ name: 'Audio', extensions: ['mp3', 'wav', 'ogg', 'oga', 'opus', 'flac', 'm4a', 'aac', 'mp4', 'webm', 'mkv'] }],
+      })
+    } catch (err) {
+      return notifyError("Couldn't open the file chooser", err)
+    }
+    if (!path) return
+    path = typeof path === 'string' ? path : path.path
+    try {
+      const media = await invoke('import_media', { path })
+      if (!media.hasAudio) return say(`${baseName(path)} has no sound`, 'error')
+      if (!track) {
+        const added = addTrack(tracks, 'audio')
+        setTracks(added.tracks)
+        track = added.track
+      }
+      const at = time < resultLength - 0.5 ? time : 0
+      const clip = newAudioClip(media, track.id, at, resultLength - at)
+      applyAudio([...audioClips, clip], `${clip.name} added to ${track.name} at ${formatTimecode(at)}`)
+      setSelected({ kind: 'audio', id: clip.id })
+      invoke('audio_peaks', { path, buckets: 1500 })
+        .then((p) => setPeaks((all) => ({ ...all, [path]: p })))
+        .catch(() => {}) // the clip works without a waveform
+    } catch (err) {
+      notifyError(`Couldn't add ${baseName(path)}`, err)
+    }
+  }
+
   const chooseTool = (next) => {
     setTool(next)
     say(next === 'move' ? 'Move tool — drag clips to move them; drop onto other clips to insert' : 'Select tool — click to move the playhead, click a clip to select it')
@@ -354,6 +438,31 @@ function VideoEditorWindow() {
   const stop = () => {
     setPlaying(false)
     videoRef.current?.pause()
+    syncAudio(timeRef.current, false)
+  }
+
+  /** Play each audio clip's <audio> in step with the timeline (volume, fades, track mute). */
+  const audioState = useRef({})
+  audioState.current = { audioClips, tracks, muted }
+  const syncAudio = (t, active) => {
+    const { audioClips: list, tracks: trackList, muted: previewMuted } = audioState.current
+    for (const c of list) {
+      const el = audioRefs.current[c.id]
+      if (!el) continue
+      const track = trackList.find((x) => x.id === c.trackId)
+      const local = t - c.at
+      const len = c.end - c.start
+      if (active && local >= 0 && local < len) {
+        const want = c.start + local
+        if (Math.abs(el.currentTime - want) > 0.3) el.currentTime = want
+        el.volume = clamp(c.volume * (track?.volume ?? 1) * fadeGain(local, len, c.fadeIn, c.fadeOut), 0, 1)
+        el.muted = previewMuted || !!track?.muted
+        el.playbackRate = speed
+        if (el.paused) el.play().catch(() => {})
+      } else if (!el.paused) {
+        el.pause()
+      }
+    }
   }
 
   const togglePlay = () => {
@@ -393,8 +502,10 @@ function VideoEditorWindow() {
         if (!v.paused) v.pause()
         t += dt * speed
       }
+      syncAudio(t, true)
       if (t >= end && !(loopSelection && hasSelection)) {
         v.pause()
+        syncAudio(t, false)
         timeRef.current = end
         setTime(end)
         setPlaying(false)
@@ -426,17 +537,19 @@ function VideoEditorWindow() {
 
   // ── Text overlays ───────────────────────────────────────────────────────
   const addTitle = () => {
-    const title = newTitle(hasSelection ? selection : null, time, Math.max(resultLength, 3))
+    const textTrack = tracks.find((t) => t.id === titles.find((x) => x.id === selectedTitle)?.trackId) || tracks.find((t) => t.kind === 'text')
+    if (!textTrack) return say('Add a text track first (Add track → Text track)', 'error')
+    const title = { ...newTitle(hasSelection ? selection : null, time, Math.max(resultLength, 3)), trackId: textTrack.id }
     setTitles((list) => [...list, title])
     setFocusTitle(title.id)
-    setSelectedTitle(title.id)
+    setSelected({ kind: 'title', id: title.id })
     if (!selection) setSelection({ start: title.start, end: title.end })
     say(`Caption added ${formatTimecode(title.start)} – ${formatTimecode(title.end)} — type its text on the right`)
   }
   const updateTitle = (id, patch) => setTitles((list) => list.map((t) => (t.id === id ? { ...t, ...patch } : t)))
   const removeTitle = (id) => {
     setTitles((list) => list.filter((t) => t.id !== id))
-    if (selectedTitle === id) setSelectedTitle(null)
+    if (selectedTitle === id) setSelected(null)
     say('Caption removed')
   }
   const moveTitle = (id, range, message) => {
@@ -494,6 +607,8 @@ function VideoEditorWindow() {
           // Timeline order and positions; gaps export as black and silence
           segments: clips.map(({ start, end, at }) => ({ start, end, at })),
           titlesOnTimeline: true,
+          audioClips: exportAudio(tracks, audioClips),
+          videoVolume: mainTrack.muted ? 0 : mainTrack.volume,
           titles: titles.map(({ text, start, end, position, size }) => ({ text, start, end, position, size })),
           size: exportOpts.size,
           format: exportOpts.format,
@@ -597,7 +712,7 @@ function VideoEditorWindow() {
     if (k === '>' || k === '<') return changeSpeed(k === '>' ? 1 : -1)
     if (k === 'Escape') {
       if (selection) return setSelection(null)
-      if (selectedClip || selectedTitle) { setSelectedClip(null); setSelectedTitle(null); return }
+      if (selected) { setSelected(null); return }
       return close()
     }
   }
@@ -677,6 +792,10 @@ function VideoEditorWindow() {
               {vertical && (
                 <div className="absolute pointer-events-none ring-1 ring-white/30" style={{ width: frameBox.width, height: frameBox.height }} title="The 9:16 frame of a vertical export" />
               )}
+              {/* Audio track clips, played in step with the timeline */}
+              {audioClips.map((c) => (
+                <audio key={c.id} ref={(el) => { if (el) audioRefs.current[c.id] = el; else delete audioRefs.current[c.id] }} src={c.url} preload="auto" />
+              ))}
               {/* Gaps play as black, like the export */}
               {here.gap && <div className="absolute inset-0 bg-black pointer-events-none" />}
               <TitlePreview titles={titles} time={time} {...frameBox} frameW={frame.width} frameH={frame.height} />
@@ -735,7 +854,7 @@ function VideoEditorWindow() {
                   <ToolGroup>
                     <EditButton icon="content_cut" title={hasSelection ? 'Cut out the selection' : 'Split the clip at the playhead'} kbd="X" onClick={cut} />
                     <EditButton icon="crop" title="Trim — keep only the selection" kbd="T" onClick={trimToSelection} disabled={!hasSelection} />
-                    <EditButton icon="delete" title="Delete the selected clip, caption or part" kbd="Del" onClick={remove} disabled={!hasSelection && !selectedClip && !selectedTitle} />
+                    <EditButton icon="delete" title="Delete the selected clip, caption or part" kbd="Del" onClick={remove} disabled={!hasSelection && !selected} />
                   </ToolGroup>
                   <ToolGroup>
                     <EditButton icon="format_align_left" title="Close gaps — move clips left to fill empty space" kbd="C" onClick={closeAllGaps} disabled={gapList.length === 0} />
@@ -774,10 +893,12 @@ function VideoEditorWindow() {
               sourceDuration={duration}
               fps={fps}
               time={time}
+              tracks={tracks}
               clips={clips}
+              audioClips={audioClips}
+              peaks={peaks}
               selection={selection}
-              selectedClip={selectedClip}
-              selectedTitle={selectedTitle}
+              selected={selected}
               tool={tool}
               thumbs={thumbs}
               titles={titles}
@@ -788,10 +909,14 @@ function VideoEditorWindow() {
               onZoomChange={setZoom}
               onSeek={seek}
               onSelectionChange={setSelection}
-              onSelectClip={(id) => { setSelectedClip(id); if (id) setSelectedTitle(null) }}
-              onSelectTitle={(id) => { setSelectedTitle(id); setSelectedClip(null); setFocusTitle(null) }}
+              onSelect={(item) => { setSelected(item); setFocusTitle(null) }}
               onClipsChange={onTimelineEdit}
               onTitleChange={moveTitle}
+              onAudioChange={onAudioChange}
+              onTrackChange={onTrackChange}
+              onAddTrack={onAddTrack}
+              onRemoveTrack={onRemoveTrack}
+              onAddMusic={addMusic}
             />
           </div>
 
@@ -822,6 +947,61 @@ function VideoEditorWindow() {
               <span className="text-slate-500">Codec</span><span className="uppercase">{info.videoCodec}{info.audioCodec ? ` / ${info.audioCodec}` : ''}</span>
               <span className="text-slate-500">Audio</span><span>{info.hasAudio ? 'Yes' : 'None'}</span>
               <span className="text-slate-500">File size</span><span>{formatBytesShort(info.sizeBytes)}</span>
+            </section>
+
+            <hr className="border-white/10" />
+
+            <section className="space-y-2.5">
+              <div className="flex items-center justify-between">
+                <h3 className="text-xs font-semibold uppercase tracking-widest text-slate-400">Sound</h3>
+                <SmallButton icon="library_music" label="Add music" onClick={() => addMusic(selectedAudio?.trackId)} />
+              </div>
+              <VolumeRow
+                label="Recording"
+                icon="movie"
+                volume={mainTrack.volume}
+                muted={mainTrack.muted}
+                disabled={!info.hasAudio}
+                hint={info.hasAudio ? undefined : 'The recording has no sound'}
+                onVolume={(v) => onTrackChange(mainTrack.id, { volume: v })}
+                onMute={() => onTrackChange(mainTrack.id, { muted: !mainTrack.muted }, mainTrack.muted ? 'Recording sound on' : 'Recording sound muted')}
+              />
+              {tracks.filter((t) => t.kind === 'audio').map((t) => (
+                <VolumeRow
+                  key={t.id}
+                  label={t.name}
+                  icon="music_note"
+                  volume={t.volume}
+                  muted={t.muted}
+                  onVolume={(v) => onTrackChange(t.id, { volume: v })}
+                  onMute={() => onTrackChange(t.id, { muted: !t.muted }, t.muted ? `${t.name} on` : `${t.name} muted`)}
+                />
+              ))}
+              {selectedAudio && (
+                <div className="p-2 rounded-lg bg-emerald-900/30 ring-1 ring-emerald-500/30 space-y-2 text-xs">
+                  <div className="flex items-center gap-1.5">
+                    <MaterialSymbol icon="music_note" className="text-base text-emerald-400" />
+                    <span className="flex-1 truncate font-medium" title={selectedAudio.path}>{selectedAudio.name}</span>
+                    <button
+                      type="button"
+                      onClick={() => applyAudio(audioClips.filter((c) => c.id !== selectedAudio.id), `${selectedAudio.name} removed`)}
+                      className="size-6 flex items-center justify-center rounded text-slate-400 hover:text-red-400 hover:bg-red-500/10"
+                      title="Remove this sound (Del)"
+                    >
+                      <MaterialSymbol icon="delete" className="text-sm" />
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-slate-400 font-mono">
+                    {formatTimecode(selectedAudio.at)} – {formatTimecode(audioEnd(selectedAudio))} on the timeline
+                  </p>
+                  <Slider label="Volume" value={selectedAudio.volume} min={0} max={2} step={0.05} format={(v) => `${Math.round(v * 100)}%`}
+                    onChange={(v) => updateAudioClip(selectedAudio.id, { volume: v })} />
+                  <Slider label="Fade in" value={selectedAudio.fadeIn} min={0} max={Math.min(10, (selectedAudio.end - selectedAudio.start) / 2)} step={0.1} format={(v) => `${v.toFixed(1)} s`}
+                    onChange={(v) => updateAudioClip(selectedAudio.id, { fadeIn: v })} />
+                  <Slider label="Fade out" value={selectedAudio.fadeOut} min={0} max={Math.min(10, (selectedAudio.end - selectedAudio.start) / 2)} step={0.1} format={(v) => `${v.toFixed(1)} s`}
+                    onChange={(v) => updateAudioClip(selectedAudio.id, { fadeOut: v })} />
+                </div>
+              )}
             </section>
 
             <hr className="border-white/10" />
@@ -969,6 +1149,42 @@ function VideoEditorWindow() {
           </aside>
         </div>
       )}
+    </div>
+  )
+}
+
+/** Labelled range slider with its value shown. */
+function Slider({ label, value, min, max, step, format, onChange }) {
+  return (
+    <label className="block">
+      <span className="flex justify-between text-[11px] text-slate-400">
+        <span>{label}</span>
+        <span className="font-mono text-slate-300">{format(value)}</span>
+      </span>
+      <input type="range" min={min} max={max} step={step} value={value} onChange={(e) => onChange(Number(e.target.value))} className="w-full accent-accent" />
+    </label>
+  )
+}
+
+/** A source of sound with its volume (0–200%) and mute. */
+function VolumeRow({ label, icon, volume, muted, disabled = false, hint, onVolume, onMute }) {
+  return (
+    <div className={`flex items-center gap-2 text-xs ${disabled ? 'opacity-50' : ''}`} title={hint}>
+      <MaterialSymbol icon={icon} className="text-base text-slate-400" />
+      <span className="w-16 truncate text-slate-300">{label}</span>
+      <input
+        type="range" min={0} max={2} step={0.05} value={volume} disabled={disabled || muted}
+        onChange={(e) => onVolume(Number(e.target.value))}
+        className="flex-1 min-w-0 accent-accent" aria-label={`${label} volume`}
+      />
+      <span className="w-9 text-right font-mono text-[11px] text-slate-400">{muted ? 'off' : `${Math.round(volume * 100)}%`}</span>
+      <button
+        type="button" onClick={onMute} disabled={disabled}
+        className={`size-6 flex items-center justify-center rounded hover:bg-white/10 ${muted ? 'text-red-400' : 'text-slate-400'}`}
+        title={muted ? `Unmute ${label}` : `Mute ${label}`} aria-pressed={muted}
+      >
+        <MaterialSymbol icon={muted ? 'volume_off' : 'volume_up'} className="text-sm" />
+      </button>
     </div>
   )
 }
