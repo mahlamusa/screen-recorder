@@ -18,6 +18,10 @@ serde_json = "1"
 libc = "0.2"
 x11rb = { version = "0.13", features = ["randr"] }
 
+# The webview's own WebKitGTK (same version Tauri uses), to allow camera access
+[target.'cfg(target_os = "linux")'.dependencies]
+webkit2gtk = { version = "2.0", features = ["v2_40"] }
+
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]

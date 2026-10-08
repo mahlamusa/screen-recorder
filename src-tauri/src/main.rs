@@ -513,6 +513,82 @@ async fn copy_image_to_clipboard(path: String) -> Result<(), String> {
     .await
 }
 
+// ── Cameras ─────────────────────────────────────────────────────────────────
+
+/// Let a window's web view use the camera and microphone. Tauri's Linux
+/// webview (WebKitGTK) leaves camera/microphone requests unanswered, and
+/// WebKitGTK treats those as denied: getUserMedia() fails and
+/// enumerateDevices() lists no cameras. The pages are the app's own, so
+/// camera, microphone and device-list requests are granted; screen-sharing
+/// requests are not (the app records the screen with ffmpeg).
+#[cfg(target_os = "linux")]
+fn allow_camera_and_microphone(window: &WebviewWindow) {
+    let _ = window.with_webview(|webview| {
+        use webkit2gtk::glib::prelude::Cast;
+        use webkit2gtk::{
+            DeviceInfoPermissionRequest, PermissionRequestExt, SettingsExt, UserMediaPermissionRequest,
+            UserMediaPermissionRequestExt, WebViewExt,
+        };
+        let view = webview.inner();
+        if let Some(settings) = WebViewExt::settings(&view) {
+            settings.set_enable_media_stream(true);
+        }
+        view.connect_permission_request(|_, request| {
+            if let Some(media) = request.downcast_ref::<UserMediaPermissionRequest>() {
+                if media.is_for_audio_device() || media.is_for_video_device() {
+                    request.allow();
+                    return true;
+                }
+                return false;
+            }
+            if request.downcast_ref::<DeviceInfoPermissionRequest>().is_some() {
+                request.allow();
+                return true;
+            }
+            false
+        });
+    });
+}
+
+/// A camera as Linux sees it (independent of the web view).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct SystemCamera {
+    name: String,
+    device: String,
+    /// Whether this user may open the device (/dev/videoN permissions)
+    accessible: bool,
+}
+
+/// Cameras from /sys/class/video4linux. Each camera usually exposes several
+/// nodes; only the first of each (index 0) delivers pictures.
+fn system_cameras(sysfs: &Path, dev: &Path) -> Vec<SystemCamera> {
+    let Ok(entries) = std::fs::read_dir(sysfs) else { return Vec::new() };
+    let mut cameras: Vec<SystemCamera> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let node = entry.file_name().to_string_lossy().to_string();
+            if !node.starts_with("video") {
+                return None;
+            }
+            let read = |file: &str| std::fs::read_to_string(entry.path().join(file)).ok().map(|s| s.trim().to_string());
+            if read("index").is_some_and(|i| i != "0") {
+                return None;
+            }
+            let device = dev.join(&node);
+            let accessible = std::fs::OpenOptions::new().read(true).open(&device).is_ok();
+            Some(SystemCamera { name: read("name").unwrap_or_else(|| node.clone()), device: device.to_string_lossy().to_string(), accessible })
+        })
+        .collect();
+    cameras.sort_by(|a, b| a.device.cmp(&b.device));
+    cameras
+}
+
+#[tauri::command]
+fn list_cameras() -> Vec<SystemCamera> {
+    system_cameras(Path::new("/sys/class/video4linux"), Path::new("/dev"))
+}
+
 /// Copy text (e.g. a file path) to the clipboard with wl-copy or xclip.
 #[tauri::command]
 async fn copy_text_to_clipboard(text: String) -> Result<(), String> {
@@ -1929,6 +2005,10 @@ fn main() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
             app.manage(Mutex::new(RecordingState::default()));
+            #[cfg(target_os = "linux")]
+            for window in app.webview_windows().values() {
+                allow_camera_and_microphone(window);
+            }
             app.manage(Mutex::new(video::ExportState::default()));
             app.manage(EditorVideo::default());
             app.manage(Mutex::new(EditorStatus::default()));
@@ -1991,6 +2071,7 @@ fn main() {
             show_countdown_window,
             open_folder,
             open_video_editor,
+            list_cameras,
             copy_text_to_clipboard,
             open_file,
             video_editor_current,
@@ -2012,6 +2093,26 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lists_one_entry_per_camera_from_sysfs() {
+        let root = std::env::temp_dir().join(format!("lc-v4l-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (sys, dev) = (root.join("sys"), root.join("dev"));
+        std::fs::create_dir_all(&dev).unwrap();
+        // Built-in camera: capture node video0 plus metadata node video1; USB webcam on video2
+        for (node, name, index) in [("video0", "Integrated Camera", "0"), ("video1", "Integrated Camera", "1"), ("video2", "USB Webcam C270", "0")] {
+            std::fs::create_dir_all(sys.join(node)).unwrap();
+            std::fs::write(sys.join(node).join("name"), format!("{}\n", name)).unwrap();
+            std::fs::write(sys.join(node).join("index"), index).unwrap();
+        }
+        std::fs::write(dev.join("video0"), "").unwrap(); // video2 has no device file: not accessible
+        std::fs::create_dir_all(sys.join("v4l-subdev0")).unwrap();
+        let cameras = system_cameras(&sys, &dev);
+        assert_eq!(cameras.iter().map(|c| (c.name.as_str(), c.accessible)).collect::<Vec<_>>(), vec![("Integrated Camera", true), ("USB Webcam C270", false)]);
+        assert!(system_cameras(&root.join("missing"), &dev).is_empty());
+        std::fs::remove_dir_all(&root).ok();
+    }
 
     #[test]
     fn settings_round_trip_uses_frontend_field_names() {
