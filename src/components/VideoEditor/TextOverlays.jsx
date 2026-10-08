@@ -11,23 +11,26 @@ const SNAP_PX = 6 // snap a dragged caption to the frame's centre lines
  * CSS pixels whose real size is `frameW`×`frameH`. Shown captions can be
  * dragged to move them; clicking one selects it.
  */
-export function TitlePreview({ titles, time, width, height, frameW, frameH, selectedId, onSelect, onMove }) {
+export function TitlePreview({ titles, time, playing = false, width, height, frameW, frameH, selectedId, onSelect, onMove }) {
   const canvasRef = useRef(null)
   const cache = useRef(new Map())
   const dragRef = useRef(null)
   const [guides, setGuides] = useState(null) // { x, y } centre lines shown while snapped
   const scale = frameW ? width / frameW : 0
+  const dpr = window.devicePixelRatio || 1
+  // While paused, the selected caption is shown whole (without its
+  // animation, even outside its time) so it can be seen while editing it
+  const still = playing ? null : selectedId
 
   useEffect(() => {
     const canvas = canvasRef.current
     if (!canvas || !width || !height) return
-    const dpr = window.devicePixelRatio || 1
     canvas.width = Math.round(width * dpr)
     canvas.height = Math.round(height * dpr)
     const ctx = canvas.getContext('2d')
     ctx.clearRect(0, 0, canvas.width, canvas.height)
-    drawTitles(ctx, titles, time, frameW, frameH, scale * dpr, cache.current)
-  }, [titles, time, width, height, frameW, frameH, scale])
+    drawTitles(ctx, titles, time, frameW, frameH, scale * dpr, cache.current, still)
+  }, [titles, time, width, height, frameW, frameH, scale, dpr, still])
 
   // Forget captions that were removed
   useEffect(() => {
@@ -37,13 +40,19 @@ export function TitlePreview({ titles, time, width, height, frameW, frameH, sele
 
   if (!width || !height) return null
   const shown = titlesAt(titles, time)
+  const edited = titles.find((t) => t.id === still && t.text.trim())
+  if (edited && !shown.includes(edited)) shown.push(edited)
 
   const begin = (e, title) => {
     e.stopPropagation()
     e.preventDefault()
     onSelect(title.id)
+    // From where it is drawn (kept inside the frame), so it never jumps
+    const box = titleBox(title, frameW, frameH, scale, cache.current, dpr)
     const s = styleOf(title)
-    dragRef.current = { id: title.id, startX: e.clientX, startY: e.clientY, x: s.x, y: s.y, moved: false }
+    const x = box ? (box.left + box.width / 2) / width : s.x
+    const y = box ? (box.top + box.height / 2) / height : s.y
+    dragRef.current = { id: title.id, startX: e.clientX, startY: e.clientY, x, y, moved: false }
     e.currentTarget.setPointerCapture(e.pointerId)
   }
   const move = (e) => {
@@ -75,7 +84,7 @@ export function TitlePreview({ titles, time, width, height, frameW, frameH, sele
       {guides?.x && <div className="absolute inset-y-0 left-1/2 w-px bg-accent/80" />}
       {guides?.y && <div className="absolute inset-x-0 top-1/2 h-px bg-accent/80" />}
       {shown.map((title) => {
-        const box = titleBox(title, frameW, frameH, scale, cache.current)
+        const box = titleBox(title, frameW, frameH, scale, cache.current, dpr)
         if (!box) return null
         const selected = title.id === selectedId
         return (

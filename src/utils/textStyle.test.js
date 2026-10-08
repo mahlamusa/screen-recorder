@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { DEFAULT_STYLE, animationAt, styleOf, wrapLines } from './textStyle'
+import { DEFAULT_STYLE, PRESETS, animationAt, styleOf, titleCentre, wrapLines } from './textStyle'
 
 const title = (patch) => ({ text: 'Hi', start: 1, end: 3, ...DEFAULT_STYLE, animDuration: 0.5, ...patch })
 
@@ -43,5 +43,22 @@ describe('caption style', () => {
     const ctx = { measureText: (s) => ({ width: s.length * 10 }) }
     expect(wrapLines(ctx, 'one two three four', 90)).toEqual(['one two', 'three', 'four'])
     expect(wrapLines(ctx, '  keep\nmy   breaks ', 200)).toEqual(['keep', 'my breaks'])
+  })
+})
+
+describe('caption placement', () => {
+  it('keeps a caption inside the frame', () => {
+    const t = { text: 'x', x: 0.98, y: 0.02 }
+    expect(titleCentre(t, 1000, 500, { width: 200, height: 100 })).toEqual({ x: 900, y: 50 })
+    expect(titleCentre({ ...t, x: 0.5, y: 0.5 }, 1000, 500, { width: 200, height: 100 })).toEqual({ x: 500, y: 250 })
+    // wider than the frame: centred
+    expect(titleCentre(t, 1000, 500, { width: 1200, height: 100 }).x).toBe(500)
+  })
+
+  it('has presets that change the look but never move the caption', () => {
+    for (const p of PRESETS) {
+      expect(p.style).not.toHaveProperty('x')
+      expect(p.style).not.toHaveProperty('y')
+    }
   })
 })

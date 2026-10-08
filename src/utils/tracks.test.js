@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { addTrack, defaultTracks, exportAudio, fadeGain, newAudioClip, placeAudio, removeTrack } from './tracks'
+import { addTrack, defaultTracks, exportAudio, exportOverlays, fadeGain, holds, newAudioClip, newOverlay, overlayRect, overlaysAt, placeAudio, removeTrack } from './tracks'
 
 describe('tracks', () => {
   it('keeps text on top, then the video, then audio', () => {
@@ -51,5 +51,54 @@ describe('audio clips', () => {
     const a = { ...newAudioClip(music, 'audio-1', 0, 30), volume: 0.8 }
     const b = newAudioClip(music, 'audio-2', 0, 30)
     expect(exportAudio(tracks, [a, b])).toEqual([{ path: '/m/song.mp3', start: 0, end: 30, at: 0, volume: 0.4, fadeIn: 1, fadeOut: 2 }])
+  })
+})
+
+describe('overlay video tracks', () => {
+  const picture = { path: '/p/logo.png', url: 'u', kind: 'image', duration: 0, width: 400, height: 200 }
+  const clip = { path: '/v/cam.mp4', url: 'u', kind: 'video', duration: 20, width: 640, height: 480 }
+
+  it('adds video tracks above the recording, newest on top', () => {
+    let { tracks, track } = addTrack(defaultTracks(), 'video')
+    expect(track).toMatchObject({ id: 'video-2', name: 'Video 2', hidden: false })
+    ;({ tracks } = addTrack(tracks, 'video'))
+    expect(tracks.map((t) => t.id)).toEqual(['text-1', 'video-3', 'video-2', 'video', 'audio-1'])
+  })
+
+  it('accepts each kind of item only on its own kind of track', () => {
+    const [text, main, audio] = defaultTracks()
+    const overlay = addTrack(defaultTracks(), 'video').track
+    expect(holds(text, 'title')).toBe(true)
+    expect(holds(audio, 'title')).toBe(false)
+    expect(holds(overlay, 'overlay')).toBe(true)
+    expect(holds(main, 'overlay')).toBe(false)
+    expect(holds(audio, 'audio')).toBe(true)
+  })
+
+  it('shows a picture for 5 s and a video for its length, in the corner', () => {
+    expect(newOverlay(picture, 'video-2', 2, 30)).toMatchObject({ kind: 'image', start: 0, end: 5, at: 2, w: 0.33 })
+    expect(newOverlay(clip, 'video-2', 0, 8)).toMatchObject({ kind: 'video', end: 8, sourceDuration: 20 })
+    // a picture can be stretched as long as wanted
+    const p = newOverlay(picture, 'video-2', 0, 30)
+    expect(placeAudio(p, 'end', { start: 0, end: 600 }).end).toBe(600)
+  })
+
+  it('sizes overlays in even pixels, keeping their shape', () => {
+    const o = { ...newOverlay(picture, 'video-2', 0, 30), w: 0.25, x: 0.5, y: 0.5 }
+    expect(overlayRect(o, 1280, 720)).toEqual({ width: 320, height: 160, x: 640, y: 360 })
+    expect(overlayRect({ ...o, w: 0.001 }, 1280, 720).width).toBe(2)
+  })
+
+  it('draws lower tracks first and leaves hidden tracks out', () => {
+    let { tracks } = addTrack(defaultTracks(), 'video') // video-2
+    ;({ tracks } = addTrack(tracks, 'video')) // video-3, on top
+    const low = newOverlay(picture, 'video-2', 0, 30)
+    const high = newOverlay(clip, 'video-3', 0, 30)
+    expect(overlaysAt(tracks, [high, low], 1).map((o) => o.id)).toEqual([low.id, high.id])
+    expect(overlaysAt(tracks, [high, low], 6).map((o) => o.id)).toEqual([high.id]) // the picture has ended
+    const hidden = tracks.map((t) => (t.id === 'video-3' ? { ...t, hidden: true } : t))
+    expect(exportOverlays(hidden, [high, low], 1280, 720)).toEqual([
+      { path: '/p/logo.png', kind: 'image', start: 0, end: 5, at: 0, width: 422, height: 212, x: 998, y: 158 },
+    ])
   })
 })

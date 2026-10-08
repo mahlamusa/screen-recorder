@@ -1,32 +1,36 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { clamp, formatTimecode } from '../../utils/videoEdit'
 import { clipEnd, clipLength, gaps, moveClip, snap, snapPoints, timelineEnd, trimClip } from '../../utils/clips'
-import { TRACK_KINDS, audioEnd, placeAudio } from '../../utils/tracks'
+import { TRACK_KINDS, audioEnd, holds, placeAudio } from '../../utils/tracks'
 import { MaterialSymbol } from '../ui/MaterialSymbol'
 
 const SNAP_PX = 8
 const ROW_HEIGHT = { text: 28, video: 64, audio: 44 }
 const ROW_GAP = 4
+const rowHeight = (track) => (track.kind === 'video' && !track.main ? 44 : ROW_HEIGHT[track.kind])
 
 /**
- * Multi-track timeline. Rows, top to bottom: text tracks (captions), the
- * video track (the recording's clips) and audio tracks (music, sounds).
- * A header column names each track, with mute / add / remove buttons.
+ * Multi-track timeline. Rows, top to bottom: text tracks (captions), video
+ * tracks (overlay tracks with videos and pictures, then the main track
+ * with the recording's clips) and audio tracks (music, sounds). A header
+ * column names each track, with add / mute / hide / remove buttons.
  *
- * Video clips — select tool: click to move the playhead or select a clip,
- * Shift+drag to select a range, drag a selected clip's edges to trim it;
- * move tool: drag a clip anywhere (drop onto clips to insert).
- * Captions and audio clips: drag to move (also onto another track of the
- * same kind), drag their edges to change where they start and end.
+ * Recording clips: click to select (and move the playhead there), drag to
+ * move anywhere on the track (drop onto clips to insert); with the select
+ * tool, drag a selected clip's edges to trim it. Shift+drag selects a
+ * range; drag on the ruler to move the playhead.
+ * Captions, overlays and audio clips: drag to move — anywhere on their
+ * track, or onto another track of the same kind — and drag their edges to
+ * change where they start and end.
  * Drags are previewed and committed on release.
  * Zoomed in (`zoom` > 1) it scrolls sideways and follows the playhead;
  * Ctrl+wheel zooms around the pointer.
  */
 export function Timeline({
-  span, sourceDuration, fps, time, tracks, clips, titles, audioClips, peaks = {}, selection, selected, tool, thumbs,
+  span, sourceDuration, fps, time, tracks, clips, titles, audioClips, overlays = [], peaks = {}, selection, selected, tool, thumbs,
   zoom = 1, maxZoom = 1, playing = false, status,
-  onZoomChange, onSeek, onSelectionChange, onSelect, onClipsChange, onTitleChange, onAudioChange,
-  onTrackChange, onAddTrack, onRemoveTrack, onAddMusic,
+  onZoomChange, onSeek, onSelectionChange, onSelect, onClipsChange, onTitleChange, onAudioChange, onOverlayChange,
+  onTrackChange, onAddTrack, onRemoveTrack, onAddMusic, onAddOverlay,
 }) {
   const scrollRef = useRef(null)
   const trackRef = useRef(null)
@@ -41,6 +45,7 @@ export function Timeline({
     timelineEnd(shownClips),
     ...titles.map((t) => t.end),
     ...audioClips.map(audioEnd),
+    ...overlays.map(audioEnd),
     itemPreview?.end || 0,
   ]
   const length = Math.max(span, ...ends, 0.1)
@@ -60,15 +65,16 @@ export function Timeline({
     ...clips.flatMap((c) => [c.at, clipEnd(c)]),
     ...titles.filter((t) => t.id !== exceptId).flatMap((t) => [t.start, t.end]),
     ...audioClips.filter((c) => c.id !== exceptId).flatMap((c) => [c.at, audioEnd(c)]),
+    ...overlays.filter((o) => o.id !== exceptId).flatMap((o) => [o.at, audioEnd(o)]),
   ]
 
-  /** The track row under the pointer, if it holds items of `kind`. */
-  const trackUnder = (x, y, kind) => {
+  /** The track row under the pointer, if it can hold items of `itemKind` ('title' | 'audio' | 'overlay'). */
+  const trackUnder = (x, y, itemKind) => {
     for (const el of document.elementsFromPoint(x, y)) {
       const id = el.dataset?.trackId
       if (id) {
         const track = tracks.find((t) => t.id === id)
-        return track?.kind === kind ? track.id : null
+        return holds(track, itemKind) ? track.id : null
       }
     }
     return null
@@ -81,8 +87,11 @@ export function Timeline({
     e.currentTarget.setPointerCapture?.(e.pointerId)
     const t = timeAt(e.clientX)
     setAddMenu(false)
-    if (kind === 'clip' && tool === 'move') {
+    // A recording clip: select it; dragging it moves it (a click with the
+    // select tool also moves the playhead there)
+    if (kind === 'clip' && !e.shiftKey) {
       onSelect({ kind: 'clip', id: target.id })
+      if (tool === 'select') onSeek(t)
       dragRef.current = { kind: 'move', id: target.id, offset: t - target.at, startX: e.clientX, startY: e.clientY }
       return
     }
@@ -95,7 +104,7 @@ export function Timeline({
       return
     }
     if (kind.startsWith('item')) {
-      // Captions and audio clips: target = { kind: 'title'|'audio', item }
+      // Captions, audio clips and overlays: target = { kind: 'title'|'audio'|'overlay', item }
       const { item } = target
       const start = target.kind === 'title' ? item.start : item.at
       const end = target.kind === 'title' ? item.end : audioEnd(item)
@@ -103,8 +112,8 @@ export function Timeline({
       dragRef.current = { kind, itemKind: target.kind, item, start, end, offset: t - start, startX: e.clientX, startY: e.clientY }
       return
     }
-    // Track or video clip body with the select tool
-    onSelect(kind === 'clip' ? { kind: 'clip', id: target.id } : null)
+    // Empty track space (deselects), the ruler, or Shift on a clip
+    if (kind === 'track') onSelect(null)
     if (e.shiftKey) {
       dragRef.current = { kind: 'select', origin: t }
       onSelectionChange({ start: t, end: t })
@@ -155,10 +164,10 @@ export function Timeline({
       }
       // Dragged onto another track of the same kind
       const trackId = (drag.kind === 'item' && trackUnder(e.clientX, e.clientY, drag.itemKind)) || drag.item.trackId
-      if (drag.itemKind === 'audio') {
+      if (drag.itemKind === 'audio' || drag.itemKind === 'overlay') {
         const edge = drag.kind === 'item' ? 'move' : drag.kind === 'item-start' ? 'start' : 'end'
         const clip = { ...placeAudio(drag.item, edge, range), trackId }
-        setPreview({ item: { kind: 'audio', id: clip.id, start: clip.at, end: audioEnd(clip), trackId, clip } })
+        setPreview({ item: { kind: drag.itemKind, id: clip.id, start: clip.at, end: audioEnd(clip), trackId, clip } })
       } else {
         setPreview({ item: { kind: 'title', id: drag.item.id, ...range, trackId } })
       }
@@ -179,8 +188,10 @@ export function Timeline({
     }
     if (drag.kind.startsWith('item') && drag.moved && itemPreview) {
       const verb = drag.kind === 'item' ? 'moved' : 'trimmed'
-      if (itemPreview.kind === 'audio') onAudioChange(itemPreview.id, itemPreview.clip, `Audio ${verb}`)
-      else onTitleChange(itemPreview.id, { start: itemPreview.start, end: itemPreview.end, trackId: itemPreview.trackId }, `Caption ${verb}`)
+      const moved = itemPreview.trackId !== drag.item.trackId ? ` to ${tracks.find((t) => t.id === itemPreview.trackId)?.name}` : ''
+      if (itemPreview.kind === 'audio') onAudioChange(itemPreview.id, itemPreview.clip, `Audio ${verb}${moved}`)
+      else if (itemPreview.kind === 'overlay') onOverlayChange(itemPreview.id, itemPreview.clip, `${itemPreview.clip.name} ${verb}${moved}`)
+      else onTitleChange(itemPreview.id, { start: itemPreview.start, end: itemPreview.end, trackId: itemPreview.trackId }, `Caption ${verb}${moved}`)
     }
     setPreview(null)
   }
@@ -243,6 +254,7 @@ export function Timeline({
   // Items per track, with the dragged one where it's being dragged to
   const shownTitles = titles.map((t) => (itemPreview?.kind === 'title' && itemPreview.id === t.id ? { ...t, start: itemPreview.start, end: itemPreview.end, trackId: itemPreview.trackId } : t))
   const shownAudio = audioClips.map((c) => (itemPreview?.kind === 'audio' && itemPreview.id === c.id ? itemPreview.clip : c))
+  const shownOverlays = overlays.map((o) => (itemPreview?.kind === 'overlay' && itemPreview.id === o.id ? itemPreview.clip : o))
 
   const renderRow = (track) => {
     if (track.kind === 'text') {
@@ -293,7 +305,34 @@ export function Timeline({
         </>
       )
     }
-    // The video track
+    if (!track.main) {
+      // An overlay video track: videos and pictures shown over the recording
+      const items = shownOverlays.filter((o) => o.trackId === track.id)
+      return (
+        <>
+          {items.length === 0 && (
+            <span className="absolute left-2 inset-y-0 flex items-center text-[10px] text-slate-500 pointer-events-none whitespace-nowrap">Add a video or picture with the + button on the left</span>
+          )}
+          {items.map((o) => (
+            <div
+              key={o.id}
+              onPointerDown={begin('item', { kind: 'overlay', item: o })}
+              className={`absolute inset-y-0.5 rounded bg-sky-700/80 hover:bg-sky-700 overflow-hidden flex items-center gap-1.5 pr-2 cursor-grab active:cursor-grabbing ring-2 ${isSelected('overlay', o.id) ? 'ring-white z-10' : 'ring-transparent'} ${track.hidden ? 'opacity-40' : ''}`}
+              style={{ left: pct(o.at), width: width(o.at, audioEnd(o)) }}
+              title={`${o.name} · ${formatTimecode(o.at)}–${formatTimecode(audioEnd(o))} · drag to move, drag edges to ${o.kind === 'image' ? 'resize' : 'trim'}`}
+            >
+              {o.kind === 'image'
+                ? <img src={o.url} alt="" draggable={false} className="h-full w-10 flex-shrink-0 object-cover pointer-events-none" />
+                : <MaterialSymbol icon="movie" className="text-base text-white/80 ml-1.5 flex-shrink-0" />}
+              <span className="truncate text-[10px] text-white/90 pointer-events-none">{o.name}</span>
+              <EdgeHandle side="left" onPointerDown={begin('item-start', { kind: 'overlay', item: o })} />
+              <EdgeHandle side="right" onPointerDown={begin('item-end', { kind: 'overlay', item: o })} />
+            </div>
+          ))}
+        </>
+      )
+    }
+    // The main video track: the recording's clips
     return (
       <>
         {gaps(shownClips).map((g) => (
@@ -313,9 +352,9 @@ export function Timeline({
             <div
               key={clip.id}
               onPointerDown={begin('clip', clip)}
-              className={`absolute inset-y-0 rounded-md overflow-hidden ring-2 transition-shadow ${sel ? 'ring-accent z-10' : 'ring-black/40'} ${moving ? 'opacity-80 shadow-2xl shadow-black z-20' : ''} ${tool === 'move' ? 'cursor-grab active:cursor-grabbing' : ''}`}
+              className={`absolute inset-y-0 rounded-md overflow-hidden ring-2 transition-shadow cursor-grab active:cursor-grabbing ${sel ? 'ring-accent z-10' : 'ring-black/40'} ${moving ? 'opacity-80 shadow-2xl shadow-black z-20' : ''}`}
               style={{ left: pct(clip.at), width: width(clip.at, clipEnd(clip)) }}
-              title={`${formatTimecode(clip.start)}–${formatTimecode(clip.end)} of the recording · ${formatTimecode(clipLength(clip))}`}
+              title={`${formatTimecode(clip.start)}–${formatTimecode(clip.end)} of the recording · ${formatTimecode(clipLength(clip))} · drag to move`}
             >
               <div className={`absolute inset-0 flex bg-slate-700 pointer-events-none ${track.muted ? '' : ''}`}>
                 {thumbsFor(clip).map((src, i) => (src
@@ -368,10 +407,12 @@ export function Timeline({
               <TrackHeader
                 key={track.id}
                 track={track}
-                height={ROW_HEIGHT[track.kind]}
+                height={rowHeight(track)}
                 onToggleMute={() => onTrackChange(track.id, { muted: !track.muted }, track.muted ? `${track.name} unmuted` : `${track.name} muted`)}
+                onToggleHidden={() => onTrackChange(track.id, { hidden: !track.hidden }, track.hidden ? `${track.name} shown` : `${track.name} hidden (also in the export)`)}
                 onRemove={() => onRemoveTrack(track.id)}
                 onAddMusic={() => onAddMusic(track.id)}
+                onAddOverlay={() => onAddOverlay(track.id)}
               />
             ))}
           </div>
@@ -380,14 +421,14 @@ export function Timeline({
               type="button"
               onClick={() => setAddMenu((v) => !v)}
               className="w-full h-7 flex items-center justify-center gap-1 rounded-md text-[11px] text-slate-400 hover:text-white hover:bg-white/10 ring-1 ring-white/10"
-              title="Add a text or audio track"
+              title="Add a text, video or audio track"
               aria-expanded={addMenu}
             >
               <MaterialSymbol icon="add" className="text-sm" /> Add track
             </button>
             {addMenu && (
               <div className="absolute left-0 bottom-8 z-40 w-40 rounded-lg bg-slate-800 ring-1 ring-white/10 shadow-xl py-1" role="menu">
-                {['text', 'audio'].map((kind) => (
+                {['text', 'video', 'audio'].map((kind) => (
                   <button
                     key={kind}
                     type="button"
@@ -405,9 +446,9 @@ export function Timeline({
 
         {/* Tracks */}
         <div ref={scrollRef} className={`flex-1 min-w-0 ${zoom > 1 ? 'overflow-x-auto pb-1' : 'overflow-hidden'}`}>
-          <div style={{ width: `${zoom * 100}%` }}>
-            {/* Ruler */}
-            <div className="relative h-5 text-[10px] font-mono text-slate-500">
+          <div style={{ width: `${zoom * 100}%` }} onPointerMove={move} onPointerUp={end} onPointerCancel={end}>
+            {/* Ruler: drag on it to move the playhead */}
+            <div className="relative h-5 text-[10px] font-mono text-slate-500 cursor-ew-resize" onPointerDown={begin('ruler')} title="Drag to move the playhead">
               {ticks.map((t) => (
                 <span
                   key={t}
@@ -418,14 +459,21 @@ export function Timeline({
                   {formatTimecode(t).replace(step < 1 ? /\d$/ : /\.\d\d$/, '')}
                 </span>
               ))}
+              {selection && (
+                <div
+                  className="absolute bottom-0 h-1.5 rounded-sm bg-accent z-10"
+                  style={{ left: pct(selection.start), width: width(selection.start, selection.end) }}
+                  title={`Selected ${formatTimecode(selection.start)}–${formatTimecode(selection.end)} · drag the ends to change it`}
+                >
+                  <SelectionHandle side="left" onPointerDown={begin('sel-start')} />
+                  <SelectionHandle side="right" onPointerDown={begin('sel-end')} />
+                </div>
+              )}
             </div>
 
             <div
               ref={trackRef}
               onPointerDown={begin('track')}
-              onPointerMove={move}
-              onPointerUp={end}
-              onPointerCancel={end}
               className={`relative flex flex-col ${tool === 'move' ? 'cursor-default' : 'cursor-pointer'}`}
               style={{ gap: ROW_GAP }}
             >
@@ -434,21 +482,19 @@ export function Timeline({
                   key={track.id}
                   data-track-id={track.id}
                   className={`relative rounded-md ring-1 ${track.kind === 'video' ? 'bg-slate-800/60 ring-white/10' : 'bg-slate-800/40 ring-white/5'}`}
-                  style={{ height: ROW_HEIGHT[track.kind] }}
+                  style={{ height: rowHeight(track) }}
                 >
                   {renderRow(track)}
                 </div>
               ))}
 
-              {/* Selection (across all tracks) */}
+              {/* The selected time range: a faint band across the tracks
+                  (its handles are on the ruler, so it never looks like an item) */}
               {selection && (
                 <div
-                  className="absolute inset-y-0 bg-accent/20 border-y-2 border-accent z-20 pointer-events-none"
+                  className="absolute inset-y-0 bg-white/[0.07] border-x border-dashed border-accent/80 z-20 pointer-events-none"
                   style={{ left: pct(selection.start), width: width(selection.start, selection.end) }}
-                >
-                  <SelectionHandle side="left" onPointerDown={begin('sel-start')} />
-                  <SelectionHandle side="right" onPointerDown={begin('sel-end')} />
-                </div>
+                />
               )}
 
               {/* Playhead (across all tracks) */}
@@ -463,7 +509,7 @@ export function Timeline({
   )
 }
 
-function TrackHeader({ track, height, onToggleMute, onRemove, onAddMusic }) {
+function TrackHeader({ track, height, onToggleMute, onToggleHidden, onRemove, onAddMusic, onAddOverlay }) {
   const { icon } = TRACK_KINDS[track.kind]
   const small = 'size-5 flex-shrink-0 flex items-center justify-center rounded text-slate-400 hover:text-white hover:bg-white/10'
   return (
@@ -474,6 +520,22 @@ function TrackHeader({ track, height, onToggleMute, onRemove, onAddMusic }) {
         <button type="button" onClick={onAddMusic} className={small} title={`Add music or a sound to ${track.name}`}>
           <MaterialSymbol icon="library_music" className="text-sm" />
         </button>
+      )}
+      {track.kind === 'video' && !track.main && (
+        <>
+          <button type="button" onClick={onAddOverlay} className={small} title={`Add a video or picture to ${track.name}`}>
+            <MaterialSymbol icon="add_photo_alternate" className="text-sm" />
+          </button>
+          <button
+            type="button"
+            onClick={onToggleHidden}
+            className={`${small} ${track.hidden ? 'text-red-400' : ''}`}
+            title={track.hidden ? `Show ${track.name}` : `Hide ${track.name} (also in the export)`}
+            aria-pressed={!!track.hidden}
+          >
+            <MaterialSymbol icon={track.hidden ? 'visibility_off' : 'visibility'} className="text-sm" />
+          </button>
+        </>
       )}
       {(track.kind === 'audio' || track.main) && (
         <button
@@ -565,9 +627,9 @@ function SelectionHandle({ side, onPointerDown }) {
     <div
       onPointerDown={onPointerDown}
       title={side === 'left' ? 'Drag to move the In point' : 'Drag to move the Out point'}
-      className={`absolute inset-y-0 w-3 cursor-ew-resize bg-accent pointer-events-auto flex items-center justify-center ${side === 'left' ? '-left-1.5 rounded-l' : '-right-1.5 rounded-r'}`}
+      className={`absolute bottom-0 h-4 w-2.5 cursor-ew-resize bg-accent rounded-sm pointer-events-auto flex items-center justify-center ${side === 'left' ? '-left-1' : '-right-1'}`}
     >
-      <div className="w-0.5 h-5 bg-white/80 rounded" />
+      <div className="w-px h-2.5 bg-white/80" />
     </div>
   )
 }

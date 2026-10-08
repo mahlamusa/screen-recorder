@@ -46,14 +46,14 @@ export const DEFAULT_STYLE = {
   animDuration: 0.4,
 }
 
-/** One-click looks for the style panel (patches over the caption's style). */
+/** One-click looks for the style panel (patches over the caption's style; they never move it). */
 export const PRESETS = [
   { id: 'classic', label: 'Classic', style: { fill: 'solid', color: '#ffffff', outline: 0, shadow: 'none', box: true, boxColor: '#000000', boxOpacity: 0.55, font: 'sans', bold: true, italic: false } },
   { id: 'outline', label: 'Outline', style: { fill: 'solid', color: '#ffe14d', outline: 0.12, outlineColor: '#000000', shadow: 'none', box: false, font: 'sans', bold: true } },
   { id: 'gradient', label: 'Gradient', style: { fill: 'gradient', color: '#ffd166', color2: '#ef476f', angle: 90, outline: 0, shadow: 'drop', shadowColor: '#000000', box: false, bold: true } },
   { id: 'neon', label: 'Neon', style: { fill: 'solid', color: '#7df9ff', outline: 0, shadow: 'glow', shadowColor: '#00c8ff', box: false, bold: true, font: 'sans' } },
-  { id: 'title', label: 'Title', style: { fill: 'gradient', color: '#ffffff', color2: '#b8b6ff', angle: 180, outline: 0.04, outlineColor: '#1b1a4a', shadow: 'drop', shadowColor: '#000000', box: false, font: 'serif', bold: true, size: 0.11, y: 0.5 } },
-  { id: 'lower', label: 'Lower third', style: { fill: 'solid', color: '#ffffff', outline: 0, shadow: 'none', box: true, boxColor: '#110df2', boxOpacity: 0.85, font: 'sans', bold: true, size: 0.05, x: 0.3, y: 0.82, align: 'left', animIn: 'slide-right', animOut: 'slide-right' } },
+  { id: 'title', label: 'Title', style: { fill: 'gradient', color: '#ffffff', color2: '#b8b6ff', angle: 180, outline: 0.04, outlineColor: '#1b1a4a', shadow: 'drop', shadowColor: '#000000', box: false, font: 'serif', bold: true, size: 0.11 } },
+  { id: 'lower', label: 'Lower third', style: { fill: 'solid', color: '#ffffff', outline: 0, shadow: 'none', box: true, boxColor: '#110df2', boxOpacity: 0.85, font: 'sans', bold: true, size: 0.05, align: 'left', animIn: 'slide-right', animOut: 'slide-right' } },
 ]
 
 /** The caption's style with defaults filled in. */
@@ -207,30 +207,46 @@ export function renderTitle(title, frameW, frameH) {
   return { canvas, width, height }
 }
 
-/** Where a rendered caption's centre goes on the frame, in pixels. */
-export const titleCentre = (title, frameW, frameH) => {
+/**
+ * Where a rendered caption's centre goes on the frame, in pixels: at its
+ * position, moved in just enough to keep it inside the frame (so a caption
+ * that grows, or sits near an edge, stays fully visible).
+ */
+export function titleCentre(title, frameW, frameH, rendered) {
   const s = styleOf(title)
-  return { x: s.x * frameW, y: s.y * frameH }
+  const keep = (c, size, frame) => (size >= frame ? frame / 2 : Math.min(Math.max(c, size / 2), frame - size / 2))
+  return {
+    x: keep(s.x * frameW, rendered?.width || 0, frameW),
+    y: keep(s.y * frameH, rendered?.height || 0, frameH),
+  }
+}
+
+/** renderTitle, kept in `cache` (a Map by caption id) until the caption or the size changes. */
+function cachedRender(title, frameW, frameH, cache) {
+  const key = JSON.stringify([title, Math.round(frameW), Math.round(frameH)])
+  let entry = cache.get(title.id)
+  if (!entry || entry.key !== key) {
+    entry = { key, rendered: renderTitle(title, frameW, frameH) }
+    cache.set(title.id, entry)
+  }
+  return entry.rendered
 }
 
 /**
  * Draw the captions shown at time t onto ctx (a frameW×frameH frame scaled
  * by `scale`). `cache` (a Map) keeps rendered captions between frames.
+ * `still` (a caption id) is drawn fully, without its animation, even
+ * outside its time — the caption being edited stays in view.
  */
-export function drawTitles(ctx, titles, t, frameW, frameH, scale, cache) {
+export function drawTitles(ctx, titles, t, frameW, frameH, scale, cache, still = null) {
   for (const title of titles) {
-    if (!(t >= title.start && t < title.end) || !title.text?.trim()) continue
-    const key = JSON.stringify([title, Math.round(frameW * scale), Math.round(frameH * scale)])
-    let image = cache.get(title.id)
-    if (!image || image.key !== key) {
-      image = { key, rendered: renderTitle(title, frameW * scale, frameH * scale) }
-      cache.set(title.id, image)
-    }
-    const r = image.rendered
+    const isStill = title.id === still
+    if ((!isStill && !(t >= title.start && t < title.end)) || !title.text?.trim()) continue
+    const r = cachedRender(title, frameW * scale, frameH * scale, cache)
     if (!r) continue
-    const a = animationAt(title, t)
+    const a = isStill ? { alpha: 1, dx: 0, dy: 0, scale: 1, reveal: 1 } : animationAt(title, t)
     if (a.alpha <= 0 || a.reveal <= 0) continue
-    const c = titleCentre(title, frameW * scale, frameH * scale)
+    const c = titleCentre(title, frameW * scale, frameH * scale, r)
     const w = r.width * a.scale
     const h = r.height * a.scale
     const x = c.x + a.dx * frameW * scale - w / 2
@@ -247,13 +263,16 @@ export function drawTitles(ctx, titles, t, frameW, frameH, scale, cache) {
   }
 }
 
-/** Box of a caption on a frame shown at `scale` (for dragging it in the preview). */
-export function titleBox(title, frameW, frameH, scale, cache) {
-  const entry = cache.get(title.id)
-  const r = entry?.rendered || renderTitle(title, frameW * scale, frameH * scale)
+/**
+ * Box of a caption, in CSS pixels, on a frame shown at `scale` and drawn
+ * at `scale` × `dpr` (for dragging it in the preview).
+ */
+export function titleBox(title, frameW, frameH, scale, cache, dpr = 1) {
+  const s = scale * dpr
+  const r = cachedRender(title, frameW * s, frameH * s, cache)
   if (!r) return null
-  const c = titleCentre(title, frameW * scale, frameH * scale)
-  return { left: c.x - r.width / 2, top: c.y - r.height / 2, width: r.width, height: r.height }
+  const c = titleCentre(title, frameW * s, frameH * s, r)
+  return { left: (c.x - r.width / 2) / dpr, top: (c.y - r.height / 2) / dpr, width: r.width / dpr, height: r.height / dpr }
 }
 
 /**
@@ -265,7 +284,7 @@ export function exportTitles(titles, frameW, frameH) {
     const r = renderTitle(title, frameW, frameH)
     if (!r || title.end - title.start < 0.01) return []
     const s = styleOf(title)
-    const c = titleCentre(title, frameW, frameH)
+    const c = titleCentre(title, frameW, frameH, r)
     return [{
       image: r.canvas.toDataURL('image/png'),
       start: title.start,

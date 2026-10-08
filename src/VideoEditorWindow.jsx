@@ -6,7 +6,8 @@ import { MaterialSymbol } from './components/ui/MaterialSymbol'
 import { Toggle } from './components/ui/Toggle'
 import { Timeline } from './components/VideoEditor/Timeline'
 import { TitlePreview, TitlesPanel } from './components/VideoEditor/TextOverlays'
-import { addTrack, audioEnd, defaultTracks, exportAudio, fadeGain, newAudioClip, removeTrack } from './utils/tracks'
+import { addTrack, audioEnd, defaultTracks, exportAudio, exportOverlays, fadeGain, newAudioClip, newOverlay, removeTrack } from './utils/tracks'
+import { OverlayLayer } from './components/VideoEditor/OverlayLayer'
 import { exportTitles } from './utils/textStyle'
 import { useTauriEvent } from './hooks/useTauriEvent'
 import { hideWindow } from './utils/windows'
@@ -87,6 +88,7 @@ function VideoEditorWindow() {
   const [selected, setSelected] = useState(null) // { kind: 'clip' | 'title' | 'audio', id }
   const [tracks, setTracks] = useState(defaultTracks)
   const [audioClips, setAudioClips] = useState([])
+  const [overlays, setOverlays] = useState([]) // videos and pictures on the overlay video tracks
   const [peaks, setPeaks] = useState({}) // waveform per sound file
   const audioRefs = useRef({}) // <audio> per audio clip, for the preview
   const [tool, setTool] = useState('select') // select | move
@@ -117,11 +119,12 @@ function VideoEditorWindow() {
   const selectedClip = selected?.kind === 'clip' ? selected.id : null
   const selectedTitle = selected?.kind === 'title' ? selected.id : null
   const selectedAudio = selected?.kind === 'audio' ? audioClips.find((c) => c.id === selected.id) : null
+  const selectedOverlay = selected?.kind === 'overlay' ? overlays.find((o) => o.id === selected.id) : null
   const mainTrack = tracks.find((t) => t.main) || { volume: 1, muted: false }
   const edited = info && clips.length > 0 && !isUnedited(clips, duration)
   // Empty captions are not exported, so they are not edits to lose
-  const hasEdits = !!info && (edited || titles.some((t) => t.text.trim()) || audioClips.length > 0 || mainTrack.muted || mainTrack.volume !== 1)
-  const editsKey = JSON.stringify({ clips: clips.map(({ start, end, at }) => ({ start, end, at })), titles, audio: exportAudio(tracks, audioClips), main: [mainTrack.muted, mainTrack.volume] })
+  const hasEdits = !!info && (edited || titles.some((t) => t.text.trim()) || audioClips.length > 0 || overlays.length > 0 || mainTrack.muted || mainTrack.volume !== 1)
+  const editsKey = JSON.stringify({ clips: clips.map(({ start, end, at }) => ({ start, end, at })), titles, audio: exportAudio(tracks, audioClips), overlays: exportOverlays(tracks, overlays, 1000, 1000), main: [mainTrack.muted, mainTrack.volume] })
   const unexported = hasEdits && exportedEdits !== editsKey
   // The exported video ends where the last clip ends (captions past it are cut off)
   const resultLength = timelineEnd(clips)
@@ -162,6 +165,7 @@ function VideoEditorWindow() {
     setSelected(null)
     setTracks(defaultTracks())
     setAudioClips([])
+    setOverlays([])
     setPeaks({})
     setHistory({ past: [], future: [] })
     setSelection(null)
@@ -257,7 +261,7 @@ function VideoEditorWindow() {
       return false
     }
     const final = autoClose ? closeGaps(next) : next
-    setHistory((h) => ({ past: [...h.past, { clips, audioClips }], future: [] }))
+    setHistory((h) => ({ past: [...h.past, { clips, audioClips, overlays }], future: [] }))
     setClips(final)
     if (!keepSelection) setSelection(null)
     if (selectedClip && !final.some((c) => c.id === selectedClip)) setSelected(null)
@@ -269,9 +273,17 @@ function VideoEditorWindow() {
 
   /** Apply an edit to the audio clips, with undo. */
   const applyAudio = (next, message) => {
-    setHistory((h) => ({ past: [...h.past, { clips, audioClips }], future: [] }))
+    setHistory((h) => ({ past: [...h.past, { clips, audioClips, overlays }], future: [] }))
     setAudioClips(next)
     if (selectedAudio && !next.some((c) => c.id === selectedAudio.id)) setSelected(null)
+    say(message)
+  }
+
+  /** Apply an edit to the overlays (videos and pictures), with undo. */
+  const applyOverlays = (next, message) => {
+    setHistory((h) => ({ past: [...h.past, { clips, audioClips, overlays }], future: [] }))
+    setOverlays(next)
+    if (selectedOverlay && !next.some((o) => o.id === selectedOverlay.id)) setSelected(null)
     say(message)
   }
 
@@ -292,6 +304,7 @@ function VideoEditorWindow() {
     if (hasSelection) return cut()
     if (selectedTitle) return removeTitle(selectedTitle)
     if (selectedAudio) return applyAudio(audioClips.filter((c) => c.id !== selectedAudio.id), `${selectedAudio.name} removed`)
+    if (selectedOverlay) return applyOverlays(overlays.filter((o) => o.id !== selectedOverlay.id), `${selectedOverlay.name} removed`)
     if (!selectedClip) return say('Click a clip to select it (or select a part), then delete', 'error')
     if (applyEdit(deleteClip(clips, selectedClip), autoClose ? 'Clip deleted' : 'Clip deleted — the gap can be closed with Close gaps')) setSelected(null)
   }
@@ -310,7 +323,7 @@ function VideoEditorWindow() {
     const on = !autoClose
     setAutoClose(on)
     if (on && gapList.length) {
-      setHistory((h) => ({ past: [...h.past, { clips, audioClips }], future: [] }))
+      setHistory((h) => ({ past: [...h.past, { clips, audioClips, overlays }], future: [] }))
       setClips(closeGaps(clips))
       say('Auto close gaps on — gaps closed, and future cuts close up automatically')
     } else {
@@ -324,16 +337,17 @@ function VideoEditorWindow() {
   const restore = (state) => {
     setClips(state.clips)
     setAudioClips(state.audioClips)
+    setOverlays(state.overlays || [])
   }
   const undo = () => {
     if (history.past.length === 0) return say('Nothing to undo')
-    setHistory((h) => ({ past: h.past.slice(0, -1), future: [{ clips, audioClips }, ...h.future] }))
+    setHistory((h) => ({ past: h.past.slice(0, -1), future: [{ clips, audioClips, overlays }, ...h.future] }))
     restore(history.past[history.past.length - 1])
     say('Undone')
   }
   const redo = () => {
     if (history.future.length === 0) return say('Nothing to redo')
-    setHistory((h) => ({ past: [...h.past, { clips, audioClips }], future: h.future.slice(1) }))
+    setHistory((h) => ({ past: [...h.past, { clips, audioClips, overlays }], future: h.future.slice(1) }))
     restore(history.future[0])
     say('Redone')
   }
@@ -357,11 +371,12 @@ function VideoEditorWindow() {
   const onAddTrack = (kind) => {
     const { tracks: next, track } = addTrack(tracks, kind)
     setTracks(next)
-    say(`${track.name} added${kind === 'audio' ? ' — add music with its ♪ button' : ''}`)
+    const hint = { audio: ' — add music with its ♪ button', video: ' — add a video or picture with its + button' }[kind] || ''
+    say(`${track.name} added${hint}`)
   }
   const onRemoveTrack = (id) => {
     const track = tracks.find((t) => t.id === id)
-    const used = titles.some((t) => t.trackId === id) || audioClips.some((c) => c.trackId === id)
+    const used = [...titles, ...audioClips, ...overlays].some((x) => x.trackId === id)
     if (used) return say(`Move or delete what's on ${track.name} first`, 'error')
     setTracks(removeTrack(tracks, id))
     say(`${track.name} removed`)
@@ -372,6 +387,44 @@ function VideoEditorWindow() {
   }
   const onAudioChange = (id, clip, message) => applyAudio(audioClips.map((c) => (c.id === id ? clip : c)), message)
   const updateAudioClip = (id, patch) => setAudioClips((list) => list.map((c) => (c.id === id ? { ...c, ...patch } : c)))
+
+  const onOverlayChange = (id, clip, message) => applyOverlays(overlays.map((o) => (o.id === id ? clip : o)), message)
+  const updateOverlay = (id, patch) => setOverlays((list) => list.map((o) => (o.id === id ? { ...o, ...patch } : o)))
+
+  /** Pick a video or picture and put it on an overlay video track at the playhead. */
+  const addOverlay = async (trackId) => {
+    let track = tracks.find((t) => t.id === trackId) || tracks.find((t) => t.kind === 'video' && !t.main)
+    let path
+    try {
+      path = await openDialog({
+        title: 'Add a video or picture',
+        multiple: false,
+        directory: false,
+        filters: [{ name: 'Videos and pictures', extensions: ['mp4', 'webm', 'mkv', 'mov', 'avi', 'gif', 'png', 'jpg', 'jpeg', 'webp', 'bmp'] }],
+      })
+    } catch (err) {
+      return notifyError("Couldn't open the file chooser", err)
+    }
+    if (!path) return
+    path = typeof path === 'string' ? path : path.path
+    try {
+      const media = await invoke('import_media', { path })
+      if (media.kind === 'audio') return say(`${baseName(path)} has no picture — add it to an audio track instead`, 'error')
+      let list = tracks
+      if (!track) {
+        const added = addTrack(tracks, 'video')
+        list = added.tracks
+        setTracks(list)
+        track = added.track
+      }
+      const at = time < resultLength - 0.5 ? time : 0
+      const item = newOverlay(media, track.id, at, resultLength - at)
+      applyOverlays([...overlays, item], `${item.name} added to ${track.name} at ${formatTimecode(at)} — drag it on the video to place it`)
+      setSelected({ kind: 'overlay', id: item.id })
+    } catch (err) {
+      notifyError(`Couldn't add ${baseName(path)}`, err)
+    }
+  }
 
   /** Pick a sound file and put it on an audio track at the playhead. */
   const addMusic = async (trackId) => {
@@ -411,7 +464,7 @@ function VideoEditorWindow() {
 
   const chooseTool = (next) => {
     setTool(next)
-    say(next === 'move' ? 'Move tool — drag clips to move them; drop onto other clips to insert' : 'Select tool — click to move the playhead, click a clip to select it')
+    say(next === 'move' ? 'Move tool — drag clips to move them; drop onto other clips to insert' : 'Select tool — click a clip to select it, drag it to move it, drag its edges to trim')
   }
 
   // ── Playback ────────────────────────────────────────────────────────────
@@ -544,7 +597,7 @@ function VideoEditorWindow() {
     setTitles((list) => [...list, title])
     setFocusTitle(title.id)
     setSelected({ kind: 'title', id: title.id })
-    if (!selection) setSelection({ start: title.start, end: title.end })
+    if (hasSelection) setSelection(null) // used up: the caption now covers it
     say(`Caption added ${formatTimecode(title.start)} – ${formatTimecode(title.end)} — type its text on the right`)
   }
   const updateTitle = (id, patch) => setTitles((list) => list.map((t) => (t.id === id ? { ...t, ...patch } : t)))
@@ -609,6 +662,8 @@ function VideoEditorWindow() {
           segments: clips.map(({ start, end, at }) => ({ start, end, at })),
           titlesOnTimeline: true,
           audioClips: exportAudio(tracks, audioClips),
+          // Videos and pictures over the recording, bottom layer first
+          overlays: exportOverlays(tracks, overlays, frame.width, frame.height),
           videoVolume: mainTrack.muted ? 0 : mainTrack.volume,
           // Each caption as a picture for the output frame, like the preview
           titles: exportTitles(titles, frame.width, frame.height),
@@ -800,9 +855,21 @@ function VideoEditorWindow() {
               ))}
               {/* Gaps play as black, like the export */}
               {here.gap && <div className="absolute inset-0 bg-black pointer-events-none" />}
+              <OverlayLayer
+                tracks={tracks}
+                overlays={overlays}
+                time={time}
+                playing={playing}
+                speed={speed}
+                {...frameBox}
+                selectedId={selectedOverlay?.id}
+                onSelect={(id) => setSelected({ kind: 'overlay', id })}
+                onMove={(id, patch, done) => (done ? say('Moved') : updateOverlay(id, patch))}
+              />
               <TitlePreview
                 titles={titles}
                 time={time}
+                playing={playing}
                 {...frameBox}
                 frameW={frame.width}
                 frameH={frame.height}
@@ -827,36 +894,37 @@ function VideoEditorWindow() {
               )}
             </div>
 
-            {/* Transport */}
-            <div className="flex items-center justify-center gap-1">
-              <IconButton icon="skip_previous" title="Start (Home)" onClick={() => seek(0)} />
-              <IconButton icon="replay_5" title="Back 5 s (J)" onClick={() => step(-5)} />
-              <IconButton icon="chevron_left" title="Previous frame (←) · Shift: 1 s" onClick={() => step(-1 / fps)} />
-              <button
-                type="button"
-                onClick={togglePlay}
-                disabled={!!playbackError}
-                title={playbackError ? 'Playback unavailable on this system' : playing ? 'Pause (Space)' : 'Play (Space)'}
-                className="size-10 mx-1 rounded-full bg-primary hover:bg-primary/90 flex items-center justify-center disabled:opacity-40 disabled:cursor-not-allowed"
-              >
-                <MaterialSymbol icon={playing ? 'pause' : 'play_arrow'} className="text-2xl" />
-              </button>
-              <IconButton icon="chevron_right" title="Next frame (→) · Shift: 1 s" onClick={() => step(1 / fps)} />
-              <IconButton icon="forward_5" title="Forward 5 s (L)" onClick={() => step(5)} />
-              <IconButton icon="skip_next" title="End (End)" onClick={() => seek(resultLength)} />
-            </div>
+            {/* One row: playback (left) · edit tools (middle) · playback options
+                (right). On narrow windows the edit tools get a row of their own. */}
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+              {/* Playback (left) */}
+              <div className="order-1 flex items-center gap-0.5">
+                <IconButton icon="skip_previous" title="Start (Home)" onClick={() => seek(0)} />
+                <IconButton icon="replay_5" title="Back 5 s (J)" onClick={() => step(-5)} />
+                <IconButton icon="chevron_left" title="Previous frame (←) · Shift: 1 s" onClick={() => step(-1 / fps)} />
+                <button
+                  type="button"
+                  onClick={togglePlay}
+                  disabled={!!playbackError}
+                  title={playbackError ? 'Playback unavailable on this system' : playing ? 'Pause (Space)' : 'Play (Space)'}
+                  className="size-9 mx-0.5 rounded-full bg-primary hover:bg-primary/90 flex items-center justify-center disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  <MaterialSymbol icon={playing ? 'pause' : 'play_arrow'} className="text-2xl" />
+                </button>
+                <IconButton icon="chevron_right" title="Next frame (→) · Shift: 1 s" onClick={() => step(1 / fps)} />
+                <IconButton icon="forward_5" title="Forward 5 s (L)" onClick={() => step(5)} />
+                <IconButton icon="skip_next" title="End (End)" onClick={() => seek(resultLength)} />
+                <span className="ml-2 font-mono text-xs tabular-nums whitespace-nowrap" title="Playhead / length of the result">
+                  {formatTimecode(time)} <span className="text-slate-500">/ {formatTimecode(resultLength)}</span>
+                </span>
+              </div>
 
-            {/* Time · edit tools · playback options */}
-            <div className="flex items-center gap-4 flex-wrap">
-              <span className="font-mono text-sm tabular-nums whitespace-nowrap" title="Playhead / length of the result">
-                {formatTimecode(time)} <span className="text-slate-500">/ {formatTimecode(resultLength)}</span>
-              </span>
-
-              <div className="flex-1 flex justify-center">
+              {/* Edit tools (middle) */}
+              <div className="order-3 basis-full min-[1400px]:order-2 min-[1400px]:basis-auto flex-1 flex justify-center">
                 <div className="flex items-center gap-0.5 rounded-xl bg-white/5 ring-1 ring-white/10 px-1.5 py-1" role="toolbar" aria-label="Edit tools">
                   <ToolGroup>
-                    <EditButton icon="arrow_selector_tool" title="Select tool — click to move the playhead or select a clip, drag a selected clip's edges to trim" kbd="V" active={tool === 'select'} onClick={() => chooseTool('select')} />
-                    <EditButton icon="open_with" title="Move tool — drag a clip to move it; drop it onto other clips to insert" kbd="G" active={tool === 'move'} onClick={() => chooseTool('move')} />
+                    <EditButton icon="arrow_selector_tool" title="Select tool — click a clip to select it, drag it to move it, drag a selected clip's edges to trim" kbd="V" active={tool === 'select'} onClick={() => chooseTool('select')} />
+                    <EditButton icon="open_with" title="Move tool — drag clips to move them (no trim handles, the playhead stays put)" kbd="G" active={tool === 'move'} onClick={() => chooseTool('move')} />
                   </ToolGroup>
                   <ToolGroup>
                     <EditButton icon="first_page" title="Set In point at the playhead" kbd="I" onClick={setIn} />
@@ -882,7 +950,8 @@ function VideoEditorWindow() {
                 </div>
               </div>
 
-              <div className="flex items-center gap-1">
+              {/* Playback options (right) */}
+              <div className="order-2 min-[1400px]:order-3 ml-auto flex items-center gap-1">
                 <label className="relative flex items-center" title="Playback speed (< / >) — the export is not affected">
                   <select
                     value={speed}
@@ -907,6 +976,7 @@ function VideoEditorWindow() {
               tracks={tracks}
               clips={clips}
               audioClips={audioClips}
+              overlays={overlays}
               peaks={peaks}
               selection={selection}
               selected={selected}
@@ -924,10 +994,12 @@ function VideoEditorWindow() {
               onClipsChange={onTimelineEdit}
               onTitleChange={moveTitle}
               onAudioChange={onAudioChange}
+              onOverlayChange={onOverlayChange}
               onTrackChange={onTrackChange}
               onAddTrack={onAddTrack}
               onRemoveTrack={onRemoveTrack}
               onAddMusic={addMusic}
+              onAddOverlay={addOverlay}
             />
           </div>
 
@@ -961,6 +1033,42 @@ function VideoEditorWindow() {
             </section>
 
             <hr className="border-white/10" />
+
+            {selectedOverlay && (
+              <>
+                <section className="p-2 rounded-lg bg-sky-900/30 ring-1 ring-sky-500/30 space-y-2 text-xs">
+                  <div className="flex items-center gap-1.5">
+                    <MaterialSymbol icon={selectedOverlay.kind === 'image' ? 'image' : 'movie'} className="text-base text-sky-400" />
+                    <span className="flex-1 truncate font-medium" title={selectedOverlay.path}>{selectedOverlay.name}</span>
+                    <button
+                      type="button"
+                      onClick={() => applyOverlays(overlays.filter((o) => o.id !== selectedOverlay.id), `${selectedOverlay.name} removed`)}
+                      className="size-6 flex items-center justify-center rounded text-slate-400 hover:text-red-400 hover:bg-red-500/10"
+                      title="Remove (Del)"
+                    >
+                      <MaterialSymbol icon="delete" className="text-sm" />
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-slate-400 font-mono">
+                    {formatTimecode(selectedOverlay.at)} – {formatTimecode(audioEnd(selectedOverlay))} on {tracks.find((t) => t.id === selectedOverlay.trackId)?.name}
+                  </p>
+                  <Slider label="Size" value={selectedOverlay.w} min={0.05} max={1} step={0.01} format={(v) => `${Math.round(v * 100)}% of the width`}
+                    onChange={(v) => updateOverlay(selectedOverlay.id, { w: v })} />
+                  <div className="grid grid-cols-3 gap-1">
+                    {[
+                      ['Top left', { x: 0.22, y: 0.22 }], ['Top right', { x: 0.78, y: 0.22 }], ['Centre', { x: 0.5, y: 0.5 }],
+                      ['Bottom left', { x: 0.22, y: 0.78 }], ['Bottom right', { x: 0.78, y: 0.78 }], ['Fill', { x: 0.5, y: 0.5, w: 1 }],
+                    ].map(([label, patch]) => (
+                      <button key={label} type="button" onClick={() => updateOverlay(selectedOverlay.id, patch)} className="h-6 rounded bg-slate-900 text-[10px] text-slate-300 hover:text-white hover:bg-slate-700">
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  <p className="text-[10px] text-slate-500">Drag it on the video to place it; drag its corner to resize.</p>
+                </section>
+                <hr className="border-white/10" />
+              </>
+            )}
 
             <section className="space-y-2.5">
               <div className="flex items-center justify-between">

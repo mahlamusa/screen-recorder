@@ -1,6 +1,7 @@
 // Tracks of the video editor's timeline, top to bottom: text tracks
-// (captions), the video track (the recording's clips, see clips.js) and
-// audio tracks (music and other sounds). Pure helpers, tested in
+// (captions), video tracks — overlay tracks (videos and pictures shown
+// over the recording, upper tracks on top) above the main track (the
+// recording's clips, see clips.js) — and audio tracks (music and sounds). Pure helpers, tested in
 // tracks.test.js.
 
 export const TRACK_KINDS = {
@@ -22,9 +23,16 @@ export const defaultTracks = () => [
 export function addTrack(tracks, kind) {
   const same = tracks.filter((t) => t.kind === kind)
   const n = same.reduce((max, t) => Math.max(max, Number(t.id.split('-')[1]) || 0), 0) + 1
-  const track = { id: `${kind}-${n}`, kind, name: `${TRACK_KINDS[kind].label} ${n}`, ...(kind === 'audio' && { volume: 1, muted: false }) }
-  // New text tracks go on top (above the others); audio tracks at the bottom
-  const next = kind === 'text' ? [track, ...tracks] : [...tracks, track]
+  // The main video track is "Video 1"; overlay tracks count on from 2
+  const number = kind === 'video' ? Math.max(n, 2) : n
+  const track = {
+    id: `${kind}-${number}`, kind, name: `${TRACK_KINDS[kind].label} ${number}`,
+    ...(kind === 'audio' && { volume: 1, muted: false }),
+    ...(kind === 'video' && { hidden: false }),
+  }
+  // New text and video tracks go on top of their kind (a new video track
+  // shows above the others); audio tracks at the bottom
+  const next = kind === 'audio' ? [...tracks, track] : [track, ...tracks]
   return { tracks: next.sort((a, b) => ORDER[a.kind] - ORDER[b.kind]), track }
 }
 
@@ -99,4 +107,74 @@ export function exportAudio(tracks, audioClips) {
     if (!track || track.muted) return []
     return [{ path: c.path, start: c.start, end: c.end, at: c.at, volume: c.volume * (track.volume ?? 1), fadeIn: c.fadeIn, fadeOut: c.fadeOut }]
   })
+}
+
+// ── Overlays: videos and pictures on the overlay video tracks ────────────
+
+export const IMAGE_LENGTH = 5 // seconds a new picture is shown
+const IMAGE_SOURCE = 24 * 3600 // a picture can be shown for as long as wanted
+
+/** Does a track of `track` kind hold items of this kind ('title' | 'audio' | 'overlay')? */
+export const holds = (track, itemKind) =>
+  !!track && ((itemKind === 'title' && track.kind === 'text')
+    || (itemKind === 'audio' && track.kind === 'audio')
+    || (itemKind === 'overlay' && track.kind === 'video' && !track.main))
+
+let overlayIds = 0
+/**
+ * A video or picture placed on an overlay track at `at`: shown in the
+ * top-right corner at a third of the frame's width (picture-in-picture).
+ */
+export function newOverlay(media, trackId, at, maxLength) {
+  const image = media.kind === 'image'
+  const want = image ? IMAGE_LENGTH : media.duration
+  const end = Math.max(0.1, maxLength > 1 ? Math.min(want, maxLength) : want)
+  return {
+    id: `o${++overlayIds}`,
+    trackId,
+    kind: image ? 'image' : 'video',
+    path: media.path,
+    url: media.url,
+    name: media.path.split('/').pop(),
+    sourceDuration: image ? IMAGE_SOURCE : media.duration,
+    mediaW: media.width || 16,
+    mediaH: media.height || 9,
+    start: 0,
+    end,
+    at: Math.max(0, at),
+    x: 0.78, // centre, fractions of the frame
+    y: 0.22,
+    w: 0.33, // width, fraction of the frame's width
+  }
+}
+
+/** An overlay's size and centre on a frameW×frameH frame, in pixels (even sizes, for the encoders). */
+export function overlayRect(o, frameW, frameH) {
+  const even = (v) => Math.max(2, Math.round(v / 2) * 2)
+  const width = even(o.w * frameW)
+  const height = even((width * o.mediaH) / o.mediaW)
+  return { width, height, x: Math.round(o.x * frameW), y: Math.round(o.y * frameH) }
+}
+
+/** Overlays to draw at timeline time t, bottom layer first (hidden tracks left out). */
+export function overlaysAt(tracks, overlays, t) {
+  return layered(tracks, overlays).filter((o) => t >= o.at && t < audioEnd(o))
+}
+
+/** Overlays in drawing order: lower tracks first, so upper tracks cover them. */
+function layered(tracks, overlays) {
+  const order = tracks.filter((t) => t.kind === 'video' && !t.main && !t.hidden).map((t) => t.id).reverse()
+  return order.flatMap((id) => overlays.filter((o) => o.trackId === id))
+}
+
+/** What the export gets: each shown overlay in drawing order, in output-frame pixels. */
+export function exportOverlays(tracks, overlays, frameW, frameH) {
+  return layered(tracks, overlays).map((o) => ({
+    path: o.path,
+    kind: o.kind,
+    start: o.start,
+    end: o.end,
+    at: o.at,
+    ...overlayRect(o, frameW, frameH),
+  }))
 }

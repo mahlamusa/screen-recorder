@@ -107,6 +107,9 @@ pub struct ExportJob {
     /// Music and other sounds on the audio tracks
     #[serde(default)]
     pub audio_clips: Vec<AudioClip>,
+    /// Videos and pictures shown over the recording, bottom layer first
+    #[serde(default)]
+    pub overlays: Vec<Overlay>,
     /// Volume of the recording's own sound (1 = unchanged, 0 = silent; absent = 1)
     #[serde(default)]
     pub video_volume: Option<f64>,
@@ -221,6 +224,25 @@ pub fn probe_media(path: &str) -> Result<MediaInfo> {
         height: video.and_then(|v| v["height"].as_u64()).unwrap_or(0) as u32,
         has_audio,
     })
+}
+
+/// A video or picture shown over the recording (picture-in-picture): the
+/// part `start`–`end` of the file at `path` (a picture: shown that long),
+/// placed at timeline time `at`, `width`×`height` pixels centred on (`x`, `y`)
+/// of the output frame.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Overlay {
+    pub path: String,
+    /// video | image
+    pub kind: String,
+    pub start: f64,
+    pub end: f64,
+    pub at: f64,
+    pub x: f64,
+    pub y: f64,
+    pub width: u32,
+    pub height: u32,
 }
 
 /// A caption, drawn by the editor as a PNG for the output frame (so the
@@ -661,6 +683,23 @@ pub fn export_args(job: &ExportJob, info: &VideoInfo, segments: &[Segment], capt
         picture = "[vf]".into();
     }
     let fps = format!("{:.3}", (info.fps * 1000.0).round() / 1000.0);
+    // Videos and pictures, bottom layer first, under the captions
+    for (k, o) in job.overlays.iter().filter(|o| o.end - o.start > 0.01).enumerate() {
+        let len = format!("{:.3}", o.end - o.start);
+        if o.kind == "image" {
+            args.extend(["-loop".into(), "1".into(), "-framerate".into(), fps.clone(), "-t".into(), len, "-i".into(), o.path.clone()]);
+        } else {
+            args.extend(["-ss".into(), format!("{:.3}", o.start.max(0.0)), "-t".into(), len, "-i".into(), o.path.clone()]);
+        }
+        let (w, h) = (o.width.max(2), o.height.max(2));
+        filter.push_str(&format!(
+            ";[{}:v]setpts=PTS-STARTPTS+{:.3}/TB,scale={}:{}:flags=lanczos,setsar=1,format=rgba[ov{}];{}[ov{}]overlay=x={}:y={}:eof_action=pass[po{}]",
+            input, o.at.max(0.0), w, h, k, picture, k,
+            (o.x - w as f64 / 2.0).round() as i64, (o.y - h as f64 / 2.0).round() as i64, k
+        ));
+        picture = format!("[po{}]", k);
+        input += 1;
+    }
     for (k, (title, file)) in shown_titles(job).into_iter().zip(caption_files).enumerate() {
         // The image, repeated for as long as the caption is shown
         let len = format!("{:.3}", title.end - title.start.max(0.0));
@@ -1255,6 +1294,35 @@ mod tests {
         export("vertical-titled.mp4", "mp4", "vertical", vec![title("fade")]);
         let leftovers = || std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("linux-capture-titles-")).count();
         assert_eq!(leftovers(), 0, "caption pictures left behind");
+
+        // Videos and pictures over the recording: a white picture in the
+        // top-left quarter from 0.5 s to 1.5 s, under a copy of the video
+        // itself (shown 2.5–3.5 s) in the bottom-right quarter
+        png_data_url(&dir, 120, 60);
+        let picture = dir.join("caption-120x60.png").to_string_lossy().to_string();
+        let overlays = vec![
+            Overlay { path: picture, kind: "image".into(), start: 0.0, end: 1.0, at: 0.5, x: 80.0, y: 60.0, width: 160, height: 120 },
+            Overlay { path: input.clone(), kind: "video".into(), start: 4.0, end: 5.0, at: 2.5, x: 240.0, y: 180.0, width: 160, height: 120 },
+        ];
+        let output = dir.join("overlays.mp4").to_string_lossy().to_string();
+        let job = ExportJob {
+            input: input.clone(), output: output.clone(), format: "mp4".into(), quality: "small".into(), overlays,
+            segments: vec![Segment { start: 0.0, end: 2.0, at: None }, Segment { start: 4.0, end: 6.0, at: None }],
+            ..Default::default()
+        };
+        run_export(&job, &state, |_| {}).unwrap();
+        // gray() frames are 32×24: the top-left quarter is columns 0–15 of rows 0–11
+        let quarter = |frame: &[u8], right: bool, bottom: bool| -> Vec<u8> {
+            (0..12).flat_map(|r| { let row = r + if bottom { 12 } else { 0 }; let col = if right { 16 } else { 0 }; frame[row * 32 + col..row * 32 + col + 16].to_vec() }).collect()
+        };
+        let white = gray(&output, 1.0);
+        assert!(quarter(&white, false, false).iter().all(|&v| v > 230), "picture not shown: {:?}", quarter(&white, false, false));
+        assert!(mean_abs_diff(&quarter(&white, true, true), &quarter(&gray(&plain, 1.0), true, true)) < 2.0, "the rest is the recording");
+        assert!(mean_abs_diff(&gray(&output, 0.3), &gray(&plain, 0.3)) < 1.0, "picture shown too early");
+        assert!(mean_abs_diff(&gray(&output, 1.8), &gray(&plain, 1.8)) < 1.0, "picture shown too long");
+        let pip = mean_abs_diff(&quarter(&gray(&output, 3.0), true, true), &quarter(&gray(&plain, 3.0), true, true));
+        assert!(pip > 5.0, "video overlay not shown ({})", pip);
+        assert!(mean_abs_diff(&gray(&output, 3.8), &gray(&plain, 3.8)) < 1.0, "video overlay shown too long");
 
         // Size presets keep the aspect ratio and never upscale; vertical pads to 9:16
         let small = export("small.mp4", "mp4", "1080", vec![]);
