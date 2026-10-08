@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { explainErrorShort } from '../utils/errors'
 import { cameraProblem } from '../utils/cameras'
@@ -27,6 +27,10 @@ export function useMediaDevices({ video = true } = {}) {
   const [error, setError] = useState(null)
   const [scan, setScan] = useState(0)
   const refresh = useCallback(() => setScan((n) => n + 1), [])
+  // Once access was granted, a plugged-in device only needs a new list:
+  // probing again would switch the camera on (even while it's recording)
+  const granted = useRef(false)
+  const listOnly = useRef(false)
 
   useEffect(() => {
     let current = true
@@ -38,7 +42,9 @@ export function useMediaDevices({ video = true } = {}) {
         }
         // Separately, so a missing microphone doesn't hide the cameras' names
         let videoError = null
-        if (await requestAccess({ video, audio: true }) && video) {
+        const probe = !(listOnly.current && granted.current)
+        listOnly.current = false
+        if (probe && await requestAccess({ video, audio: true }) && video) {
           videoError = await requestAccess({ video: true })
           await requestAccess({ audio: true })
         }
@@ -53,6 +59,7 @@ export function useMediaDevices({ video = true } = {}) {
         setVideoDevices(cameras)
         setAudioDevices(all.filter((d) => d.kind === 'audioinput'))
         setError(problem ? `${problem.message}. ${problem.hint}` : null)
+        if (probe && !videoError && cameras.length > 0) granted.current = true
       } catch (err) {
         console.error('Error enumerating media devices:', err)
         if (current) setError(`Cameras couldn't be listed: ${explainErrorShort(err)}`)
@@ -68,8 +75,9 @@ export function useMediaDevices({ video = true } = {}) {
   useEffect(() => {
     const devices = navigator.mediaDevices
     if (!devices?.addEventListener) return
-    devices.addEventListener('devicechange', refresh)
-    return () => devices.removeEventListener('devicechange', refresh)
+    const onChange = () => { listOnly.current = true; refresh() }
+    devices.addEventListener('devicechange', onChange)
+    return () => devices.removeEventListener('devicechange', onChange)
   }, [refresh])
 
   return { videoDevices, audioDevices, isLoading, error, refresh }

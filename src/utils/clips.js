@@ -70,16 +70,22 @@ export function splitAt(clips, t) {
       : [c]))
 }
 
+// After splitting at the range's ends, a clip is in the range when its
+// middle is. (A split closer than MIN_CLIP to a clip's edge is skipped, so
+// a range ending a frame from an edge still takes or leaves that clip whole.)
+const inRange = (c, t0, t1) => {
+  const mid = c.at + clipLength(c) / 2
+  return mid >= t0 && mid < t1
+}
+
 /** Remove what lies in timeline range [t0, t1) (leaves a gap). */
 export function removeRange(clips, t0, t1) {
-  const cut = splitAt(splitAt(clips, t0), t1)
-  return cut.filter((c) => !(c.at >= t0 - EPS && clipEnd(c) <= t1 + EPS))
+  return splitAt(splitAt(clips, t0), t1).filter((c) => !inRange(c, t0, t1))
 }
 
 /** Keep only what lies in timeline range [t0, t1). */
 export function keepRange(clips, t0, t1) {
-  const cut = splitAt(splitAt(clips, t0), t1)
-  return cut.filter((c) => c.at >= t0 - EPS && clipEnd(c) <= t1 + EPS)
+  return splitAt(splitAt(clips, t0), t1).filter((c) => inRange(c, t0, t1))
 }
 
 export const deleteClip = (clips, id) => clips.filter((c) => c.id !== id)

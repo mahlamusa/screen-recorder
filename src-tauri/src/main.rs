@@ -1843,7 +1843,7 @@ async fn import_media(app: AppHandle, path: String) -> Result<ImportedMedia, Str
         .inner()
         .as_ref()
         .ok()
-        .map(|server| server.serve(Path::new(&info.path), version));
+        .map(|server| server.share(Path::new(&info.path), version));
     Ok(ImportedMedia { info, url })
 }
 

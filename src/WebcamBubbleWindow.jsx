@@ -60,12 +60,22 @@ function WebcamBubbleWindow() {
 
   const background = style.webcamBackground || { mode: 'off' }
   const effect = useBackgroundEffect(videoRef, canvasRef, background, live)
+  const wanted = background.mode !== 'off'
   const showEffect = effect.status === 'on'
   const cutout = showEffect && background.mode === 'cutout'
-  // A failing effect must not spoil the recording: show the plain camera and say why
+  // An effect was chosen to hide the room: never show the raw camera
+  // instead. Until the first processed frame the bubble stays blank; if the
+  // effect fails, the bubble is hidden and the recording goes on without it.
+  const blank = wanted && !showEffect
   useEffect(() => {
-    if (effect.error) warnAboutError('The webcam background effect is off for this recording', effect.error)
-  }, [effect.error])
+    if (!effect.error || !live) return
+    stopStream()
+    hideWindow('webcam-bubble').catch(() => {})
+    warnAboutError('The webcam is hidden for this recording because its background effect failed', effect.error)
+  }, [effect.error, live])
+  useEffect(() => {
+    if (effect.imageError && live) warnAboutError('The background picture couldn’t be loaded — the webcam uses a plain background', effect.imageError)
+  }, [effect.imageError, live])
 
   useTauriEvent('webcam_bubble_opened', startStream)
   useTauriEvent('window_hidden', (label) => { if (label === 'webcam-bubble') stopStream() })
@@ -77,7 +87,7 @@ function WebcamBubbleWindow() {
       // Cut-out: no frame or background, so only the person shows over the screen
       style={{ border: cutout ? 'none' : webcamBorder(style.webcamBorderColor, style.webcamBorderOpacity), boxSizing: 'border-box' }}
     >
-      <video ref={videoRef} autoPlay muted playsInline className={`w-full h-full object-cover pointer-events-none ${showEffect ? 'invisible' : ''}`} />
+      <video ref={videoRef} autoPlay muted playsInline className={`w-full h-full object-cover pointer-events-none ${blank || showEffect ? 'invisible' : ''}`} />
       <canvas ref={canvasRef} className={`absolute inset-0 w-full h-full object-cover pointer-events-none ${showEffect ? '' : 'hidden'}`} />
     </div>
   )

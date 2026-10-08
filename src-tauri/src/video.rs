@@ -36,6 +36,38 @@ pub struct VideoInfo {
 /// Where a stream ends: its start plus the `duration` field, or else the
 /// `DURATION` tag Matroska/WebM use instead ("00:00:03.500000000"), which
 /// already is the end time (it includes the start offset).
+/// A video's picture size as shown: videos recorded rotated (phones) are
+/// turned upright when decoded, so their width and height swap.
+fn display_size(video: &serde_json::Value) -> (u32, u32) {
+    let (w, h) = (video["width"].as_u64().unwrap_or(0) as u32, video["height"].as_u64().unwrap_or(0) as u32);
+    let rotation = video["side_data_list"]
+        .as_array()
+        .and_then(|list| list.iter().find_map(|d| d["rotation"].as_f64()))
+        .or_else(|| video["tags"]["rotate"].as_str().and_then(|r| r.parse().ok()))
+        .unwrap_or(0.0);
+    if (rotation.round() as i64).rem_euclid(180) == 90 { (h, w) } else { (w, h) }
+}
+
+/// The length of a file with none in its header (written as a stream):
+/// the end of its last packet, read without decoding.
+fn packet_end(path: &str) -> Option<f64> {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-show_entries", "packet=pts_time,duration_time", "-of", "csv=p=0", path])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split(',');
+            let pts: f64 = parts.next()?.trim().parse().ok()?;
+            let len: f64 = parts.next().and_then(|d| d.trim().parse().ok()).unwrap_or(0.0);
+            Some(pts + len)
+        })
+        .fold(None, |end: Option<f64>, t| Some(end.map_or(t, |e| e.max(t))))
+        .filter(|&end| end > 0.0)
+}
+
 fn stream_end(stream: &serde_json::Value) -> Option<f64> {
     let duration = stream["duration"].as_str().and_then(|v| v.parse::<f64>().ok());
     duration.map(|d| start_of(stream) + d).or_else(|| {
@@ -187,6 +219,11 @@ pub fn audio_peaks(path: &str, buckets: usize) -> Result<Vec<f32>> {
     Ok(peaks)
 }
 
+fn format_is_image(json: &serde_json::Value) -> bool {
+    let format = json["format"]["format_name"].as_str().unwrap_or("");
+    format.contains("image2") || format.contains("_pipe")
+}
+
 /// Probe a file for the editor's tracks: any video, audio or still image.
 pub fn probe_media(path: &str) -> Result<MediaInfo> {
     if !Path::new(path).is_file() {
@@ -204,9 +241,21 @@ pub fn probe_media(path: &str) -> Result<MediaInfo> {
     let streams = json["streams"].as_array().cloned().unwrap_or_default();
     let video = streams.iter().find(|s| s["codec_type"] == "video" && s["disposition"]["attached_pic"] != 1);
     let has_audio = streams.iter().any(|s| s["codec_type"] == "audio");
-    let duration = json["format"]["duration"].as_str().and_then(|d| d.parse::<f64>().ok()).unwrap_or(0.0);
+    let audio = streams.iter().find(|s| s["codec_type"] == "audio");
+    // Files written as a stream (e.g. browser recordings) have no length
+    // in their header: use the streams'
+    let duration = json["format"]["duration"]
+        .as_str()
+        .and_then(|d| d.parse::<f64>().ok())
+        .or_else(|| video.and_then(stream_end))
+        .or_else(|| audio.and_then(stream_end))
+        .or_else(|| if format_is_image(&json) { None } else { packet_end(path) })
+        .unwrap_or(0.0);
     let format = json["format"]["format_name"].as_str().unwrap_or("");
-    let still = video.is_some() && (format.contains("image2") || format.contains("_pipe") || duration <= 0.0);
+    let frames = video.and_then(|v| v["nb_frames"].as_str()).and_then(|n| n.parse::<u64>().ok());
+    // A picture: an image format, or a single frame (a still GIF)
+    let still = video.is_some()
+        && (format_is_image(&json) || frames == Some(1) || (format == "gif" && duration < 0.2));
     let kind = match (video, has_audio) {
         (Some(_), _) if still => "image",
         (Some(_), _) => "video",
@@ -216,14 +265,11 @@ pub fn probe_media(path: &str) -> Result<MediaInfo> {
     if kind != "image" && duration <= 0.0 {
         return Err("The file's length could not be determined (it may be incomplete)".into());
     }
-    Ok(MediaInfo {
-        path: path.to_string(),
-        kind: kind.into(),
-        duration: if kind == "image" { 0.0 } else { duration },
-        width: video.and_then(|v| v["width"].as_u64()).unwrap_or(0) as u32,
-        height: video.and_then(|v| v["height"].as_u64()).unwrap_or(0) as u32,
-        has_audio,
-    })
+    let (width, height) = video.map(display_size).unwrap_or((0, 0));
+    if kind != "audio" && (width == 0 || height == 0) {
+        return Err("This picture can't be read (animated WebP isn't supported — use a GIF, PNG or video instead)".into());
+    }
+    Ok(MediaInfo { path: path.to_string(), kind: kind.into(), duration: if kind == "image" { 0.0 } else { duration }, width, height, has_audio })
 }
 
 /// A video or picture shown over the recording (picture-in-picture): the
@@ -426,16 +472,18 @@ pub fn probe(path: &str) -> Result<VideoInfo> {
     let duration = json["format"]["duration"]
         .as_str()
         .and_then(|d| d.parse::<f64>().ok())
-        .or_else(|| video["duration"].as_str().and_then(|d| d.parse().ok()))
+        .or_else(|| stream_end(video))
+        .or_else(|| packet_end(path))
         .unwrap_or(0.0);
     if duration <= 0.0 {
         return Err("The video's length could not be determined (the file may be incomplete or still being written)".into());
     }
+    let (width, height) = display_size(video);
     Ok(VideoInfo {
         path: path.to_string(),
         duration,
-        width: video["width"].as_u64().unwrap_or(0) as u32,
-        height: video["height"].as_u64().unwrap_or(0) as u32,
+        width,
+        height,
         fps: {
             let avg = parse_rate(video["avg_frame_rate"].as_str().unwrap_or("0"));
             if avg > 0.0 && avg <= 240.0 { avg } else { parse_rate(video["r_frame_rate"].as_str().unwrap_or("30")).clamp(1.0, 240.0) }
@@ -574,6 +622,10 @@ pub fn export_args(job: &ExportJob, info: &VideoInfo, segments: &[Segment], capt
     // parts, one decoder thread each keeps memory use bounded.
     let mut filter = String::new();
     let mut input = 0;
+    // Every piece gets the same even size (concat needs equal sizes; lavfi
+    // rounds odd sizes down)
+    let even = |v: u32| (v - v % 2).max(2);
+    let (w, h) = (even(info.width), even(info.height));
     for (i, piece) in pieces.iter().enumerate() {
         match piece {
             Piece::Gap(gap) => {
@@ -581,7 +633,7 @@ pub fn export_args(job: &ExportJob, info: &VideoInfo, segments: &[Segment], capt
                 let len = format!("{:.3}", gap);
                 args.extend(["-f".into(), "lavfi".into(), "-t".into(), len.clone(), "-i".into(), format!(
                     "color=c=black:s={}x{}:r={}",
-                    info.width.max(2), info.height.max(2), (info.fps * 1000.0).round() / 1000.0
+                    w, h, (info.fps * 1000.0).round() / 1000.0
                 )]);
                 filter.push_str(&format!("[{}:v]setpts=PTS-STARTPTS,setsar=1[v{}];", input, i));
                 if audio {
@@ -601,7 +653,7 @@ pub fn export_args(job: &ExportJob, info: &VideoInfo, segments: &[Segment], capt
                 // starts late), keeping it in step with the audio
                 let delay = (info.video_delay - s.start).max(0.0);
                 let pad = if delay > 0.001 { format!(",tpad=start_duration={:.3}:start_mode=clone", delay) } else { String::new() };
-                filter.push_str(&format!("[{}:v]setpts=PTS-STARTPTS{},trim=duration={},setsar=1[v{}];", input, pad, len, i));
+                filter.push_str(&format!("[{}:v]setpts=PTS-STARTPTS{},trim=duration={},scale={}:{},setsar=1[v{}];", input, pad, len, w, h, i));
                 if audio {
                     if info.audio_end.is_some_and(|end| s.start >= end - 0.05) {
                         // No sound left in this part (the audio stopped early): an
@@ -634,7 +686,8 @@ pub fn export_args(job: &ExportJob, info: &VideoInfo, segments: &[Segment], capt
     // Sound: the recording's own (at its track volume), mixed with the
     // audio tracks' clips, each with its volume and fades, placed at its
     // timeline position over a silent bed as long as the video
-    let music: Vec<&AudioClip> = if job.format == "gif" { Vec::new() } else { job.audio_clips.iter().filter(|c| c.end - c.start > 0.01).collect() };
+    // "Remove audio" makes the export silent (music too)
+    let music: Vec<&AudioClip> = if job.format == "gif" || job.remove_audio { Vec::new() } else { job.audio_clips.iter().filter(|c| c.end - c.start > 0.01).collect() };
     let total = segments.last().map(|s| s.timeline_end()).unwrap_or(0.0);
     if audio && music.is_empty() {
         filter.push_str(&format!(";[ar]volume={:.3}[ac]", job.video_volume.unwrap_or(1.0).max(0.0)));
@@ -1101,6 +1154,60 @@ mod tests {
         });
         assert!(!Path::new(&output).exists() && !temp_output(&output).exists());
         assert!(!cancel(&state), "nothing left running");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn odd_rotated_streamed_and_still_files() {
+        if !ffmpeg_available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("lc-video-odd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let make = |name: &str, args: &[&str]| {
+            let path = dir.join(name).to_string_lossy().to_string();
+            let status = Command::new("ffmpeg").args(["-y", "-loglevel", "error"]).args(args).arg(&path).status().unwrap();
+            assert!(status.success(), "{}", name);
+            path
+        };
+        let state = Mutex::new(ExportState::default());
+        let export_with_gap = |input: &str, name: &str| {
+            let output = dir.join(name).to_string_lossy().to_string();
+            let job = ExportJob {
+                input: input.into(), output: output.clone(), format: "mp4".into(), quality: "small".into(),
+                segments: vec![Segment { start: 0.0, end: 1.0, at: Some(0.5) }, Segment { start: 2.0, end: 3.0, at: Some(2.0) }],
+                ..Default::default()
+            };
+            run_export(&job, &state, |_| {}).unwrap_or_else(|e| panic!("{}: {}", name, e));
+            probe(&output).unwrap()
+        };
+        // An odd frame size, with gaps (black of the same, even, size)
+        let odd = make("odd.mp4", &["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=4", "-vf", "scale=321:241", "-pix_fmt", "yuv444p"]);
+        assert_eq!((probe(&odd).unwrap().width, probe(&odd).unwrap().height), (321, 241));
+        let out = export_with_gap(&odd, "odd-out.mp4");
+        assert_eq!((out.width, out.height), (320, 240));
+        // A phone video recorded sideways: shown (and exported) upright
+        let plain = make("plain.mp4", &["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=4", "-pix_fmt", "yuv420p"]);
+        let rotated = make("rotated.mp4", &["-display_rotation", "90", "-i", &plain, "-c", "copy"]);
+        assert_eq!((probe(&rotated).unwrap().width, probe(&rotated).unwrap().height), (240, 320));
+        assert_eq!(probe_media(&rotated).unwrap().width, 240);
+        let out = export_with_gap(&rotated, "rotated-out.mp4");
+        assert_eq!((out.width, out.height), (240, 320));
+        // A WebM written as a stream has no length in its header
+        let streamed = dir.join("streamed.webm").to_string_lossy().to_string();
+        let ffmpeg = Command::new("ffmpeg")
+            .args(["-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=25:duration=2", "-c:v", "libvpx", "-f", "webm", "-"])
+            .output()
+            .unwrap();
+        std::fs::write(&streamed, ffmpeg.stdout).unwrap();
+        let info = probe_media(&streamed).unwrap();
+        assert_eq!(info.kind, "video");
+        assert!((info.duration - 2.0).abs() < 0.2, "{}", info.duration);
+        // A still GIF is a picture
+        let gif = make("still.gif", &["-f", "lavfi", "-i", "color=red:s=64x32", "-frames:v", "1"]);
+        let info = probe_media(&gif).unwrap();
+        assert_eq!((info.kind.as_str(), info.width, info.height), ("image", 64, 32));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -81,10 +81,31 @@ export function Timeline({
   }
 
   // ── Pointer handling ────────────────────────────────────────────────────
+  // A drag follows the pointer on the whole window until it is released
+  // (pointer capture alone is lost when the dragged element is re-created,
+  // e.g. an item moving to another track, or a handle hidden mid-drag)
+  const handlers = useRef(null)
+  const listening = useRef(false)
+  const follow = () => {
+    if (listening.current) return
+    listening.current = true
+    const onMove = (e) => handlers.current.move(e)
+    const onUp = (e) => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+      window.removeEventListener('pointercancel', onUp)
+      listening.current = false
+      handlers.current.end(e)
+    }
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+    window.addEventListener('pointercancel', onUp)
+  }
+
   const begin = (kind, target) => (e) => {
     if (e.button !== 0) return
     e.stopPropagation()
-    e.currentTarget.setPointerCapture?.(e.pointerId)
+    follow()
     const t = timeAt(e.clientX)
     setAddMenu(false)
     // A recording clip: select it; dragging it moves it (a click with the
@@ -195,6 +216,8 @@ export function Timeline({
     }
     setPreview(null)
   }
+
+  handlers.current = { move, end }
 
   // ── Zoom & scroll ───────────────────────────────────────────────────────
   // Zoom around the pointer (Ctrl+wheel). A native listener, because
@@ -446,7 +469,7 @@ export function Timeline({
 
         {/* Tracks */}
         <div ref={scrollRef} className={`flex-1 min-w-0 ${zoom > 1 ? 'overflow-x-auto pb-1' : 'overflow-hidden'}`}>
-          <div style={{ width: `${zoom * 100}%` }} onPointerMove={move} onPointerUp={end} onPointerCancel={end}>
+          <div style={{ width: `${zoom * 100}%` }}>
             {/* Ruler: drag on it to move the playhead */}
             <div className="relative h-5 text-[10px] font-mono text-slate-500 cursor-ew-resize" onPointerDown={begin('ruler')} title="Drag to move the playhead">
               {ticks.map((t) => (

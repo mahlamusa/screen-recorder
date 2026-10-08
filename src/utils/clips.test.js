@@ -37,6 +37,16 @@ describe('clip timeline', () => {
     expect(layout(keepRange(initialClips(10), 3, 6))).toEqual([{ start: 3, end: 6, at: 3 }])
   })
 
+  it('cuts and keeps ranges that end a frame from a clip edge', () => {
+    const f = 1 / 30
+    const two = closeGaps(splitAt(initialClips(20), 10)) // [0-10][10-20]
+    // the first clip is (almost) all selected: it is kept, not dropped
+    expect(layout(keepRange(two, f, 15))).toEqual([{ start: 0, end: 10, at: 0 }, { start: 10, end: 15, at: 10 }])
+    expect(layout(removeRange(two, f, 15))).toEqual([{ start: 15, end: 20, at: 15 }])
+    expect(layout(removeRange(initialClips(10), 5, 10 - f))).toEqual([{ start: 0, end: 5, at: 0 }])
+    expect(layout(keepRange(initialClips(10), f, 5))).toEqual([{ start: 0, end: 5, at: 0 }])
+  })
+
   it('deletes a clip, leaving a gap', () => {
     const clips = splitAt(initialClips(10), 4)
     expect(layout(deleteClip(clips, clips[0].id))).toEqual([{ start: 4, end: 10, at: 4 }])

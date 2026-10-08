@@ -21,64 +21,84 @@ async function loadImage(path) {
 
 /**
  * Draw the camera in `videoRef` onto `canvasRef` with the chosen background
- * effect, once per frame, while `active`. Returns { status, error }:
- * status is 'off' | 'loading' | 'on'; error says what failed and how to fix it.
+ * effect, once per frame, while `active`. Returns { status, error, imageError }:
+ * - status: 'off' | 'loading' | 'on' — 'on' only once a frame of this
+ *   session has been drawn (so the canvas never shows an old picture), and
+ *   'off' again if drawing fails;
+ * - error: why the effect isn't working (loading or drawing failed);
+ * - imageError: the background picture couldn't be loaded (the effect
+ *   keeps working over a plain background).
+ * The model starts loading as soon as an effect is chosen, not only when
+ * the camera starts, so it is ready sooner.
  */
 export function useBackgroundEffect(videoRef, canvasRef, background, active) {
-  const [status, setStatus] = useState('off')
-  const [error, setError] = useState(null)
+  const [loaded, setLoaded] = useState(false)
+  const [loadError, setLoadError] = useState(null)
+  const [drawError, setDrawError] = useState(null)
+  const [imageError, setImageError] = useState(null)
+  const [drawn, setDrawn] = useState(false)
   const compositorRef = useRef(null)
   const segmenterRef = useRef(null)
   const imageRef = useRef(null)
-  const effectOn = active && background.mode !== 'off'
+  const wanted = background.mode !== 'off'
+  const effectOn = active && wanted
 
-  // The model loads the first time an effect is used
+  // The model loads as soon as an effect is chosen (once per window)
   useEffect(() => {
-    if (!effectOn) { setStatus('off'); return }
+    if (!wanted || segmenterRef.current) return
     let current = true
-    setError(null)
-    if (segmenterRef.current) { setStatus('on'); return }
-    setStatus('loading')
+    setLoadError(null)
     loadSegmenter()
-      .then((segmenter) => { if (current) { segmenterRef.current = segmenter; setStatus('on') } })
-      .catch((err) => { if (current) { setStatus('off'); setError(`${err.message}. Restart the app; if it keeps failing, turn the background effect off.`) } })
+      .then((segmenter) => { if (current) { segmenterRef.current = segmenter; setLoaded(true) } })
+      .catch((err) => { if (current) setLoadError(`${err.message}. Restart the app; if it keeps failing, turn the background effect off.`) })
     return () => { current = false }
-  }, [effectOn])
+  }, [wanted])
 
   // The background picture
   useEffect(() => {
     imageRef.current = null
-    if (!effectOn || background.mode !== 'image' || !background.imagePath) return
+    setImageError(null)
+    if (!wanted || background.mode !== 'image' || !background.imagePath) return
     let current = true
     loadImage(background.imagePath)
       .then((img) => { if (current) imageRef.current = img })
-      .catch((err) => { if (current) setError(`Background image unavailable: ${explainErrorShort(err)}`) })
+      .catch((err) => { if (current) setImageError(`Background image unavailable: ${explainErrorShort(err)}`) })
     return () => { current = false }
-  }, [effectOn, background.mode, background.imagePath])
+  }, [wanted, background.mode, background.imagePath])
 
-  // One composited frame per animation frame
+  // A new session (camera started or stopped) starts undrawn
   useEffect(() => {
-    if (!effectOn || status !== 'on') return
+    setDrawn(false)
+  }, [effectOn, loaded])
+
+  // One composited frame per animation frame; a change of settings retries
+  // after a drawing error
+  useEffect(() => {
+    setDrawError(null)
+    if (!effectOn || !loaded) return
     let raf
-    let failed = false
+    let first = true
     const tick = () => {
       const video = videoRef.current
       const out = canvasRef.current
-      if (video && out && video.readyState >= 2 && !failed) {
+      if (video && out && video.readyState >= 2) {
         if (!compositorRef.current || compositorRef.current.output !== out) compositorRef.current = new BackgroundCompositor(out)
         compositorRef.current.setBackground(background, imageRef.current)
         try {
           compositorRef.current.render(video, segmenterRef.current)
         } catch (err) {
-          failed = true
-          setError(`The background effect stopped: ${err?.message || err}. Turn it off and on again.`)
+          setDrawError(`The background effect stopped: ${err?.message || err}. Turn it off and on again.`)
+          return // stop drawing; status goes back to 'off'
         }
+        if (first) { first = false; setDrawn(true) }
       }
       raf = requestAnimationFrame(tick)
     }
     raf = requestAnimationFrame(tick)
     return () => cancelAnimationFrame(raf)
-  }, [effectOn, status, background, videoRef, canvasRef])
+  }, [effectOn, loaded, background, videoRef, canvasRef])
 
-  return { status: effectOn ? status : 'off', error }
+  let status = 'off'
+  if (effectOn && !loadError && !drawError) status = loaded && drawn ? 'on' : 'loading'
+  return { status, error: wanted ? loadError || drawError : null, imageError: wanted ? imageError : null }
 }

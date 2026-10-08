@@ -13,8 +13,9 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-/// Files that can be served, by the version number in their URL
-type Served = Arc<Mutex<Vec<(u64, PathBuf)>>>;
+/// Files that can be served, by the version number in their URL, oldest
+/// first; `pinned` marks the video open in the editor (never dropped)
+type Served = Arc<Mutex<Vec<(u64, PathBuf, bool)>>>;
 /// The editor may use many files at once (the video, music, overlays)
 const KEEP: usize = 64;
 
@@ -42,14 +43,48 @@ impl MediaServer {
         Ok(Self { port, token, files })
     }
 
-    /// Serve `path` and return its URL. `version` (unique per call) makes
-    /// the URL change when the same file is reopened, so the webview doesn't
-    /// reuse stale cached data.
+    /// Serve the video opened in the editor and return its URL. `version`
+    /// (unique per call) makes the URL change when the same file is
+    /// reopened, so the webview doesn't reuse stale cached data. It stays
+    /// served until another video is opened.
     pub fn serve(&self, path: &Path, version: u64) -> String {
         let mut files = self.files.lock().unwrap();
-        files.push((version, path.to_path_buf()));
-        let excess = files.len().saturating_sub(KEEP);
-        files.drain(..excess);
+        for entry in files.iter_mut() {
+            entry.2 = false;
+        }
+        files.push((version, path.to_path_buf(), true));
+        Self::trim(&mut files);
+        self.url(path, version)
+    }
+
+    /// Serve a file used in the editor (music, an overlay). A file already
+    /// served keeps its URL, so importing it again doesn't use up a place
+    /// (and the older URLs, still used by the editor, keep working).
+    pub fn share(&self, path: &Path, version: u64) -> String {
+        let mut files = self.files.lock().unwrap();
+        if let Some(i) = files.iter().position(|(_, p, pinned)| p == path && !pinned) {
+            // Most recently used last, so it is dropped last
+            let entry = files.remove(i);
+            let url = self.url(path, entry.0);
+            files.push(entry);
+            return url;
+        }
+        files.push((version, path.to_path_buf(), false));
+        Self::trim(&mut files);
+        self.url(path, version)
+    }
+
+    /// Drop the least recently used files beyond KEEP, never the open video.
+    fn trim(files: &mut Vec<(u64, PathBuf, bool)>) {
+        while files.len() > KEEP {
+            match files.iter().position(|(_, _, pinned)| !pinned) {
+                Some(i) => { files.remove(i); }
+                None => break,
+            }
+        }
+    }
+
+    fn url(&self, path: &Path, version: u64) -> String {
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         format!("http://127.0.0.1:{}/{}/{}/{}", self.port, self.token, version, percent_encode(&name))
     }
@@ -108,7 +143,7 @@ fn parse_range(value: &str, len: u64) -> Option<(u64, u64)> {
     (start <= end && end < len).then_some((start, end))
 }
 
-fn handle(stream: TcpStream, prefix: &str, files: &Mutex<Vec<(u64, PathBuf)>>) -> std::io::Result<()> {
+fn handle(stream: TcpStream, prefix: &str, files: &Mutex<Vec<(u64, PathBuf, bool)>>) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut out = stream;
     let mut request_line = String::new();
@@ -136,7 +171,7 @@ fn handle(stream: TcpStream, prefix: &str, files: &Mutex<Vec<(u64, PathBuf)>>) -
     }
     // /<token>/<version>/<name>
     let version = target.strip_prefix(prefix).and_then(|rest| rest.split('/').next()).and_then(|v| v.parse::<u64>().ok());
-    let path = match version.and_then(|v| files.lock().unwrap().iter().find(|(n, _)| *n == v).map(|(_, p)| p.clone())) {
+    let path = match version.and_then(|v| files.lock().unwrap().iter().find(|(n, _, _)| *n == v).map(|(_, p, _)| p.clone())) {
         Some(p) => p,
         None => return status(&mut out, "404 Not Found"),
     };
@@ -227,6 +262,23 @@ mod tests {
         assert!(get(&target, "").starts_with(b"HTTP/1.1 200"));
         server.serve(&path, KEEP as u64 + 1);
         assert!(get(&target, "").starts_with(b"HTTP/1.1 404"));
+
+        // Files used in the editor: the same file keeps its URL, and however
+        // many are added, the open video is never dropped
+        let open = server.serve(&path, 1000);
+        let music = dir.join("song.mp3");
+        std::fs::write(&music, b"x").unwrap();
+        let first = server.share(&music, 2000);
+        assert_eq!(server.share(&music, 2001), first);
+        for v in 0..(2 * KEEP as u64) {
+            let other = dir.join(format!("{}.png", v));
+            std::fs::write(&other, b"x").unwrap();
+            server.share(&other, 3000 + v);
+        }
+        let path_of = |url: &str| url.trim_start_matches(&format!("http://127.0.0.1:{}", server.port)).to_string();
+        assert!(get(&path_of(&open), "").starts_with(b"HTTP/1.1 200"), "the open video was dropped");
+        assert!(get(&path_of(&first), "").starts_with(b"HTTP/1.1 404"), "old imports are dropped");
+        assert_eq!(server.files.lock().unwrap().len(), KEEP);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -156,19 +156,28 @@ function VideoEditorWindow() {
   const vertical = exportOpts.size === 'vertical'
   const frame = vertical ? { width: 1080, height: 1920 } : { width: info?.width || 16, height: info?.height || 9 }
   const frameBox = fitInside(previewBox.width, previewBox.height, frame.width, frame.height)
-  const pictureFit = vertical ? { maxWidth: frameBox.width } : undefined
+  // The picture is sized to the frame box (scaled up too), so captions and
+  // overlays drawn over the frame line up with it; vertical: centred in it
+  const pictureBox = vertical ? fitInside(frameBox.width, frameBox.height, info?.width || 16, info?.height || 9) : frameBox
+  const pictureFit = pictureBox.width ? { width: pictureBox.width, height: pictureBox.height, objectFit: 'contain' } : undefined
   const loadId = useRef(0) // ignore late results for a previously opened video
 
-  const load = useCallback((videoInfo) => {
-    setInfo(videoInfo)
-    setClips(initialClips(videoInfo.duration))
+  /** Forget every edit (a new video, or edits discarded on close). */
+  const clearEdits = useCallback((duration = 0) => {
+    setClips(duration ? initialClips(duration) : [])
     setSelected(null)
     setTracks(defaultTracks())
     setAudioClips([])
     setOverlays([])
+    setTitles([])
     setPeaks({})
     setHistory({ past: [], future: [] })
     setSelection(null)
+  }, [])
+
+  const load = useCallback((videoInfo) => {
+    setInfo(videoInfo)
+    clearEdits(videoInfo.duration)
     setZoom(1)
     setTime(0)
     setPlaying(false)
@@ -181,13 +190,12 @@ function VideoEditorWindow() {
     setStillFailed(false)
     setResult(null)
     setExportedEdits(null)
-    setTitles([])
     setThumbs([])
     const id = ++loadId.current
     invoke('video_thumbnails', { path: videoInfo.path, duration: videoInfo.duration, count: 16 })
       .then((t) => id === loadId.current && setThumbs(t))
       .catch((err) => id === loadId.current && say(`Timeline thumbnails unavailable: ${explainError(err).detail.split('\n')[0]}`, 'error'))
-  }, [say])
+  }, [say, clearEdits])
 
   // Another video was opened (main window, toast, "Open result"): don't
   // silently drop unexported edits or orphan a running export
@@ -254,6 +262,27 @@ function VideoEditorWindow() {
   }, [autoClose])
 
   // ── Edits (with undo) ───────────────────────────────────────────────────
+  // Undo keeps whole snapshots of the edit: clips, captions, sounds,
+  // overlays and tracks (so undoing never brings back an item whose track
+  // was removed)
+  const snapshot = () => ({ clips, audioClips, overlays, titles, tracks })
+  const lastTouch = useRef(null) // { key, time } of the last continuous edit
+  /** Remember the edit before a change, for undo. */
+  const checkpoint = () => {
+    lastTouch.current = null
+    setHistory((h) => ({ past: [...h.past, snapshot()], future: [] }))
+  }
+  /**
+   * The same for continuous changes (typing, sliders, dragging in the
+   * preview): one undo step per burst of changes to the same thing.
+   */
+  const touch = (key) => {
+    const now = Date.now()
+    const last = lastTouch.current
+    if (!last || last.key !== key || now - last.time > 1500) setHistory((h) => ({ past: [...h.past, snapshot()], future: [] }))
+    lastTouch.current = { key, time: now }
+  }
+
   /** Apply an edit to the clips: closes gaps when Auto close is on, keeps undo. */
   const applyEdit = (next, message, { keepSelection = false } = {}) => {
     if (contentLength(next) < 0.05) {
@@ -261,7 +290,7 @@ function VideoEditorWindow() {
       return false
     }
     const final = autoClose ? closeGaps(next) : next
-    setHistory((h) => ({ past: [...h.past, { clips, audioClips, overlays }], future: [] }))
+    checkpoint()
     setClips(final)
     if (!keepSelection) setSelection(null)
     if (selectedClip && !final.some((c) => c.id === selectedClip)) setSelected(null)
@@ -273,7 +302,7 @@ function VideoEditorWindow() {
 
   /** Apply an edit to the audio clips, with undo. */
   const applyAudio = (next, message) => {
-    setHistory((h) => ({ past: [...h.past, { clips, audioClips, overlays }], future: [] }))
+    checkpoint()
     setAudioClips(next)
     if (selectedAudio && !next.some((c) => c.id === selectedAudio.id)) setSelected(null)
     say(message)
@@ -281,7 +310,7 @@ function VideoEditorWindow() {
 
   /** Apply an edit to the overlays (videos and pictures), with undo. */
   const applyOverlays = (next, message) => {
-    setHistory((h) => ({ past: [...h.past, { clips, audioClips, overlays }], future: [] }))
+    checkpoint()
     setOverlays(next)
     if (selectedOverlay && !next.some((o) => o.id === selectedOverlay.id)) setSelected(null)
     say(message)
@@ -323,7 +352,7 @@ function VideoEditorWindow() {
     const on = !autoClose
     setAutoClose(on)
     if (on && gapList.length) {
-      setHistory((h) => ({ past: [...h.past, { clips, audioClips, overlays }], future: [] }))
+      checkpoint()
       setClips(closeGaps(clips))
       say('Auto close gaps on — gaps closed, and future cuts close up automatically')
     } else {
@@ -335,19 +364,25 @@ function VideoEditorWindow() {
   const onTimelineEdit = (next, message) => applyEdit(next, message, { keepSelection: true })
 
   const restore = (state) => {
+    lastTouch.current = null
     setClips(state.clips)
     setAudioClips(state.audioClips)
-    setOverlays(state.overlays || [])
+    setOverlays(state.overlays)
+    setTitles(state.titles)
+    setTracks(state.tracks)
+    // The selected item may not exist in the restored edit
+    const items = { clip: state.clips, title: state.titles, audio: state.audioClips, overlay: state.overlays }
+    setSelected((sel) => (sel && items[sel.kind]?.some((x) => x.id === sel.id) ? sel : null))
   }
   const undo = () => {
     if (history.past.length === 0) return say('Nothing to undo')
-    setHistory((h) => ({ past: h.past.slice(0, -1), future: [{ clips, audioClips, overlays }, ...h.future] }))
+    setHistory((h) => ({ past: h.past.slice(0, -1), future: [snapshot(), ...h.future] }))
     restore(history.past[history.past.length - 1])
     say('Undone')
   }
   const redo = () => {
     if (history.future.length === 0) return say('Nothing to redo')
-    setHistory((h) => ({ past: [...h.past, { clips, audioClips, overlays }], future: h.future.slice(1) }))
+    setHistory((h) => ({ past: [...h.past, snapshot()], future: h.future.slice(1) }))
     restore(history.future[0])
     say('Redone')
   }
@@ -370,6 +405,7 @@ function VideoEditorWindow() {
   // ── Tracks & audio ──────────────────────────────────────────────────────
   const onAddTrack = (kind) => {
     const { tracks: next, track } = addTrack(tracks, kind)
+    checkpoint()
     setTracks(next)
     const hint = { audio: ' — add music with its ♪ button', video: ' — add a video or picture with its + button' }[kind] || ''
     say(`${track.name} added${hint}`)
@@ -378,18 +414,26 @@ function VideoEditorWindow() {
     const track = tracks.find((t) => t.id === id)
     const used = [...titles, ...audioClips, ...overlays].some((x) => x.trackId === id)
     if (used) return say(`Move or delete what's on ${track.name} first`, 'error')
+    checkpoint()
     setTracks(removeTrack(tracks, id))
     say(`${track.name} removed`)
   }
   const onTrackChange = (id, patch, message) => {
+    touch(`track:${id}`)
     setTracks((list) => list.map((t) => (t.id === id ? { ...t, ...patch } : t)))
     if (message) say(message)
   }
   const onAudioChange = (id, clip, message) => applyAudio(audioClips.map((c) => (c.id === id ? clip : c)), message)
-  const updateAudioClip = (id, patch) => setAudioClips((list) => list.map((c) => (c.id === id ? { ...c, ...patch } : c)))
+  const updateAudioClip = (id, patch) => {
+    touch(`audio:${id}`)
+    setAudioClips((list) => list.map((c) => (c.id === id ? { ...c, ...patch } : c)))
+  }
 
   const onOverlayChange = (id, clip, message) => applyOverlays(overlays.map((o) => (o.id === id ? clip : o)), message)
-  const updateOverlay = (id, patch) => setOverlays((list) => list.map((o) => (o.id === id ? { ...o, ...patch } : o)))
+  const updateOverlay = (id, patch) => {
+    touch(`overlay:${id}`)
+    setOverlays((list) => list.map((o) => (o.id === id ? { ...o, ...patch } : o)))
+  }
 
   /** Pick a video or picture and put it on an overlay video track at the playhead. */
   const addOverlay = async (trackId) => {
@@ -594,20 +638,28 @@ function VideoEditorWindow() {
     const textTrack = tracks.find((t) => t.id === titles.find((x) => x.id === selectedTitle)?.trackId) || tracks.find((t) => t.kind === 'text')
     if (!textTrack) return say('Add a text track first (Add track → Text track)', 'error')
     const title = { ...newTitle(hasSelection ? selection : null, time, Math.max(resultLength, 3)), trackId: textTrack.id }
+    checkpoint()
     setTitles((list) => [...list, title])
     setFocusTitle(title.id)
     setSelected({ kind: 'title', id: title.id })
     if (hasSelection) setSelection(null) // used up: the caption now covers it
     say(`Caption added ${formatTimecode(title.start)} – ${formatTimecode(title.end)} — type its text on the right`)
   }
-  const updateTitle = (id, patch) => setTitles((list) => list.map((t) => (t.id === id ? { ...t, ...patch } : t)))
+  const setTitle = (id, patch) => setTitles((list) => list.map((t) => (t.id === id ? { ...t, ...patch } : t)))
+  /** A caption edited in the panel or dragged in the preview (undo per burst of changes). */
+  const updateTitle = (id, patch) => {
+    touch(`title:${id}`)
+    setTitle(id, patch)
+  }
   const removeTitle = (id) => {
+    checkpoint()
     setTitles((list) => list.filter((t) => t.id !== id))
     if (selectedTitle === id) setSelected(null)
     say('Caption removed')
   }
   const moveTitle = (id, range, message) => {
-    updateTitle(id, range)
+    checkpoint()
+    setTitle(id, range)
     say(`${message}: ${formatTimecode(range.start)} – ${formatTimecode(range.end)}`)
   }
 
@@ -650,7 +702,7 @@ function VideoEditorWindow() {
       if (!replace) return say('Export cancelled')
     }
 
-    videoRef.current?.pause()
+    stop()
     setResult(null)
     setExporting({ progress: 0, output })
     try {
@@ -714,7 +766,7 @@ function VideoEditorWindow() {
       if (!discard) return
       discarded = true
     }
-    videoRef.current?.pause()
+    stop() // also the music and overlay videos
     try {
       await hideWindow('video-editor')
     } catch (err) {
@@ -722,13 +774,10 @@ function VideoEditorWindow() {
     }
     if (discarded) {
       // Forget the edits so they don't come back next time
-      setTitles([])
       setExportedEdits(null)
       loadId.current++
       setInfo(null)
-      setSegments([])
-      setHistory({ past: [], future: [] })
-      setSelection(null)
+      clearEdits()
     }
   }
 

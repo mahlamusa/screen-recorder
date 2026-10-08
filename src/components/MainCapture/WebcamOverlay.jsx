@@ -261,7 +261,7 @@ export function WebcamOverlay() {
         </div>
       </div>
 
-      <BackgroundPicker status={effect.status} error={effect.error} />
+      <BackgroundPicker status={effect.status} error={effect.error || effect.imageError} />
     </section>
   )
 }
