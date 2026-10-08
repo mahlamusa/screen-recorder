@@ -12,10 +12,11 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@tauri-apps/api": "^2.0.0",
-    "@tauri-apps/plugin-dialog": "^2.0.0",
+    "@mediapipe/tasks-vision": "~1.1.0",
+    "@tauri-apps/api": "~2.12.0",
+    "@tauri-apps/plugin-dialog": "~2.8.0",
     "@tauri-apps/plugin-global-shortcut": "~2.3.1",
-    "@tauri-apps/plugin-shell": "^2.0.0",
+    "@tauri-apps/plugin-shell": "~2.4.0",
     "framer-motion": "^11.0.0",
     "react": "^18.3.0",
     "react-dom": "^18.3.0",
@@ -23,7 +24,7 @@
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.0.0",
-    "@tauri-apps/cli": "^2.0.0",
+    "@tauri-apps/cli": "~2.12.0",
     "@vitejs/plugin-react": "^4.3.0",
     "jsdom": "^25.0.1",
     "tailwindcss": "^4.0.0",

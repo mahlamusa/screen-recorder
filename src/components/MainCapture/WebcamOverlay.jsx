@@ -4,9 +4,12 @@ import { MaterialSymbol } from '../ui/MaterialSymbol'
 import { Toggle } from '../ui/Toggle'
 import { webcamShapeClass, webcamBorder } from '../../utils/webcamStyle'
 import { explainError } from '../../utils/errors'
+import { useBackgroundEffect } from '../../hooks/useBackgroundEffect'
+import { BackgroundPicker } from './BackgroundPicker'
 
 export function WebcamOverlay() {
   const videoRef = useRef(null)
+  const canvasRef = useRef(null)
   const streamRef = useRef(null)
   const [cameraError, setCameraError] = useState(null)
 
@@ -25,7 +28,10 @@ export function WebcamOverlay() {
     selectedVideoDevice,
     isRecording,
     toggleWebcamEnabled,
+    webcamBackground,
   } = useAppStore()
+  const effect = useBackgroundEffect(videoRef, canvasRef, webcamBackground, webcamEnabled && !isRecording && !cameraError)
+  const showEffect = effect.status === 'on' 
 
   // Start/restart the preview whenever the enabled state or device changes.
   // The preview is released while recording so the on-screen webcam window
@@ -123,7 +129,7 @@ export function WebcamOverlay() {
         {/* Webcam Frame */}
         {webcamEnabled && (
           <div
-            className={`absolute bg-slate-800 overflow-hidden shadow-lg ${webcamShapeClass(webcamShape)}`}
+            className={`absolute overflow-hidden shadow-lg ${webcamShapeClass(webcamShape)} ${webcamBackground.mode === 'cutout' && showEffect ? 'bg-[repeating-conic-gradient(#33415580_0_25%,transparent_0_50%)] bg-[length:12px_12px]' : 'bg-slate-800'}`}
             style={{
               ...getPositionStyle(),
               width: `${webcamSize}%`,
@@ -136,8 +142,9 @@ export function WebcamOverlay() {
               autoPlay
               muted
               playsInline
-              className="w-full h-full object-cover"
+              className={`w-full h-full object-cover ${showEffect ? 'invisible' : ''}`}
             />
+            <canvas ref={canvasRef} className={`absolute inset-0 w-full h-full object-cover ${showEffect ? '' : 'hidden'}`} />
             {(cameraError || isRecording) && (
               <div className="absolute inset-0 flex items-center justify-center p-2 text-center">
                 <span className={`text-[10px] leading-tight ${cameraError ? 'text-red-400' : 'text-slate-400'}`}>
@@ -163,7 +170,7 @@ export function WebcamOverlay() {
                   onClick={() => setWebcamShape(shape.id)}
                   className={`flex-1 size-9 rounded-md border flex items-center justify-center transition-colors ${
                     webcamShape === shape.id
-                      ? 'bg-primary border-primary/50 shadow-lg shadow-primary/20'
+                      ? 'bg-primary border-accent/50 shadow-lg shadow-primary/20'
                       : 'bg-slate-200 border-slate-300 dark:bg-slate-800 dark:border-slate-700 hover:bg-primary/20'
                   }`}
                 >
@@ -188,7 +195,7 @@ export function WebcamOverlay() {
               max="50"
               value={webcamSize}
               onChange={(e) => setWebcamSize(Number(e.target.value))}
-              className="w-full h-1.5 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-primary"
+              className="w-full h-1.5 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-accent"
             />
           </div>
 
@@ -204,7 +211,7 @@ export function WebcamOverlay() {
               max="100"
               value={webcamBorderOpacity}
               onChange={(e) => setWebcamBorderOpacity(Number(e.target.value))}
-              className="w-full h-1.5 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-primary"
+              className="w-full h-1.5 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-accent"
             />
           </div>
         </div>
@@ -221,7 +228,7 @@ export function WebcamOverlay() {
                   onClick={() => setWebcamPosition(pos.id)}
                   className={`size-9 rounded-md border flex items-center justify-center transition-colors ${
                     webcamPosition === pos.id
-                      ? 'bg-primary border-primary/50 shadow-lg shadow-primary/20'
+                      ? 'bg-primary border-accent/50 shadow-lg shadow-primary/20'
                       : 'bg-slate-200 border-slate-300 dark:bg-slate-800 dark:border-slate-700 hover:bg-primary/20'
                   }`}
                 >
@@ -243,7 +250,7 @@ export function WebcamOverlay() {
                   key={bc.color}
                   onClick={() => setWebcamBorderColor(bc.color)}
                   className={`size-7 rounded-full border-2 ${
-                    webcamBorderColor === bc.color ? 'border-white ring-2 ring-primary/20' : 'border-slate-700 hover:border-slate-500'
+                    webcamBorderColor === bc.color ? 'border-white ring-2 ring-accent/20' : 'border-slate-700 hover:border-slate-500'
                   } shadow-sm transition-colors`}
                   style={{ backgroundColor: bc.color }}
                   title={bc.name}
@@ -253,6 +260,8 @@ export function WebcamOverlay() {
           </div>
         </div>
       </div>
+
+      <BackgroundPicker status={effect.status} error={effect.error || effect.imageError} />
     </section>
   )
 }

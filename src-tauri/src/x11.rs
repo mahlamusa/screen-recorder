@@ -491,7 +491,17 @@ mod tests {
     #[test]
     #[ignore]
     fn x11_live_activation_raises_a_covered_window() {
-        let windows = list_windows().expect("window list");
+        // The window manager and the test windows start in the background
+        // (scripts/test-x11.sh): on a slow machine they may not be up yet
+        let mut windows = list_windows();
+        for _ in 0..75 {
+            if windows.as_ref().is_ok_and(|w| w.len() >= 3) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            windows = list_windows();
+        }
+        let windows = windows.expect("window list");
         for w in &windows {
             eprintln!("{:#x} {:?} app={:?} {}x{}+{}+{} desk={:?} focused={}", w.id, w.title, w.app, w.width, w.height, w.x, w.y, w.desktop, w.focused);
         }

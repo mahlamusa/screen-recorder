@@ -72,7 +72,7 @@ export function About() {
 
           <div className="mt-6 flex items-center gap-6">
             <div className="text-center">
-              <div className="text-2xl font-bold text-primary">{version ? `v${version}` : '…'}</div>
+              <div className="text-2xl font-bold text-accent">{version ? `v${version}` : '…'}</div>
               <div className="text-xs text-slate-500 uppercase tracking-widest mt-1">Version</div>
             </div>
           </div>
@@ -121,17 +121,17 @@ export function About() {
                 href={link.url}
                 onClick={(e) => { e.preventDefault(); openLink(link.url) }}
                 title={link.url}
-                className="group p-5 rounded-xl bg-slate-200/50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-800 hover:border-primary/50 hover:bg-primary/5 transition-all"
+                className="group p-5 rounded-xl bg-slate-200/50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-800 hover:border-accent/50 hover:bg-primary/5 transition-all"
               >
                 <div className="flex items-start gap-4">
                   <div className="size-10 rounded-lg bg-primary/10 flex items-center justify-center flex-shrink-0">
-                    <MaterialSymbol icon={link.icon} className="text-primary" />
+                    <MaterialSymbol icon={link.icon} className="text-accent" />
                   </div>
                   <div className="flex-1">
-                    <h4 className="font-semibold group-hover:text-primary transition-colors">{link.title}</h4>
+                    <h4 className="font-semibold group-hover:text-accent transition-colors">{link.title}</h4>
                     <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">{link.description}</p>
                   </div>
-                  <MaterialSymbol icon="arrow_outward" className="text-slate-400 group-hover:text-primary transition-colors" />
+                  <MaterialSymbol icon="arrow_outward" className="text-slate-400 group-hover:text-accent transition-colors" />
                 </div>
               </a>
             ))}

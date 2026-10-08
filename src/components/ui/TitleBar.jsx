@@ -56,7 +56,7 @@ export function TitleBar() {
   return (
     <div
       data-tauri-drag-region
-      className="h-10 bg-background-dark/95 backdrop-blur-md border-b border-slate-800/50 flex items-center justify-between px-2 select-none"
+      className="dark h-10 bg-background-dark/95 backdrop-blur-md border-b border-slate-800/50 flex items-center justify-between px-2 select-none"
     >
       {/* Left side - Logo/Title (draggable) */}
       <div
@@ -80,7 +80,7 @@ export function TitleBar() {
           onClick={() => setActiveView('main')}
           className={`size-8 flex items-center justify-center rounded transition-colors ${
             activeView === 'main'
-              ? 'bg-primary/20 text-primary'
+              ? 'bg-primary/20 text-accent'
               : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/50'
           }`}
           title="Capture"
@@ -91,7 +91,7 @@ export function TitleBar() {
           onClick={() => setActiveView('settings')}
           className={`size-8 flex items-center justify-center rounded transition-colors ${
             activeView === 'settings'
-              ? 'bg-primary/20 text-primary'
+              ? 'bg-primary/20 text-accent'
               : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/50'
           }`}
           title="Settings"

@@ -60,7 +60,7 @@ export function Storage() {
                 type="text"
                 value={settings.storage.savePath}
                 onChange={(e) => updateStorage('savePath', e.target.value)}
-                className="flex-1 bg-slate-200 dark:bg-slate-800 border-none rounded-lg p-3 text-sm focus:ring-2 focus:ring-primary outline-none"
+                className="flex-1 bg-slate-200 dark:bg-slate-800 border-none rounded-lg p-3 text-sm focus:ring-2 focus:ring-accent outline-none"
                 placeholder="~/Videos/Captures"
               />
               <button
@@ -108,7 +108,7 @@ export function Storage() {
               type="text"
               value={settings.storage.namingPattern}
               onChange={(e) => updateStorage('namingPattern', e.target.value)}
-              className="w-full bg-slate-200 dark:bg-slate-800 border-none rounded-lg p-3 text-sm focus:ring-2 focus:ring-primary outline-none"
+              className="w-full bg-slate-200 dark:bg-slate-800 border-none rounded-lg p-3 text-sm focus:ring-2 focus:ring-accent outline-none"
               placeholder="Cap_{date}_{time}_{n}"
             />
             <p className="text-xs text-slate-500 mt-1">
@@ -132,7 +132,7 @@ export function Storage() {
                   const currentPattern = settings.storage.namingPattern
                   updateStorage('namingPattern', currentPattern + variable.label)
                 }}
-                className="px-3 py-1.5 rounded-md bg-primary/10 hover:bg-primary/20 text-primary text-sm font-medium transition-colors"
+                className="px-3 py-1.5 rounded-md bg-primary/10 hover:bg-primary/20 text-accent text-sm font-medium transition-colors"
                 title={variable.desc}
               >
                 {variable.label}
@@ -151,7 +151,7 @@ export function Storage() {
           <div className="p-5 rounded-xl bg-slate-200/50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-800">
             <div className="flex items-center justify-between mb-3">
               <span className="text-sm font-medium">Disk Usage (save location)</span>
-              <span className={`text-sm font-bold ${lowDisk ? 'text-yellow-500' : 'text-primary'}`}>
+              <span className={`text-sm font-bold ${lowDisk ? 'text-yellow-500' : 'text-accent'}`}>
                 {disk ? `${formatBytes(disk.availableBytes)} free of ${formatBytes(disk.totalBytes)}` : diskError ? 'Unavailable' : 'Checking…'}
               </span>
             </div>
@@ -182,7 +182,7 @@ export function Storage() {
               step="100"
               value={settings.storage.diskWarningMB}
               onChange={(e) => updateStorage('diskWarningMB', Number(e.target.value))}
-              className="w-full h-2 bg-slate-300 dark:bg-slate-700 rounded-lg appearance-none cursor-pointer accent-primary"
+              className="w-full h-2 bg-slate-300 dark:bg-slate-700 rounded-lg appearance-none cursor-pointer accent-accent"
             />
             <p className="text-xs text-slate-500">
               You'll be warned before capturing when available disk space falls below this threshold.

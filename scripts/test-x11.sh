@@ -8,11 +8,15 @@ cargo test --locked --no-run
 PIDS=()
 cleanup() { kill "${PIDS[@]}" 2>/dev/null || true; }
 trap cleanup EXIT
-openbox >/dev/null 2>&1 & PIDS+=($!)
+LOG=$(mktemp)
+openbox >"$LOG" 2>&1 & WM=$!; PIDS+=($WM)
 sleep 1
 win() { ffplay -loglevel quiet -f lavfi -i "color=$1:size=800x600:rate=10" -window_title "$2" -left "$3" -top "$4" >/dev/null 2>&1 & PIDS+=($!); sleep 1; }
 win red RedWindow 100 100
 win blue BlueWindow 2300 200
 win green GreenWindow 400 300   # covers RedWindow
 sleep 1
+if ! kill -0 "$WM" 2>/dev/null; then
+  echo "openbox exited:"; cat "$LOG"; exit 1
+fi
 cargo test --locked x11_live -- --ignored --test-threads=1

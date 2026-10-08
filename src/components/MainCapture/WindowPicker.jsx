@@ -51,10 +51,10 @@ function WindowCard({ win, selected, highlighted, onPick }) {
       data-highlighted={highlighted || undefined}
       className={`group relative flex flex-col text-left rounded-xl border overflow-hidden transition-all outline-none ${
         selected
-          ? 'border-primary ring-2 ring-primary/40'
+          ? 'border-accent ring-2 ring-accent/40'
           : highlighted
-            ? 'border-primary/60'
-            : 'border-slate-200 dark:border-slate-700/60 hover:border-primary/50'
+            ? 'border-accent/60'
+            : 'border-slate-200 dark:border-slate-700/60 hover:border-accent/50'
       } bg-white dark:bg-slate-800/40 hover:-translate-y-0.5 hover:shadow-lg`}
     >
       {/* Backdrop in the app's colour with its icon, shaped like the window */}
@@ -91,7 +91,7 @@ function Badge({ tone, children }) {
   const tones = {
     green: 'bg-green-500/15 text-green-600 dark:text-green-400',
     yellow: 'bg-yellow-500/15 text-yellow-700 dark:text-yellow-400',
-    blue: 'bg-primary/15 text-primary dark:text-blue-300',
+    blue: 'bg-primary/15 text-accent dark:text-blue-300',
   }
   return <span className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${tones[tone]}`}>{children}</span>
 }
@@ -168,7 +168,7 @@ export function WindowPicker({ windows, loading, error, selectedId, onPick, onRe
         </header>
 
         <div className="px-5 pb-3">
-          <div className="flex items-center gap-2 h-10 px-3 rounded-lg bg-white dark:bg-slate-800/60 border border-slate-300 dark:border-slate-700/50 focus-within:ring-2 focus-within:ring-primary/50">
+          <div className="flex items-center gap-2 h-10 px-3 rounded-lg bg-white dark:bg-slate-800/60 border border-slate-300 dark:border-slate-700/50 focus-within:ring-2 focus-within:ring-accent/50">
             <MaterialSymbol icon="search" className="text-lg text-slate-400" />
             <input
               autoFocus

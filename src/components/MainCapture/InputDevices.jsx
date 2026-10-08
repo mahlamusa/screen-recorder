@@ -22,9 +22,9 @@ export function MicLevelMeter({ deviceId }) {
   const { level, hasPermission, error } = useMicLevel(deviceId)
   if (!deviceId) return null
   return (
-    <div className="p-3 rounded-lg bg-primary/5 border border-primary/10 space-y-2">
+    <div className="p-3 rounded-lg bg-primary/5 border border-accent/10 space-y-2">
       <div className="flex items-center justify-between">
-        <span className="text-xs font-semibold text-primary uppercase">Mic Level</span>
+        <span className="text-xs font-semibold text-accent uppercase">Mic Level</span>
         {hasPermission && (
           <span className="text-xs font-mono text-slate-400">{level.toFixed(0)}dB</span>
         )}
@@ -44,7 +44,7 @@ export function MicLevelMeter({ deviceId }) {
 }
 
 export function InputDevices() {
-  const { videoDevices, audioDevices, isLoading: devicesLoading, error: deviceError } = useMediaDevices()
+  const { videoDevices, audioDevices, isLoading: devicesLoading, error: deviceError, refresh: refreshDevices } = useMediaDevices()
   const { microphones, error: sourcesError, isLoading: sourcesLoading, refresh } = useAudioSources()
   const { selectedVideoDevice, setSelectedVideoDevice } = useAppStore()
   const micSource = useSettingsStore((s) => s.settings.audio.micSource)
@@ -57,7 +57,7 @@ export function InputDevices() {
     }
   }, [videoDevices, selectedVideoDevice, setSelectedVideoDevice])
 
-  const selectClass = 'w-full bg-white dark:bg-slate-800/40 border border-slate-300 dark:border-slate-700/50 rounded-lg h-10 px-3 text-sm appearance-none focus:ring-2 focus:ring-primary/50 outline-none transition-all'
+  const selectClass = 'w-full bg-white dark:bg-slate-800/40 border border-slate-300 dark:border-slate-700/50 rounded-lg h-10 px-3 text-sm appearance-none focus:ring-2 focus:ring-accent/50 outline-none transition-all'
 
   return (
     <section className="space-y-4">
@@ -66,10 +66,20 @@ export function InputDevices() {
       <div className="space-y-3">
         {/* Video Source */}
         <div className="flex flex-col gap-1.5">
-          <label className="text-xs font-medium text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
-            <MaterialSymbol icon="videocam" className="text-sm" />
-            Video Source
-          </label>
+          <div className="flex items-center justify-between">
+            <label className="text-xs font-medium text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
+              <MaterialSymbol icon="videocam" className="text-sm" />
+              Video Source
+            </label>
+            <button
+              onClick={refreshDevices}
+              disabled={devicesLoading}
+              className="flex items-center gap-1 px-2 py-0.5 rounded text-xs text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 hover:bg-slate-300 dark:hover:bg-slate-800 transition-colors"
+              title="Look for cameras again"
+            >
+              <MaterialSymbol icon="refresh" className={`text-sm ${devicesLoading ? 'animate-spin' : ''}`} />
+            </button>
+          </div>
           <div className="relative">
             <select
               value={selectedVideoDevice}
@@ -77,7 +87,7 @@ export function InputDevices() {
               className={selectClass}
             >
               {videoDevices.length === 0 && (
-                <option value="">No video devices found</option>
+                <option value="">{devicesLoading ? 'Looking for cameras…' : 'No camera found'}</option>
               )}
               {videoDevices.map((device, idx) => (
                 <option key={device.deviceId} value={device.deviceId}>
@@ -87,7 +97,7 @@ export function InputDevices() {
             </select>
             <MaterialSymbol icon="expand_more" className="absolute right-3 top-2.5 pointer-events-none text-slate-500 text-sm" />
           </div>
-          {deviceError && <p className="text-xs text-red-400">{deviceError}</p>}
+          {deviceError && <p className="text-xs text-red-400 select-text">{deviceError}</p>}
         </div>
 
         {/* Microphone (PulseAudio source used by the recorder) */}

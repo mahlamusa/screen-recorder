@@ -33,6 +33,50 @@ pub struct VideoInfo {
     pub audio_format: Option<(u32, String)>,
 }
 
+/// A video's picture size as shown: videos recorded rotated (phones) are
+/// turned upright when decoded, so their width and height swap.
+fn display_size(video: &serde_json::Value) -> (u32, u32) {
+    let (w, h) = (video["width"].as_u64().unwrap_or(0) as u32, video["height"].as_u64().unwrap_or(0) as u32);
+    let rotation = video["side_data_list"]
+        .as_array()
+        .and_then(|list| list.iter().find_map(|d| d["rotation"].as_f64()))
+        .or_else(|| video["tags"]["rotate"].as_str().and_then(|r| r.parse().ok()))
+        .unwrap_or(0.0);
+    if (rotation.round() as i64).rem_euclid(180) == 90 { (h, w) } else { (w, h) }
+}
+
+/// The length of a file with none in its header (written as a stream):
+/// the end of its last packet, read without decoding. Reading every packet
+/// of a long file takes seconds, so only the first stream is read and the
+/// result is kept for the file (as long as it isn't modified).
+fn packet_end(path: &str) -> Option<f64> {
+    use std::collections::HashMap;
+    use std::time::SystemTime;
+    static KNOWN: std::sync::OnceLock<Mutex<HashMap<(String, SystemTime), f64>>> = std::sync::OnceLock::new();
+    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+    let key = (path.to_string(), modified);
+    if let Some(&end) = KNOWN.get_or_init(Default::default).lock().ok()?.get(&key) {
+        return Some(end);
+    }
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "0", "-show_entries", "packet=pts_time,duration_time", "-of", "csv=p=0", path])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    let end = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split(',');
+            let pts: f64 = parts.next()?.trim().parse().ok()?;
+            let len: f64 = parts.next().and_then(|d| d.trim().parse().ok()).unwrap_or(0.0);
+            Some(pts + len)
+        })
+        .fold(None, |end: Option<f64>, t| Some(end.map_or(t, |e| e.max(t))))
+        .filter(|&end| end > 0.0)?;
+    KNOWN.get_or_init(Default::default).lock().ok()?.insert(key, end);
+    Some(end)
+}
+
 /// Where a stream ends: its start plus the `duration` field, or else the
 /// `DURATION` tag Matroska/WebM use instead ("00:00:03.500000000"), which
 /// already is the end time (it includes the start offset).
@@ -52,6 +96,41 @@ fn stream_end(stream: &serde_json::Value) -> Option<f64> {
 pub struct Segment {
     pub start: f64,
     pub end: f64,
+    /// Where the clip sits on the editor's timeline (seconds). Clips are
+    /// exported in timeline order; space between them becomes black and
+    /// silence. Without it, segments play back to back in source order.
+    #[serde(default)]
+    pub at: Option<f64>,
+}
+
+impl Segment {
+    /// Timeline position (set for every segment returned by clean_segments)
+    fn at(&self) -> f64 {
+        self.at.unwrap_or(0.0)
+    }
+    fn timeline_end(&self) -> f64 {
+        self.at() + self.end - self.start
+    }
+}
+
+/// A piece of the exported video, in order: a clip of the source, or a gap.
+enum Piece<'a> {
+    Clip(&'a Segment),
+    Gap(f64),
+}
+
+/// The clips and the gaps between them, in timeline order.
+fn pieces(segments: &[Segment]) -> Vec<Piece<'_>> {
+    let mut out = Vec::new();
+    let mut cursor = 0.0;
+    for s in segments {
+        if s.at() - cursor > 0.01 {
+            out.push(Piece::Gap(s.at() - cursor));
+        }
+        out.push(Piece::Clip(s));
+        cursor = s.timeline_end();
+    }
+    out
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -66,9 +145,18 @@ pub struct ExportJob {
     pub quality: String,
     #[serde(default)]
     pub remove_audio: bool,
-    /// Text burned into the picture
+    /// Captions burned into the picture (timeline times)
     #[serde(default)]
     pub titles: Vec<Title>,
+    /// Music and other sounds on the audio tracks
+    #[serde(default)]
+    pub audio_clips: Vec<AudioClip>,
+    /// Videos and pictures shown over the recording, bottom layer first
+    #[serde(default)]
+    pub overlays: Vec<Overlay>,
+    /// Volume of the recording's own sound (1 = unchanged, 0 = silent; absent = 1)
+    #[serde(default)]
+    pub video_volume: Option<f64>,
     /// original | 1080 | 720 | 480 (height, never upscaled) | vertical (1080×1920)
     #[serde(default = "original_size")]
     pub size: String,
@@ -78,160 +166,249 @@ fn original_size() -> String {
     "original".into()
 }
 
-/// A caption shown over the source time range `start`–`end` (the parts of
-/// it that survive the cuts).
+fn unit_volume() -> f64 {
+    1.0
+}
+
+/// A sound on an audio track: the part `start`–`end` (seconds) of the file
+/// at `path`, placed at timeline time `at`, with a volume and fades.
 #[derive(Debug, Clone, Deserialize)]
-pub struct Title {
-    pub text: String,
+#[serde(rename_all = "camelCase")]
+pub struct AudioClip {
+    pub path: String,
     pub start: f64,
     pub end: f64,
-    /// top | center | bottom
+    pub at: f64,
+    #[serde(default = "unit_volume")]
+    pub volume: f64,
     #[serde(default)]
-    pub position: String,
-    /// small | medium | large
+    pub fade_in: f64,
     #[serde(default)]
-    pub size: String,
+    pub fade_out: f64,
 }
 
-/// Where the source range `start`–`end` ends up in the exported video,
-/// given the kept segments (sorted): one output range per kept piece.
-pub fn output_ranges(segments: &[Segment], start: f64, end: f64) -> Vec<(f64, f64)> {
-    let mut offset = 0.0;
-    let mut out: Vec<(f64, f64)> = Vec::new();
-    for s in segments {
-        let (a, b) = (start.max(s.start), end.min(s.end));
-        if b - a > 0.001 {
-            let range = (offset + a - s.start, offset + b - s.start);
-            // Pieces that touch across a cut become one range
-            match out.last_mut() {
-                Some(last) if (range.0 - last.1).abs() < 0.001 => last.1 = range.1,
-                _ => out.push(range),
-            }
-        }
-        offset += s.end - s.start;
+/// A file imported into the editor (music, another video, a picture).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaInfo {
+    pub path: String,
+    /// video | audio | image
+    pub kind: String,
+    pub duration: f64,
+    pub width: u32,
+    pub height: u32,
+    pub has_audio: bool,
+}
+
+/// Peak loudness (0–1, relative to the loudest moment) of a file's sound
+/// in `buckets` equal slices, for drawing a waveform.
+pub fn audio_peaks(path: &str, buckets: usize) -> Result<Vec<f32>> {
+    let buckets = buckets.clamp(1, 4000);
+    let out = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-i", path, "-vn", "-ac", "1", "-ar", "2000", "-f", "s16le", "-"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| missing_tool("ffmpeg", e))?;
+    if !out.status.success() {
+        return Err(format!("The sound of {} could not be read: {}", path, tail(&String::from_utf8_lossy(&out.stderr), 2)));
     }
-    out
-}
-
-/// Caption font size as a fraction of the frame height (as in the preview).
-fn caption_scale(size: &str) -> f64 {
-    match size {
-        "small" => 0.045,
-        "large" => 0.09,
-        _ => 0.065,
+    let samples: Vec<f32> = out.stdout.chunks_exact(2).map(|b| (i16::from_le_bytes([b[0], b[1]]) as f32).abs()).collect();
+    if samples.is_empty() {
+        return Ok(vec![0.0; buckets]);
     }
-}
-
-/// How many characters fit on one caption line: drawtext never wraps, so
-/// captions are wrapped to 90% of the frame width (average glyph ≈ 0.55 em).
-/// Kept in step with captionMaxChars in src/utils/videoEdit.js.
-pub fn caption_max_chars(frame_w: u32, frame_h: u32, size: &str) -> usize {
-    let glyph = 0.55 * frame_h as f64 * caption_scale(size);
-    ((0.9 * frame_w as f64 / glyph).floor() as usize).max(8)
-}
-
-/// Word-wrap `text` to `max` characters per line, keeping the user's line
-/// breaks and splitting words that are longer than a line.
-/// Kept in step with wrapCaption in src/utils/videoEdit.js.
-pub fn wrap_text(text: &str, max: usize) -> String {
-    let mut lines: Vec<String> = Vec::new();
-    for paragraph in text.trim().lines() {
-        let mut line = String::new();
-        for word in paragraph.split_whitespace() {
-            let mut word: Vec<char> = word.chars().collect();
-            while word.len() > max {
-                if !line.is_empty() {
-                    lines.push(std::mem::take(&mut line));
-                }
-                lines.push(word.drain(..max).collect());
-            }
-            let word: String = word.into_iter().collect();
-            if word.is_empty() {
-                continue;
-            }
-            if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > max {
-                lines.push(std::mem::take(&mut line));
-            }
-            if !line.is_empty() {
-                line.push(' ');
-            }
-            line.push_str(&word);
-        }
-        lines.push(line);
+    let per = samples.len() as f64 / buckets as f64;
+    let mut peaks: Vec<f32> = (0..buckets)
+        .map(|i| {
+            let a = (i as f64 * per) as usize;
+            let b = (((i + 1) as f64 * per) as usize).clamp(a + 1, samples.len());
+            samples[a.min(samples.len() - 1)..b].iter().cloned().fold(0.0, f32::max)
+        })
+        .collect();
+    let max = peaks.iter().cloned().fold(0.0, f32::max);
+    if max > 0.0 {
+        peaks.iter_mut().for_each(|p| *p /= max);
     }
-    lines.join("\n")
+    Ok(peaks)
 }
 
-/// The frame captions are drawn on: the source picture, or the 9:16 frame
-/// for vertical exports (captions sit on the frame, not the letterboxed video).
-fn caption_frame(job: &ExportJob, info: &VideoInfo) -> (u32, u32) {
-    if job.size == "vertical" { (1080, 1920) } else { (info.width.max(1), info.height.max(1)) }
+fn format_is_image(json: &serde_json::Value) -> bool {
+    let format = json["format"]["format_name"].as_str().unwrap_or("");
+    format.contains("image2") || format.contains("_pipe")
 }
 
-/// Each caption's text as drawn: wrapped to fit the frame.
-fn caption_texts(job: &ExportJob, info: &VideoInfo) -> Vec<String> {
-    let (w, h) = caption_frame(job, info);
-    job.titles.iter().map(|t| wrap_text(&t.text, caption_max_chars(w, h, &t.size))).collect()
-}
-
-/// drawtext can centre each line of a multi-line caption from ffmpeg 6.1;
-/// older builds draw them left-aligned rather than fail.
-fn drawtext_can_center() -> bool {
-    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SUPPORTED.get_or_init(|| {
-        Command::new("ffmpeg")
-            .args(["-hide_banner", "-h", "filter=drawtext"])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).contains("text_align"))
-            .unwrap_or(false)
-    })
-}
-
-/// A path inside a quoted filter option: the filtergraph parser removes
-/// the quotes, then drawtext splits options at ':' and unescapes '\'.
-fn filter_path(path: &Path) -> Result<String> {
-    let path = path.to_string_lossy();
-    if path.contains('\'') {
-        return Err(format!("The temporary text file path is unusable: {}", path));
+/// Probe a file for the editor's tracks: any video, audio or still image.
+pub fn probe_media(path: &str) -> Result<MediaInfo> {
+    if !Path::new(path).is_file() {
+        return Err(format!("The file was not found: {}", path));
     }
-    Ok(format!("'{}'", path.replace('\\', "\\\\").replace(':', "\\:")))
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams", path])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| missing_tool("ffprobe", e))?;
+    if !out.status.success() {
+        return Err(format!("This file could not be read as audio, video or an image: {}", tail(&String::from_utf8_lossy(&out.stderr), 2)));
+    }
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("Unexpected ffprobe output: {}", e))?;
+    let streams = json["streams"].as_array().cloned().unwrap_or_default();
+    let video = streams.iter().find(|s| s["codec_type"] == "video" && s["disposition"]["attached_pic"] != 1);
+    let has_audio = streams.iter().any(|s| s["codec_type"] == "audio");
+    let audio = streams.iter().find(|s| s["codec_type"] == "audio");
+    // Files written as a stream (e.g. browser recordings) have no length
+    // in their header: use the streams'
+    let duration = json["format"]["duration"]
+        .as_str()
+        .and_then(|d| d.parse::<f64>().ok())
+        .or_else(|| video.and_then(stream_end))
+        .or_else(|| audio.and_then(stream_end))
+        .or_else(|| if format_is_image(&json) { None } else { packet_end(path) })
+        .unwrap_or(0.0);
+    let format = json["format"]["format_name"].as_str().unwrap_or("");
+    let frames = video.and_then(|v| v["nb_frames"].as_str()).and_then(|n| n.parse::<u64>().ok());
+    // A picture: an image format, or a single frame (a still GIF)
+    let still = video.is_some()
+        && (format_is_image(&json) || frames == Some(1) || (format == "gif" && duration < 0.2));
+    let kind = match (video, has_audio) {
+        (Some(_), _) if still => "image",
+        (Some(_), _) => "video",
+        (None, true) => "audio",
+        (None, false) => return Err("This file has no sound or picture the editor can use".into()),
+    };
+    if kind != "image" && duration <= 0.0 {
+        return Err("The file's length could not be determined (it may be incomplete)".into());
+    }
+    let (width, height) = video.map(display_size).unwrap_or((0, 0));
+    if kind != "audio" && (width == 0 || height == 0) {
+        return Err("This picture can't be read (animated WebP isn't supported — use a GIF, PNG or video instead)".into());
+    }
+    Ok(MediaInfo { path: path.to_string(), kind: kind.into(), duration: if kind == "image" { 0.0 } else { duration }, width, height, has_audio })
 }
 
-/// Filters applied to the joined video before encoding: the output size
-/// and the captions. `text_files` holds each caption's (wrapped) text:
-/// drawtext reads it from a file, so no character needs escaping.
-fn picture_filters(job: &ExportJob, info: &VideoInfo, segments: &[Segment], text_files: &[PathBuf]) -> Result<Vec<String>> {
-    let (_, frame_h) = caption_frame(job, info);
-    // Padding and line spacing take whole pixels, not expressions
-    let unit = |fraction: f64| ((frame_h as f64 * fraction).round() as u32).max(1);
-    let align = if drawtext_can_center() { ":text_align=C" } else { "" };
-    let mut captions = Vec::new();
-    for (title, file) in job.titles.iter().zip(text_files) {
-        let ranges = output_ranges(segments, title.start, title.end);
-        if title.text.trim().is_empty() || ranges.is_empty() {
-            continue;
-        }
-        let enable = ranges.iter().map(|(a, b)| format!("between(t,{:.3},{:.3})", a, b)).collect::<Vec<_>>().join("+");
-        let y = match title.position.as_str() { "top" => "h*0.06", "center" => "(h-text_h)/2", _ => "h*0.94-text_h" };
-        captions.push(format!(
-            "drawtext=textfile={}:expansion=none{}:fontcolor=white:fontsize=h*{}:x=(w-text_w)/2:y={}:box=1:boxcolor=black@0.55:boxborderw={}:line_spacing={}:enable='{}'",
-            filter_path(file)?, align, caption_scale(&title.size), y, unit(0.012), unit(0.01), enable
-        ));
-    }
-    let size = match job.size.as_str() {
+/// A video or picture shown over the recording (picture-in-picture): the
+/// part `start`–`end` of the file at `path` (a picture: shown that long),
+/// placed at timeline time `at`, `width`×`height` pixels centred on (`x`, `y`)
+/// of the output frame.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Overlay {
+    pub path: String,
+    /// video | image
+    pub kind: String,
+    pub start: f64,
+    pub end: f64,
+    pub at: f64,
+    pub x: f64,
+    pub y: f64,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// A caption, drawn by the editor as a PNG for the output frame (so the
+/// export looks exactly like the preview), shown from `start` to `end`
+/// (timeline seconds) with an animation in and out.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Title {
+    /// The PNG, as a data: URL or plain base64
+    pub image: String,
+    pub start: f64,
+    pub end: f64,
+    /// Where the image's centre goes, in pixels of the output frame
+    pub x: f64,
+    pub y: f64,
+    /// none | fade | slide-up | slide-down | slide-left | slide-right | pop | reveal
+    #[serde(default)]
+    pub anim_in: String,
+    #[serde(default)]
+    pub anim_out: String,
+    /// Seconds each animation takes (at most half the caption's length)
+    #[serde(default)]
+    pub anim_duration: f64,
+}
+
+/// The output size filter: none (original), a smaller height, or the
+/// video centred on a 1080×1920 frame (vertical).
+fn size_filter(job: &ExportJob) -> Result<Option<String>> {
+    Ok(match job.size.as_str() {
         "original" | "" => None,
         "1080" | "720" | "480" => Some(format!("scale=-2:'min({},ih)':flags=lanczos", job.size)),
         "vertical" => Some(
             "scale=1080:1920:force_original_aspect_ratio=decrease:flags=lanczos,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1".into(),
         ),
         other => return Err(format!("Unsupported output size: {}", other)),
-    };
-    // Vertical: captions go on the 9:16 frame, so draw them after padding;
-    // otherwise draw them at full size, then scale
-    Ok(match (job.size.as_str(), size) {
-        ("vertical", Some(size)) => std::iter::once(size).chain(captions).collect(),
-        (_, size) => captions.into_iter().chain(size).collect(),
     })
+}
+
+const ANIMATIONS: [&str; 8] = ["none", "fade", "slide-up", "slide-down", "slide-left", "slide-right", "pop", "reveal"];
+
+/// The filters for one caption: the chain applied to its (looped) image,
+/// and the overlay that places it on the picture. Animations mirror
+/// animationAt in src/utils/textStyle.js: `p` goes 0→1 over the animation
+/// (in) and 1→0 (out); slides move by 10% (sideways) or 8% (up/down) of
+/// the frame with an ease-out, pop grows from half size, reveal wipes
+/// left to right, and all but reveal fade.
+pub fn caption_filters(title: &Title) -> (String, String) {
+    let (start, end) = (title.start.max(0.0), title.end);
+    let d = title.anim_duration.min((end - start) / 2.0).max(0.0);
+    let kind = |k: &str| if d > 0.001 && ANIMATIONS.contains(&k) { k.to_string() } else { "none".to_string() };
+    // Progress of the animation in and out at time `t` (an expression variable)
+    let progress = |t: &str, out: bool| {
+        if out { format!("clip(({:.3}-{})/{:.3},0,1)", end, t, d) } else { format!("clip(({}-{:.3})/{:.3},0,1)", t, start, d) }
+    };
+    let parts = [(kind(&title.anim_in), false), (kind(&title.anim_out), true)];
+    let mut chain = format!("setpts=PTS-STARTPTS+{:.3}/TB,format=rgba", start);
+    let (mut dx, mut dy, mut scale, mut reveal) = (String::new(), String::new(), Vec::new(), Vec::new());
+    for (k, out) in &parts {
+        let rest = format!("pow(1-{},3)", progress("t", *out)); // 1 - ease-out
+        match k.as_str() {
+            "slide-up" => dy.push_str(&format!("+0.08*main_h*{}", rest)),
+            "slide-down" => dy.push_str(&format!("-0.08*main_h*{}", rest)),
+            "slide-left" => dx.push_str(&format!("+0.1*main_w*{}", rest)),
+            "slide-right" => dx.push_str(&format!("-0.1*main_w*{}", rest)),
+            "pop" => scale.push(format!("(1-0.5*{})", rest)),
+            // geq calls the time T
+            "reveal" => reveal.push(progress("T", *out)),
+            _ => {}
+        }
+    }
+    if !reveal.is_empty() {
+        let shown = reveal.iter().fold(String::from("1"), |acc, r| format!("min({},{})", acc, r));
+        chain.push_str(&format!(",geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*lte(X,W*{})'", shown));
+    }
+    if !scale.is_empty() {
+        let s = scale.join("*");
+        chain.push_str(&format!(",scale=w='max(1,iw*{s})':h='max(1,ih*{s})':eval=frame"));
+    }
+    let fades = |k: &str| !matches!(k, "none" | "reveal");
+    if fades(&parts[0].0) {
+        chain.push_str(&format!(",fade=t=in:st={:.3}:d={:.3}:alpha=1", start, d));
+    }
+    if fades(&parts[1].0) {
+        chain.push_str(&format!(",fade=t=out:st={:.3}:d={:.3}:alpha=1", end - d, d));
+    }
+    let overlay = format!(
+        "overlay=x='{:.1}-overlay_w/2{}':y='{:.1}-overlay_h/2{}':eval=frame:eof_action=pass",
+        title.x, dx, title.y, dy
+    );
+    (chain, overlay)
+}
+
+/// Decode a caption's PNG (a data: URL or plain base64).
+fn caption_png(title: &Title) -> Result<Vec<u8>> {
+    use base64::Engine;
+    let data = title.image.split_once("base64,").map(|(_, d)| d).unwrap_or(&title.image);
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(data.trim())
+        .map_err(|e| format!("A caption's picture is damaged ({}) — edit the caption and try again", e))?;
+    if !png.starts_with(b"\x89PNG") {
+        return Err("A caption's picture is not a PNG — edit the caption and try again".into());
+    }
+    Ok(png)
+}
+
+/// The captions that are exported: shown for some time, with a picture.
+fn shown_titles(job: &ExportJob) -> Vec<&Title> {
+    job.titles.iter().filter(|t| t.end - t.start.max(0.0) > 0.01 && !t.image.is_empty()).collect()
 }
 
 /// The running export (at most one), so it can be cancelled.
@@ -307,16 +484,18 @@ pub fn probe(path: &str) -> Result<VideoInfo> {
     let duration = json["format"]["duration"]
         .as_str()
         .and_then(|d| d.parse::<f64>().ok())
-        .or_else(|| video["duration"].as_str().and_then(|d| d.parse().ok()))
+        .or_else(|| stream_end(video))
+        .or_else(|| packet_end(path))
         .unwrap_or(0.0);
     if duration <= 0.0 {
         return Err("The video's length could not be determined (the file may be incomplete or still being written)".into());
     }
+    let (width, height) = display_size(video);
     Ok(VideoInfo {
         path: path.to_string(),
         duration,
-        width: video["width"].as_u64().unwrap_or(0) as u32,
-        height: video["height"].as_u64().unwrap_or(0) as u32,
+        width,
+        height,
         fps: {
             let avg = parse_rate(video["avg_frame_rate"].as_str().unwrap_or("0"));
             if avg > 0.0 && avg <= 240.0 { avg } else { parse_rate(video["r_frame_rate"].as_str().unwrap_or("30")).clamp(1.0, 240.0) }
@@ -407,60 +586,100 @@ pub fn thumbnails(path: &str, duration: f64, count: usize, height: u32) -> Resul
 }
 
 /// Validate and normalise the kept segments against the video length.
+/// Every returned segment has a timeline position (`at`); they are sorted
+/// by it and never overlap. Segments without positions are placed back to
+/// back in source order.
 pub fn clean_segments(segments: &[Segment], duration: f64) -> Result<Vec<Segment>> {
+    let placed = segments.iter().any(|s| s.at.is_some());
     let mut segs: Vec<Segment> = segments
         .iter()
-        .map(|s| Segment { start: s.start.max(0.0), end: s.end.min(duration) })
+        .map(|s| Segment { start: s.start.max(0.0), end: s.end.min(duration), at: s.at.map(|a| a.max(0.0)) })
         .filter(|s| s.end - s.start >= 0.05)
         .collect();
-    segs.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap());
+    if placed {
+        segs.sort_by(|a, b| a.at().partial_cmp(&b.at()).unwrap());
+    } else {
+        segs.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap());
+    }
     if segs.is_empty() {
         return Err("Nothing is left to export — every part of the video has been cut".into());
+    }
+    // Resolve positions: missing ones follow the previous clip; overlaps move right
+    let mut cursor = 0.0;
+    for s in &mut segs {
+        let at = if placed { s.at.unwrap_or(cursor).max(cursor) } else { cursor };
+        s.at = Some(at);
+        cursor = s.timeline_end();
     }
     Ok(segs)
 }
 
 /// ffmpeg arguments that export the kept segments joined together.
-pub fn export_args(job: &ExportJob, info: &VideoInfo, segments: &[Segment], text_files: &[PathBuf], output: &str) -> Result<Vec<String>> {
+pub fn export_args(job: &ExportJob, info: &VideoInfo, segments: &[Segment], caption_files: &[PathBuf], output: &str) -> Result<Vec<String>> {
     let audio = info.has_audio && !job.remove_audio && job.format != "gif";
-    let n = segments.len();
+    let pieces = pieces(segments);
+    let n = pieces.len();
+    let clips = segments.len();
     let mut args: Vec<String> = ["-y", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1"]
         .iter()
         .map(|s| s.to_string())
         .collect();
+    let silence = |len: &str| -> Vec<String> {
+        let (rate, layout) = info.audio_format.clone().unwrap_or((48000, "stereo".into()));
+        vec!["-f".into(), "lavfi".into(), "-t".into(), len.into(), "-i".into(), format!("anullsrc=r={}:cl={}", rate, layout)]
+    };
     // One input per kept part, opened with a seek, so ffmpeg decodes only
     // what is kept (trimming a long recording no longer decodes all of it).
     // Seeking an input that is re-encoded is frame-accurate. With many
     // parts, one decoder thread each keeps memory use bounded.
     let mut filter = String::new();
     let mut input = 0;
-    for (i, s) in segments.iter().enumerate() {
-        let len = format!("{:.3}", s.end - s.start);
-        if n > 4 {
-            args.extend(["-threads".into(), "1".into()]);
-        }
-        args.extend(["-ss".into(), format!("{:.3}", s.start), "-t".into(), len.clone(), "-i".into(), job.input.clone()]);
-        // Seeking keeps each stream's offset from the start of the file, so
-        // reset the video to 0 and pad back any delay it had (a video that
-        // starts late), keeping it in step with the audio
-        let delay = (info.video_delay - s.start).max(0.0);
-        let pad = if delay > 0.001 { format!(",tpad=start_duration={:.3}:start_mode=clone", delay) } else { String::new() };
-        filter.push_str(&format!("[{}:v]setpts=PTS-STARTPTS{},trim=duration={}[v{}];", input, pad, len, i));
-        if audio {
-            if info.audio_end.is_some_and(|end| s.start >= end - 0.05) {
-                // No sound left in this part (the audio stopped early): an
-                // empty audio input would drop the sound from the whole
-                // export, so use silence of the same length
-                args.extend(["-f".into(), "lavfi".into(), "-t".into(), len, "-i".into(), {
-                    let (rate, layout) = info.audio_format.clone().unwrap_or((48000, "stereo".into()));
-                    format!("anullsrc=r={}:cl={}", rate, layout)
-                }]);
-                input += 1;
-                filter.push_str(&format!("[{}:a]anull[a{}];", input, i));
-            } else {
-                // Keep the audio's offset from the video (recordings often
-                // start the sound a little late): pad the gap with silence
-                filter.push_str(&format!("[{}:a]aresample=async=1:first_pts=0[a{}];", input, i));
+    // Every piece gets the same even size (concat needs equal sizes; lavfi
+    // rounds odd sizes down)
+    let even = |v: u32| (v - v % 2).max(2);
+    let (w, h) = (even(info.width), even(info.height));
+    for (i, piece) in pieces.iter().enumerate() {
+        match piece {
+            Piece::Gap(gap) => {
+                // Empty timeline space: black picture (and silence)
+                let len = format!("{:.3}", gap);
+                args.extend(["-f".into(), "lavfi".into(), "-t".into(), len.clone(), "-i".into(), format!(
+                    "color=c=black:s={}x{}:r={}",
+                    w, h, (info.fps * 1000.0).round() / 1000.0
+                )]);
+                filter.push_str(&format!("[{}:v]setpts=PTS-STARTPTS,setsar=1[v{}];", input, i));
+                if audio {
+                    args.extend(silence(&len));
+                    input += 1;
+                    filter.push_str(&format!("[{}:a]anull[a{}];", input, i));
+                }
+            }
+            Piece::Clip(s) => {
+                let len = format!("{:.3}", s.end - s.start);
+                if clips > 4 {
+                    args.extend(["-threads".into(), "1".into()]);
+                }
+                args.extend(["-ss".into(), format!("{:.3}", s.start), "-t".into(), len.clone(), "-i".into(), job.input.clone()]);
+                // Seeking keeps each stream's offset from the start of the file, so
+                // reset the video to 0 and pad back any delay it had (a video that
+                // starts late), keeping it in step with the audio
+                let delay = (info.video_delay - s.start).max(0.0);
+                let pad = if delay > 0.001 { format!(",tpad=start_duration={:.3}:start_mode=clone", delay) } else { String::new() };
+                filter.push_str(&format!("[{}:v]setpts=PTS-STARTPTS{},trim=duration={},scale={}:{},setsar=1[v{}];", input, pad, len, w, h, i));
+                if audio {
+                    if info.audio_end.is_some_and(|end| s.start >= end - 0.05) {
+                        // No sound left in this part (the audio stopped early): an
+                        // empty audio input would drop the sound from the whole
+                        // export, so use silence of the same length
+                        args.extend(silence(&len));
+                        input += 1;
+                        filter.push_str(&format!("[{}:a]anull[a{}];", input, i));
+                    } else {
+                        // Keep the audio's offset from the video (recordings often
+                        // start the sound a little late): pad the gap with silence
+                        filter.push_str(&format!("[{}:a]aresample=async=1:first_pts=0[a{}];", input, i));
+                    }
+                }
             }
         }
         input += 1;
@@ -473,10 +692,92 @@ pub fn export_args(job: &ExportJob, info: &VideoInfo, segments: &[Segment], text
     }
     filter.push_str(&format!("concat=n={}:v=1:a={}[vj]", n, audio as u8));
     if audio {
-        filter.push_str("[ac]");
+        filter.push_str("[ar]");
     }
-    let picture = picture_filters(job, info, segments, text_files)?;
-    filter.push_str(&format!(";[vj]{}[vc]", if picture.is_empty() { "null".to_string() } else { picture.join(",") }));
+
+    // Sound: the recording's own (at its track volume), mixed with the
+    // audio tracks' clips, each with its volume and fades, placed at its
+    // timeline position over a silent bed as long as the video
+    // "Remove audio" makes the export silent (music too)
+    let music: Vec<&AudioClip> = if job.format == "gif" || job.remove_audio { Vec::new() } else { job.audio_clips.iter().filter(|c| c.end - c.start > 0.01).collect() };
+    let total = segments.last().map(|s| s.timeline_end()).unwrap_or(0.0);
+    if audio && music.is_empty() {
+        filter.push_str(&format!(";[ar]volume={:.3}[ac]", job.video_volume.unwrap_or(1.0).max(0.0)));
+    } else if !music.is_empty() {
+        args.extend(["-f".into(), "lavfi".into(), "-t".into(), format!("{:.3}", total), "-i".into(), "anullsrc=r=48000:cl=stereo".into()]);
+        let bed = input;
+        input += 1;
+        let mut mix = format!("[{}:a]", bed);
+        if audio {
+            filter.push_str(&format!(";[ar]aresample=48000,aformat=channel_layouts=stereo,volume={:.3}[orig]", job.video_volume.unwrap_or(1.0).max(0.0)));
+            mix.push_str("[orig]");
+        }
+        for (k, c) in music.iter().enumerate() {
+            let len = c.end - c.start;
+            args.extend(["-ss".into(), format!("{:.3}", c.start.max(0.0)), "-t".into(), format!("{:.3}", len), "-i".into(), c.path.clone()]);
+            let mut chain = format!(
+                ";[{}:a]aresample=48000,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS,volume={:.3}",
+                input, c.volume.max(0.0)
+            );
+            if c.fade_in > 0.01 {
+                chain.push_str(&format!(",afade=t=in:st=0:d={:.3}", c.fade_in.min(len)));
+            }
+            if c.fade_out > 0.01 {
+                let d = c.fade_out.min(len);
+                chain.push_str(&format!(",afade=t=out:st={:.3}:d={:.3}", len - d, d));
+            }
+            let delay = (c.at.max(0.0) * 1000.0).round() as u64;
+            chain.push_str(&format!(",adelay=delays={}:all=1[m{}]", delay, k));
+            filter.push_str(&chain);
+            mix.push_str(&format!("[m{}]", k));
+            input += 1;
+        }
+        let inputs = 1 + audio as usize + music.len();
+        filter.push_str(&format!(";{}amix=inputs={}:duration=first:normalize=0[ac]", mix, inputs));
+    }
+    // From here on, "audio" means the export has a sound track
+    let audio = audio || !music.is_empty();
+    // Picture: the output size and the captions. Captions are drawn for the
+    // output frame: on the 9:16 frame for vertical exports (so after
+    // padding), otherwise at the video's size (so before scaling)
+    let size = size_filter(job)?;
+    let vertical = job.size == "vertical";
+    let mut picture = String::from("[vj]");
+    if let (true, Some(size)) = (vertical, &size) {
+        filter.push_str(&format!(";[vj]{}[vf]", size));
+        picture = "[vf]".into();
+    }
+    let fps = format!("{:.3}", (info.fps * 1000.0).round() / 1000.0);
+    // Videos and pictures, bottom layer first, under the captions
+    for (k, o) in job.overlays.iter().filter(|o| o.end - o.start > 0.01).enumerate() {
+        let len = format!("{:.3}", o.end - o.start);
+        if o.kind == "image" {
+            args.extend(["-loop".into(), "1".into(), "-framerate".into(), fps.clone(), "-t".into(), len, "-i".into(), o.path.clone()]);
+        } else {
+            args.extend(["-ss".into(), format!("{:.3}", o.start.max(0.0)), "-t".into(), len, "-i".into(), o.path.clone()]);
+        }
+        let (w, h) = (o.width.max(2), o.height.max(2));
+        filter.push_str(&format!(
+            ";[{}:v]setpts=PTS-STARTPTS+{:.3}/TB,scale={}:{}:flags=lanczos,setsar=1,format=rgba[ov{}];{}[ov{}]overlay=x={}:y={}:eof_action=pass[po{}]",
+            input, o.at.max(0.0), w, h, k, picture, k,
+            (o.x - w as f64 / 2.0).round() as i64, (o.y - h as f64 / 2.0).round() as i64, k
+        ));
+        picture = format!("[po{}]", k);
+        input += 1;
+    }
+    for (k, (title, file)) in shown_titles(job).into_iter().zip(caption_files).enumerate() {
+        // The image, repeated for as long as the caption is shown
+        let len = format!("{:.3}", title.end - title.start.max(0.0));
+        args.extend(["-loop".into(), "1".into(), "-framerate".into(), fps.clone(), "-t".into(), len, "-i".into(), file.to_string_lossy().to_string()]);
+        let (chain, overlay) = caption_filters(title);
+        filter.push_str(&format!(";[{}:v]{}[t{}];{}[t{}]{}[o{}]", input, chain, k, picture, k, overlay, k));
+        picture = format!("[o{}]", k);
+        input += 1;
+    }
+    match (vertical, size) {
+        (false, Some(size)) => filter.push_str(&format!(";{}{}[vc]", picture, size)),
+        _ => filter.push_str(&format!(";{}null[vc]", picture)),
+    }
 
     match job.format.as_str() {
         "gif" => {
@@ -528,29 +829,29 @@ pub fn export_args(job: &ExportJob, info: &VideoInfo, segments: &[Segment], text
     Ok(args)
 }
 
-/// Each title's text in its own file for drawtext, removed when dropped.
+/// Each caption's picture in its own file for ffmpeg, removed when dropped.
 struct TitleFiles {
     dir: Option<PathBuf>,
     paths: Vec<PathBuf>,
 }
 
 impl TitleFiles {
-    /// Write each text to its own file in a new private directory under
+    /// Write each picture to its own file in a new private directory under
     /// `base`. The name is random and the directory must not exist yet, so
     /// another user can't plant it (or symlinks in it) beforehand.
-    fn write(base: &Path, texts: &[String]) -> Result<Self> {
+    fn write(base: &Path, images: &[Vec<u8>]) -> Result<Self> {
         use std::os::unix::fs::DirBuilderExt;
-        if texts.is_empty() {
+        if images.is_empty() {
             return Ok(Self { dir: None, paths: Vec::new() });
         }
-        let fail = |e: std::io::Error| format!("Could not prepare the text overlays: {}", e);
+        let fail = |e: std::io::Error| format!("Could not prepare the captions: {}", e);
         let dir = base.join(format!("linux-capture-titles-{}", crate::media_server::random_token().map_err(fail)?));
         std::fs::DirBuilder::new().mode(0o700).create(&dir).map_err(fail)?;
         // Owned before writing, so a failure part-way still cleans up
         let mut files = Self { dir: Some(dir.clone()), paths: Vec::new() };
-        for (i, text) in texts.iter().enumerate() {
-            let path = dir.join(format!("{}.txt", i));
-            std::fs::write(&path, text).map_err(fail)?;
+        for (i, image) in images.iter().enumerate() {
+            let path = dir.join(format!("{}.png", i));
+            std::fs::write(&path, image).map_err(fail)?;
             files.paths.push(path);
         }
         Ok(files)
@@ -591,14 +892,15 @@ pub fn run_export(
     let _running = RunningExport(state);
     let info = probe(&job.input)?;
     let segments = clean_segments(&job.segments, info.duration)?;
-    let total: f64 = segments.iter().map(|s| s.end - s.start).sum();
+    let total: f64 = segments.last().map(|s| s.timeline_end()).unwrap_or(0.0);
     if let Some(parent) = Path::new(&job.output).parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("Could not create {}: {}", parent.display(), e))?;
     }
     let tmp = temp_output(&job.output);
     // ffmpeg picks the muxer from the extension; ".exporting" has none
-    let texts = TitleFiles::write(&std::env::temp_dir(), &caption_texts(job, &info))?;
-    let mut args = export_args(job, &info, &segments, &texts.paths, &tmp.to_string_lossy())?;
+    let pngs = shown_titles(job).into_iter().map(caption_png).collect::<Result<Vec<_>>>()?;
+    let captions = TitleFiles::write(&std::env::temp_dir(), &pngs)?;
+    let mut args = export_args(job, &info, &segments, &captions.paths, &tmp.to_string_lossy())?;
     let muxer = match job.format.as_str() { "gif" => "gif", "webm" => "webm", _ => "mp4" };
     let out = args.pop().unwrap();
     args.extend(["-f".into(), muxer.into(), out]);
@@ -732,12 +1034,22 @@ mod tests {
     #[test]
     fn segments_are_clamped_sorted_and_must_leave_something() {
         let segs = clean_segments(
-            &[Segment { start: 4.0, end: 99.0 }, Segment { start: -1.0, end: 1.0 }, Segment { start: 2.0, end: 2.01 }],
+            &[Segment { start: 4.0, end: 99.0, at: None }, Segment { start: -1.0, end: 1.0, at: None }, Segment { start: 2.0, end: 2.01, at: None }],
             6.0,
         )
         .unwrap();
-        assert_eq!(segs, vec![Segment { start: 0.0, end: 1.0 }, Segment { start: 4.0, end: 6.0 }]);
+        // Without positions: source order, back to back
+        assert_eq!(segs, vec![Segment { start: 0.0, end: 1.0, at: Some(0.0) }, Segment { start: 4.0, end: 6.0, at: Some(1.0) }]);
         assert!(clean_segments(&[], 6.0).unwrap_err().contains("Nothing is left"));
+        // With positions: timeline order (reordered clips stay reordered), gaps kept, overlaps pushed right
+        let placed = clean_segments(
+            &[Segment { start: 0.0, end: 2.0, at: Some(5.0) }, Segment { start: 3.0, end: 6.0, at: Some(0.0) }, Segment { start: 1.0, end: 2.0, at: Some(6.0) }],
+            6.0,
+        )
+        .unwrap();
+        assert_eq!(placed.iter().map(|s| (s.start, s.at())).collect::<Vec<_>>(), vec![(3.0, 0.0), (0.0, 5.0), (1.0, 7.0)]);
+        let gaps: Vec<f64> = pieces(&placed).iter().filter_map(|p| if let Piece::Gap(g) = p { Some(*g) } else { None }).collect();
+        assert_eq!(gaps, vec![2.0]);
     }
 
     /// Leading silence (seconds) in a file's audio
@@ -779,11 +1091,11 @@ mod tests {
         };
 
         // Trimming only the end keeps the late start: the sound must not move earlier
-        let out = export(vec![Segment { start: 0.0, end: 3.0 }], "start.mp4");
+        let out = export(vec![Segment { start: 0.0, end: 3.0, at: None }], "start.mp4");
         assert!((leading_silence(&out) - 0.5).abs() < 0.1, "sound moved: {}", leading_silence(&out));
 
         // A part with no sound left (after 3.5 s) still gets an audio track
-        let out = export(vec![Segment { start: 1.0, end: 2.0 }, Segment { start: 4.0, end: 5.0 }], "gap.mp4");
+        let out = export(vec![Segment { start: 1.0, end: 2.0, at: None }, Segment { start: 4.0, end: 5.0, at: None }], "gap.mp4");
         let info = probe(&out).unwrap();
         assert!(info.has_audio);
         assert!((info.audio_end.unwrap() - 2.0).abs() < 0.15, "audio ends at {:?}", info.audio_end);
@@ -818,7 +1130,7 @@ mod tests {
         assert!(status.success());
         for format in ["mp4", "webm"] {
             let output = dir.join(format!("pcm6-out.{}", format)).to_string_lossy().to_string();
-            let job = ExportJob { input: pcm.clone(), output: output.clone(), segments: vec![Segment { start: 0.5, end: 1.0 }, Segment { start: 3.0, end: 3.5 }], format: format.into(), quality: "small".into(), remove_audio: false, ..Default::default() };
+            let job = ExportJob { input: pcm.clone(), output: output.clone(), segments: vec![Segment { start: 0.5, end: 1.0, at: None }, Segment { start: 3.0, end: 3.5, at: None }], format: format.into(), quality: "small".into(), remove_audio: false, ..Default::default() };
             run_export(&job, &state, |_| {}).unwrap_or_else(|e| panic!("{}: {}", format, e));
             assert!(probe(&output).unwrap().has_audio);
         }
@@ -833,7 +1145,7 @@ mod tests {
         assert!(status.success());
         assert!(probe(&late_video).unwrap().video_delay > 0.4);
         let output = dir.join("late-video-out.mp4").to_string_lossy().to_string();
-        let job = ExportJob { input: late_video.clone(), output: output.clone(), segments: vec![Segment { start: 0.0, end: 3.0 }], format: "mp4".into(), quality: "small".into(), remove_audio: false, ..Default::default() };
+        let job = ExportJob { input: late_video.clone(), output: output.clone(), segments: vec![Segment { start: 0.0, end: 3.0, at: None }], format: "mp4".into(), quality: "small".into(), remove_audio: false, ..Default::default() };
         run_export(&job, &state, |_| {}).unwrap();
         let right = mean_abs_diff(&gray(&output, 1.6), &gray(&late_video, 1.6));
         let shifted = mean_abs_diff(&gray(&output, 1.6), &gray(&late_video, 2.1));
@@ -843,7 +1155,7 @@ mod tests {
         // Cancelling before ffmpeg has started still cancels
         state.lock().unwrap().running = false;
         let output = dir.join("cancelled.mp4").to_string_lossy().to_string();
-        let job = ExportJob { input: input.clone(), output: output.clone(), segments: vec![Segment { start: 0.0, end: 6.0 }], format: "webm".into(), quality: "high".into(), remove_audio: false, ..Default::default() };
+        let job = ExportJob { input: input.clone(), output: output.clone(), segments: vec![Segment { start: 0.0, end: 6.0, at: None }], format: "webm".into(), quality: "high".into(), remove_audio: false, ..Default::default() };
         std::thread::scope(|scope| {
             let run = scope.spawn(|| run_export(&job, &state, |_| {}));
             while !state.lock().unwrap().running && !run.is_finished() {
@@ -858,31 +1170,196 @@ mod tests {
     }
 
     #[test]
-    fn captions_wrap_to_the_frame() {
-        assert_eq!(wrap_text("one two three four", 9), "one two\nthree\nfour");
-        assert_eq!(wrap_text("  keep\nmy   breaks ", 20), "keep\nmy breaks");
-        assert_eq!(wrap_text("abcdefghijkl x", 5), "abcde\nfghij\nkl x");
-        // A 1280×720 frame fits ~50 medium characters; a vertical frame fewer
-        assert_eq!(caption_max_chars(1280, 720, "medium"), 44);
-        assert!(caption_max_chars(1080, 1920, "medium") < 20);
-        assert_eq!(caption_max_chars(100, 1000, "large"), 8);
-    }
-
-    #[test]
-    fn caption_files_work_from_any_temp_folder() {
+    fn odd_rotated_streamed_and_still_files() {
         if !ffmpeg_available() {
             return;
         }
-        // ':' and '\' in the path must not break the filter
-        let base = std::env::temp_dir().join(format!("lc a:b\\c,d;e-{}", std::process::id()));
-        std::fs::create_dir_all(&base).unwrap();
-        let files = TitleFiles::write(&base, &["Hello".to_string()]).unwrap();
-        let filter = format!("drawtext=textfile={}:expansion=none", filter_path(&files.paths[0]).unwrap());
-        let out = Command::new("ffmpeg")
-            .args(["-loglevel", "error", "-f", "lavfi", "-i", "color=black:s=160x90:d=0.1", "-vf", &filter, "-frames:v", "1", "-f", "null", "-"])
+        let dir = std::env::temp_dir().join(format!("lc-video-odd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let make = |name: &str, args: &[&str]| {
+            let path = dir.join(name).to_string_lossy().to_string();
+            let status = Command::new("ffmpeg").args(["-y", "-loglevel", "error"]).args(args).arg(&path).status().unwrap();
+            assert!(status.success(), "{}", name);
+            path
+        };
+        let state = Mutex::new(ExportState::default());
+        let export_with_gap = |input: &str, name: &str| {
+            let output = dir.join(name).to_string_lossy().to_string();
+            let job = ExportJob {
+                input: input.into(), output: output.clone(), format: "mp4".into(), quality: "small".into(),
+                segments: vec![Segment { start: 0.0, end: 1.0, at: Some(0.5) }, Segment { start: 2.0, end: 3.0, at: Some(2.0) }],
+                ..Default::default()
+            };
+            run_export(&job, &state, |_| {}).unwrap_or_else(|e| panic!("{}: {}", name, e));
+            probe(&output).unwrap()
+        };
+        // An odd frame size, with gaps (black of the same, even, size)
+        let odd = make("odd.mp4", &["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=4", "-vf", "scale=321:241", "-pix_fmt", "yuv444p"]);
+        assert_eq!((probe(&odd).unwrap().width, probe(&odd).unwrap().height), (321, 241));
+        let out = export_with_gap(&odd, "odd-out.mp4");
+        assert_eq!((out.width, out.height), (320, 240));
+        // A phone video recorded sideways: shown (and exported) upright
+        let plain = make("plain.mp4", &["-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=4", "-pix_fmt", "yuv420p"]);
+        let rotated = make("rotated.mp4", &["-display_rotation", "90", "-i", &plain, "-c", "copy"]);
+        assert_eq!((probe(&rotated).unwrap().width, probe(&rotated).unwrap().height), (240, 320));
+        assert_eq!(probe_media(&rotated).unwrap().width, 240);
+        let out = export_with_gap(&rotated, "rotated-out.mp4");
+        assert_eq!((out.width, out.height), (240, 320));
+        // A WebM written as a stream has no length in its header
+        let streamed = dir.join("streamed.webm").to_string_lossy().to_string();
+        let ffmpeg = Command::new("ffmpeg")
+            .args(["-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=25:duration=2", "-c:v", "libvpx", "-f", "webm", "-"])
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        std::fs::write(&streamed, ffmpeg.stdout).unwrap();
+        let info = probe_media(&streamed).unwrap();
+        assert_eq!(info.kind, "video");
+        assert!((info.duration - 2.0).abs() < 0.2, "{}", info.duration);
+        // A still GIF is a picture
+        let gif = make("still.gif", &["-f", "lavfi", "-i", "color=red:s=64x32", "-frames:v", "1"]);
+        let info = probe_media(&gif).unwrap();
+        assert_eq!((info.kind.as_str(), info.width, info.height), ("image", 64, 32));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exports_reordered_clips_and_gaps() {
+        if !ffmpeg_available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("lc-video-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = make_test_video(&dir, true);
+        let state = Mutex::new(ExportState::default());
+        for format in ["mp4", "webm"] {
+            let output = dir.join(format!("order.{}", format)).to_string_lossy().to_string();
+            // 4–6 s first, then a 1 s gap, then 0–2 s: 5 s in all
+            let job = ExportJob {
+                input: input.clone(),
+                output: output.clone(),
+                segments: vec![Segment { start: 0.0, end: 2.0, at: Some(3.0) }, Segment { start: 4.0, end: 6.0, at: Some(0.0) }],
+                format: format.into(),
+                quality: "small".into(),
+                ..Default::default()
+            };
+            run_export(&job, &state, |_| {}).unwrap_or_else(|e| panic!("{}: {}", format, e));
+            let info = probe(&output).unwrap();
+            assert!((info.duration - 5.0).abs() < 0.2, "{} duration {}", format, info.duration);
+            assert!(info.has_audio);
+            // Output 0.5 s shows source 4.5 s (the clip moved to the front)
+            let moved = mean_abs_diff(&gray(&output, 0.5), &gray(&input, 4.5));
+            let unmoved = mean_abs_diff(&gray(&output, 0.5), &gray(&input, 0.5));
+            assert!(moved < unmoved / 3.0, "{}: reordered clip not first ({} vs {})", format, moved, unmoved);
+            // The gap (2–3 s) is black
+            assert!(gray(&output, 2.5).iter().all(|&p| p < 20), "{}: gap is not black", format);
+            // Output 3.5 s shows source 0.5 s
+            assert!(mean_abs_diff(&gray(&output, 3.5), &gray(&input, 0.5)) < 6.0, "{}: second clip wrong", format);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (start, end) of the silent stretches in a file's audio
+    fn silences(path: &str) -> Vec<(f64, f64)> {
+        let out = Command::new("ffmpeg").args(["-i", path, "-af", "silencedetect=n=-40dB:d=0.2", "-f", "null", "-"]).output().unwrap();
+        let log = String::from_utf8_lossy(&out.stderr);
+        let num = |s: &str| s.split_whitespace().next().and_then(|v| v.trim_end_matches(|c: char| !c.is_ascii_digit()).parse::<f64>().ok());
+        let starts: Vec<f64> = log.split("silence_start: ").skip(1).filter_map(num).collect();
+        let ends: Vec<f64> = log.split("silence_end: ").skip(1).filter_map(num).collect();
+        starts.iter().enumerate().map(|(i, s)| (*s, ends.get(i).copied().unwrap_or(f64::INFINITY))).collect()
+    }
+
+    #[test]
+    fn mixes_music_with_volume_and_fades() {
+        if !ffmpeg_available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("lc-video-music-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = make_test_video(&dir, false); // 6 s, no sound of its own
+        let music = dir.join("music.wav").to_string_lossy().to_string();
+        assert!(Command::new("ffmpeg").args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=660:duration=10", &music]).status().unwrap().success());
+        let info = probe_media(&music).unwrap();
+        let peaks = audio_peaks(&music, 100).unwrap();
+        assert_eq!(peaks.len(), 100);
+        assert!(peaks.iter().all(|p| *p > 0.5), "a steady tone is loud throughout");
+        assert_eq!((info.kind.as_str(), info.has_audio), ("audio", true));
+        assert_eq!(probe_media(&input).unwrap().kind, "video");
+
+        let state = Mutex::new(ExportState::default());
+        let output = dir.join("music.mp4").to_string_lossy().to_string();
+        let job = ExportJob {
+            input: input.clone(),
+            output: output.clone(),
+            segments: vec![Segment { start: 0.0, end: 6.0, at: Some(0.0) }],
+            format: "mp4".into(),
+            quality: "small".into(),
+            // 3 s of music from 4 s into the file, starting at 2 s on the timeline
+            audio_clips: vec![AudioClip { path: music.clone(), start: 4.0, end: 7.0, at: 2.0, volume: 0.8, fade_in: 0.5, fade_out: 0.5 }],
+            video_volume: Some(1.0),
+            ..Default::default()
+        };
+        run_export(&job, &state, |_| {}).unwrap();
+        let out = probe(&output).unwrap();
+        assert!(out.has_audio, "the music gives a video without sound a sound track");
+        assert!((out.duration - 6.0).abs() < 0.2);
+        // Silent before 2 s and after 5 s; sound in between (fades soften the edges)
+        let quiet = silences(&output);
+        assert!(quiet.iter().any(|(s, e)| *s < 0.1 && (1.9..2.6).contains(e)), "silences {:?}", quiet);
+        assert!(quiet.iter().any(|(s, _)| (4.4..5.2).contains(s)), "silences {:?}", quiet);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A w×h PNG of one colour, as a data: URL like the editor sends.
+    fn png_data_url(dir: &Path, w: u32, h: u32) -> String {
+        use base64::Engine;
+        let path = dir.join(format!("caption-{}x{}.png", w, h));
+        let status = Command::new("ffmpeg")
+            .args(["-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("color=white:s={}x{}", w, h), "-frames:v", "1"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(std::fs::read(&path).unwrap()))
+    }
+
+    #[test]
+    fn caption_animations_become_filters() {
+        let title = |a: &str, b: &str| Title { image: String::new(), start: 1.0, end: 3.0, x: 100.0, y: 50.0, anim_in: a.into(), anim_out: b.into(), anim_duration: 0.5 };
+        let (chain, overlay) = caption_filters(&title("none", "none"));
+        assert_eq!(chain, "setpts=PTS-STARTPTS+1.000/TB,format=rgba");
+        assert_eq!(overlay, "overlay=x='100.0-overlay_w/2':y='50.0-overlay_h/2':eval=frame:eof_action=pass");
+        let (chain, _) = caption_filters(&title("fade", "fade"));
+        assert!(chain.ends_with(",fade=t=in:st=1.000:d=0.500:alpha=1,fade=t=out:st=2.500:d=0.500:alpha=1"), "{}", chain);
+        let (chain, overlay) = caption_filters(&title("slide-up", "slide-left"));
+        assert!(overlay.contains("y='50.0-overlay_h/2+0.08*main_h*pow(1-clip((t-1.000)/0.500,0,1),3)'"), "{}", overlay);
+        assert!(overlay.contains("+0.1*main_w*pow(1-clip((3.000-t)/0.500,0,1),3)"), "{}", overlay);
+        assert!(chain.contains("fade=t=in") && chain.contains("fade=t=out"));
+        let (chain, _) = caption_filters(&title("pop", "reveal"));
+        assert!(chain.contains(",scale=w='max(1,iw*(1-0.5*pow(1-clip((t-1.000)/0.500,0,1),3)))'"), "{}", chain);
+        assert!(chain.contains("lte(X,W*min(1,clip((3.000-T)/0.500,0,1)))"), "{}", chain);
+        assert!(!chain.contains("fade=t=out"), "reveal doesn't fade");
+        // Unknown animations and zero durations are ignored
+        let (chain, _) = caption_filters(&Title { anim_duration: 0.0, ..title("pop", "fade") });
+        assert_eq!(chain, "setpts=PTS-STARTPTS+1.000/TB,format=rgba");
+        let (chain, _) = caption_filters(&title("spin';x", "none"));
+        assert_eq!(chain, "setpts=PTS-STARTPTS+1.000/TB,format=rgba");
+        // A short caption gets shorter animations (half its length at most)
+        let (chain, _) = caption_filters(&Title { end: 1.4, ..title("fade", "none") });
+        assert!(chain.contains("d=0.200"), "{}", chain);
+    }
+
+    #[test]
+    fn caption_pictures_are_checked_and_cleaned_up() {
+        let bad = Title { image: "data:image/png;base64,@@@".into(), ..Default::default() };
+        assert!(caption_png(&bad).unwrap_err().contains("damaged"));
+        let not_png = Title { image: "aGVsbG8=".into(), ..Default::default() };
+        assert!(caption_png(&not_png).unwrap_err().contains("not a PNG"));
+        let base = std::env::temp_dir().join(format!("lc a:b\\c,d;e-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let files = TitleFiles::write(&base, &[b"\x89PNG".to_vec()]).unwrap();
         // The directory is private and removed with the files
         use std::os::unix::fs::PermissionsExt;
         let dir = files.dir.clone().unwrap();
@@ -890,21 +1367,6 @@ mod tests {
         drop(files);
         assert!(!dir.exists());
         std::fs::remove_dir_all(&base).ok();
-    }
-
-    #[test]
-    fn titles_follow_the_cuts() {
-        let segs = [Segment { start: 0.0, end: 2.0 }, Segment { start: 5.0, end: 8.0 }];
-        // Spans the cut: one continuous output range
-        assert_eq!(output_ranges(&segs, 1.0, 6.0), vec![(1.0, 3.0)]);
-        // Inside the second part: shifted by the 3 s that were removed
-        assert_eq!(output_ranges(&segs, 6.0, 7.0), vec![(3.0, 4.0)]);
-        // Entirely in the removed part: not shown at all
-        assert!(output_ranges(&segs, 2.5, 4.5).is_empty());
-        // Two separate pieces stay separate
-        let segs = [Segment { start: 0.0, end: 1.0 }, Segment { start: 2.0, end: 3.0 }, Segment { start: 4.0, end: 5.0 }];
-        assert_eq!(output_ranges(&segs, 0.5, 2.5), vec![(0.5, 1.5)]);
-        assert_eq!(output_ranges(&segs, 0.5, 4.5).len(), 1);
     }
 
     #[test]
@@ -922,7 +1384,7 @@ mod tests {
             let job = ExportJob {
                 input: input.clone(),
                 output: output.clone(),
-                segments: vec![Segment { start: 0.0, end: 2.0 }, Segment { start: 4.0, end: 6.0 }],
+                segments: vec![Segment { start: 0.0, end: 2.0, at: None }, Segment { start: 4.0, end: 6.0, at: None }],
                 format: format.into(),
                 quality: "small".into(),
                 titles,
@@ -932,19 +1394,54 @@ mod tests {
             run_export(&job, &state, |_| {}).unwrap_or_else(|e| panic!("{}: {}", name, e));
             output
         };
-        // Characters that would break a filter if passed inline
-        let tricky = "It's 100% done: a\\b; [x], 'quoted'";
-        let title = |position: &str| Title { text: tricky.into(), start: 0.5, end: 1.5, position: position.into(), size: "large".into() };
+        // A white box, centred on the frame, from 0.5 s to 1.5 s, popping in
+        let image = png_data_url(&dir, 120, 60);
+        let title = |anim: &str| Title { image: image.clone(), start: 0.5, end: 1.5, x: 160.0, y: 120.0, anim_in: anim.into(), anim_out: "fade".into(), anim_duration: 0.4 };
         let plain = export("plain.mp4", "mp4", "original", vec![]);
-        let titled = export("titled.mp4", "mp4", "original", vec![title("top")]);
-        // The text is in the picture while it is shown, and gone after
-        assert!(mean_abs_diff(&gray(&titled, 1.0), &gray(&plain, 1.0)) > 2.0, "no text burned in");
-        assert!(mean_abs_diff(&gray(&titled, 3.0), &gray(&plain, 3.0)) < 1.0, "text shown too long");
-        // Every format accepts the overlay; the text files are cleaned up
-        export("titled.gif", "gif", "original", vec![title("center")]);
-        export("titled.webm", "webm", "original", vec![title("bottom")]);
+        let titled = export("titled.mp4", "mp4", "original", vec![title("pop")]);
+        // The caption is in the picture while it is shown, and gone after
+        let shown = mean_abs_diff(&gray(&titled, 1.0), &gray(&plain, 1.0));
+        assert!(shown > 2.0, "no caption burned in");
+        assert!(mean_abs_diff(&gray(&titled, 0.3), &gray(&plain, 0.3)) < 1.0, "caption shown too early");
+        assert!(mean_abs_diff(&gray(&titled, 3.0), &gray(&plain, 3.0)) < 1.0, "caption shown too long");
+        // Half-way through popping in, it is smaller and fainter
+        let popping = mean_abs_diff(&gray(&titled, 0.62), &gray(&plain, 0.62));
+        assert!(popping > 0.1 && popping < shown * 0.8, "not animated: {} vs {}", popping, shown);
+        // Every format and animation works; the pictures are cleaned up
+        export("titled.gif", "gif", "original", vec![title("reveal")]);
+        export("titled.webm", "webm", "original", vec![title("slide-left"), title("slide-up")]);
+        export("vertical-titled.mp4", "mp4", "vertical", vec![title("fade")]);
         let leftovers = || std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("linux-capture-titles-")).count();
-        assert_eq!(leftovers(), 0, "caption text files left behind");
+        assert_eq!(leftovers(), 0, "caption pictures left behind");
+
+        // Videos and pictures over the recording: a white picture in the
+        // top-left quarter from 0.5 s to 1.5 s, under a copy of the video
+        // itself (shown 2.5–3.5 s) in the bottom-right quarter
+        png_data_url(&dir, 120, 60);
+        let picture = dir.join("caption-120x60.png").to_string_lossy().to_string();
+        let overlays = vec![
+            Overlay { path: picture, kind: "image".into(), start: 0.0, end: 1.0, at: 0.5, x: 80.0, y: 60.0, width: 160, height: 120 },
+            Overlay { path: input.clone(), kind: "video".into(), start: 4.0, end: 5.0, at: 2.5, x: 240.0, y: 180.0, width: 160, height: 120 },
+        ];
+        let output = dir.join("overlays.mp4").to_string_lossy().to_string();
+        let job = ExportJob {
+            input: input.clone(), output: output.clone(), format: "mp4".into(), quality: "small".into(), overlays,
+            segments: vec![Segment { start: 0.0, end: 2.0, at: None }, Segment { start: 4.0, end: 6.0, at: None }],
+            ..Default::default()
+        };
+        run_export(&job, &state, |_| {}).unwrap();
+        // gray() frames are 32×24: the top-left quarter is columns 0–15 of rows 0–11
+        let quarter = |frame: &[u8], right: bool, bottom: bool| -> Vec<u8> {
+            (0..12).flat_map(|r| { let row = r + if bottom { 12 } else { 0 }; let col = if right { 16 } else { 0 }; frame[row * 32 + col..row * 32 + col + 16].to_vec() }).collect()
+        };
+        let white = gray(&output, 1.0);
+        assert!(quarter(&white, false, false).iter().all(|&v| v > 230), "picture not shown: {:?}", quarter(&white, false, false));
+        assert!(mean_abs_diff(&quarter(&white, true, true), &quarter(&gray(&plain, 1.0), true, true)) < 2.0, "the rest is the recording");
+        assert!(mean_abs_diff(&gray(&output, 0.3), &gray(&plain, 0.3)) < 1.0, "picture shown too early");
+        assert!(mean_abs_diff(&gray(&output, 1.8), &gray(&plain, 1.8)) < 1.0, "picture shown too long");
+        let pip = mean_abs_diff(&quarter(&gray(&output, 3.0), true, true), &quarter(&gray(&plain, 3.0), true, true));
+        assert!(pip > 5.0, "video overlay not shown ({})", pip);
+        assert!(mean_abs_diff(&gray(&output, 3.8), &gray(&plain, 3.8)) < 1.0, "video overlay shown too long");
 
         // Size presets keep the aspect ratio and never upscale; vertical pads to 9:16
         let small = export("small.mp4", "mp4", "1080", vec![]);
@@ -952,7 +1449,7 @@ mod tests {
         assert_eq!((info.width, info.height), (320, 240), "upscaled");
         let vertical = probe(&export("vertical.mp4", "mp4", "vertical", vec![])).unwrap();
         assert_eq!((vertical.width, vertical.height), (1080, 1920));
-        let bad = ExportJob { input: input.clone(), output: dir.join("x.mp4").to_string_lossy().to_string(), segments: vec![Segment { start: 0.0, end: 1.0 }], format: "mp4".into(), quality: "small".into(), size: "huge".into(), ..Default::default() };
+        let bad = ExportJob { input: input.clone(), output: dir.join("x.mp4").to_string_lossy().to_string(), segments: vec![Segment { start: 0.0, end: 1.0, at: None }], format: "mp4".into(), quality: "small".into(), size: "huge".into(), ..Default::default() };
         assert!(run_export(&bad, &state, |_| {}).unwrap_err().contains("Unsupported output size"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -976,7 +1473,7 @@ mod tests {
                 input: input.clone(),
                 output: output.clone(),
                 // keep 0–1.5 s and 3–4 s → 2.5 s
-                segments: vec![Segment { start: 0.0, end: 1.5 }, Segment { start: 3.0, end: 4.0 }],
+                segments: vec![Segment { start: 0.0, end: 1.5, at: None }, Segment { start: 3.0, end: 4.0, at: None }],
                 format: format.into(),
                 quality: "medium".into(),
                 remove_audio,
@@ -1001,7 +1498,7 @@ mod tests {
         let job = ExportJob {
             input: input.clone(),
             output: input.clone(),
-            segments: vec![Segment { start: 1.0, end: 3.0 }],
+            segments: vec![Segment { start: 1.0, end: 3.0, at: None }],
             format: "mp4".into(),
             quality: "small".into(),
             remove_audio: false,

@@ -41,7 +41,7 @@ export function Audio() {
   const codecNote = effectiveCodecNote(settings.video.format, audio.outputFormat)
   const noAudio = audio.muteSystemAudio && audio.micSource === 'none'
 
-  const selectClass = 'bg-slate-200 dark:bg-slate-800 border-none rounded-lg p-2 text-sm focus:ring-2 focus:ring-primary appearance-none cursor-pointer max-w-xs'
+  const selectClass = 'bg-slate-200 dark:bg-slate-800 border-none rounded-lg p-2 text-sm focus:ring-2 focus:ring-accent appearance-none cursor-pointer max-w-xs'
   const unknown = (value, list) => value !== 'default' && value !== 'none' && !list.find((s) => s.id === value)
 
   return (
@@ -59,7 +59,7 @@ export function Audio() {
             <button
               onClick={refresh}
               disabled={isLoading}
-              className="flex items-center gap-1 px-3 py-1.5 rounded-lg text-sm text-slate-500 hover:text-primary hover:bg-slate-200 dark:hover:bg-slate-800 transition-colors"
+              className="flex items-center gap-1 px-3 py-1.5 rounded-lg text-sm text-slate-500 hover:text-accent hover:bg-slate-200 dark:hover:bg-slate-800 transition-colors"
             >
               <MaterialSymbol icon="refresh" className={`text-lg ${isLoading ? 'animate-spin' : ''}`} />
               Refresh
@@ -76,7 +76,7 @@ export function Audio() {
           <div className="flex items-center justify-between gap-4 p-4 rounded-xl bg-slate-200/50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-800">
             <div className="flex items-center gap-4">
               <div className="size-10 rounded-lg bg-primary/10 flex items-center justify-center">
-                <MaterialSymbol icon="volume_up" className="text-primary" />
+                <MaterialSymbol icon="volume_up" className="text-accent" />
               </div>
               <div>
                 <h4 className="font-semibold">Record System Audio</h4>
@@ -160,7 +160,7 @@ export function Audio() {
               value={audio.micGain}
               disabled={audio.micSource === 'none'}
               onChange={(e) => updateAudio('micGain', Number(e.target.value))}
-              className="w-full h-2 bg-slate-300 dark:bg-slate-700 rounded-lg appearance-none cursor-pointer accent-primary"
+              className="w-full h-2 bg-slate-300 dark:bg-slate-700 rounded-lg appearance-none cursor-pointer accent-accent"
             />
             <div className="flex justify-between text-xs text-slate-500">
               <span>0%</span>
@@ -184,7 +184,7 @@ export function Audio() {
                 onClick={() => updateAudio('outputFormat', tab.id)}
                 className={`flex-1 px-4 py-2 rounded-md text-sm font-medium transition-all ${
                   audio.outputFormat === tab.id
-                    ? 'bg-white dark:bg-slate-700 text-primary shadow-sm'
+                    ? 'bg-white dark:bg-slate-700 text-accent shadow-sm'
                     : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
                 }`}
               >
@@ -193,9 +193,9 @@ export function Audio() {
             ))}
           </div>
 
-          <div className="p-4 rounded-xl bg-primary/5 border border-primary/20">
+          <div className="p-4 rounded-xl bg-primary/5 border border-accent/20">
             <div className="flex items-start gap-3">
-              <MaterialSymbol icon="info" className="text-primary text-xl" />
+              <MaterialSymbol icon="info" className="text-accent text-xl" />
               <div>
                 <h4 className="font-semibold text-sm">{audio.outputFormat.toUpperCase()} Format</h4>
                 <p className="text-sm text-slate-600 dark:text-slate-400 mt-1">
@@ -214,7 +214,7 @@ export function Audio() {
               <select
                 value={audio.bitrate}
                 onChange={(e) => updateAudio('bitrate', Number(e.target.value))}
-                className="w-full bg-slate-200 dark:bg-slate-800 border-none rounded-lg p-3 text-sm focus:ring-2 focus:ring-primary appearance-none cursor-pointer"
+                className="w-full bg-slate-200 dark:bg-slate-800 border-none rounded-lg p-3 text-sm focus:ring-2 focus:ring-accent appearance-none cursor-pointer"
               >
                 {bitrates.map((b) => (
                   <option key={b.value} value={b.value}>{b.label}</option>

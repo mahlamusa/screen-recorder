@@ -58,7 +58,7 @@ export function General() {
               <select
                 value={settings.video.resolution}
                 onChange={(e) => updateVideo('resolution', e.target.value)}
-                className="w-full bg-slate-200 dark:bg-slate-800 border-none rounded-lg p-3 pr-10 text-sm focus:ring-2 focus:ring-primary appearance-none cursor-pointer"
+                className="w-full bg-slate-200 dark:bg-slate-800 border-none rounded-lg p-3 pr-10 text-sm focus:ring-2 focus:ring-accent appearance-none cursor-pointer"
               >
                 {resolutions.map((opt) => (
                   <option key={opt.value} value={opt.value}>{opt.label}</option>
@@ -71,7 +71,7 @@ export function General() {
               <select
                 value={settings.video.fps}
                 onChange={(e) => updateVideo('fps', Number(e.target.value))}
-                className="w-full bg-slate-200 dark:bg-slate-800 border-none rounded-lg p-3 pr-10 text-sm focus:ring-2 focus:ring-primary appearance-none cursor-pointer"
+                className="w-full bg-slate-200 dark:bg-slate-800 border-none rounded-lg p-3 pr-10 text-sm focus:ring-2 focus:ring-accent appearance-none cursor-pointer"
               >
                 {frameRates.map((opt) => (
                   <option key={opt.value} value={opt.value}>{opt.label}</option>
@@ -92,7 +92,7 @@ export function General() {
               <select
                 value={settings.recording.countdownTimer}
                 onChange={(e) => updateRecording('countdownTimer', e.target.value)}
-                className="w-full bg-slate-200 dark:bg-slate-800 border-none rounded-lg p-3 pr-10 text-sm focus:ring-2 focus:ring-primary appearance-none cursor-pointer"
+                className="w-full bg-slate-200 dark:bg-slate-800 border-none rounded-lg p-3 pr-10 text-sm focus:ring-2 focus:ring-accent appearance-none cursor-pointer"
               >
                 {countdownOptions.map((opt) => (
                   <option key={opt.value} value={opt.value}>{opt.label}</option>
@@ -105,7 +105,7 @@ export function General() {
               <select
                 value={settings.recording.showCursor}
                 onChange={(e) => updateRecording('showCursor', e.target.value)}
-                className="w-full bg-slate-200 dark:bg-slate-800 border-none rounded-lg p-3 pr-10 text-sm focus:ring-2 focus:ring-primary appearance-none cursor-pointer"
+                className="w-full bg-slate-200 dark:bg-slate-800 border-none rounded-lg p-3 pr-10 text-sm focus:ring-2 focus:ring-accent appearance-none cursor-pointer"
               >
                 {cursorOptions.map((opt) => (
                   <option key={opt.value} value={opt.value}>{opt.label}</option>
@@ -131,7 +131,7 @@ export function General() {
               >
                 <div className="flex items-center gap-4">
                   <div className="size-10 rounded-lg bg-primary/10 flex items-center justify-center">
-                    <MaterialSymbol icon={shortcut.icon} className="text-primary" />
+                    <MaterialSymbol icon={shortcut.icon} className="text-accent" />
                   </div>
                   <span className="font-medium">{shortcut.label}</span>
                 </div>

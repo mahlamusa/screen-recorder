@@ -521,7 +521,7 @@ function ScreenshotEditorWindow() {
   // ── Render ────────────────────────────────────────────────────────────────
 
   return (
-    <div className="h-screen flex flex-col bg-background-dark font-display text-slate-100 overflow-hidden select-none">
+    <div className="dark [color-scheme:dark] h-screen flex flex-col bg-background-dark font-display text-slate-100 overflow-hidden select-none">
 
       {/* ── Title bar ──────────────────────────────────────────────────────── */}
       <div
@@ -529,7 +529,7 @@ function ScreenshotEditorWindow() {
         className="flex items-center justify-between px-4 h-10 bg-black/40 border-b border-white/10 flex-shrink-0"
       >
         <div className="flex items-center gap-2" data-tauri-drag-region>
-          <MaterialSymbol icon="edit_square" className="text-primary text-lg" />
+          <MaterialSymbol icon="edit_square" className="text-accent text-lg" />
           <span className="text-sm font-semibold text-slate-200" data-tauri-drag-region>Screenshot Editor</span>
           {imagePath && (
             <span className="text-xs text-slate-500 truncate max-w-md" title={imagePath} data-tauri-drag-region>
@@ -653,7 +653,7 @@ function ScreenshotEditorWindow() {
                 autoFocus
                 type="text"
                 placeholder="Type text…"
-                className="absolute bg-black/80 border border-primary/60 rounded px-2 py-1 outline-none min-w-[120px]"
+                className="absolute bg-black/80 border border-accent/60 rounded px-2 py-1 outline-none min-w-[120px]"
                 style={{
                   left: textInputState.x * display.scale,
                   top: textInputState.y * display.scale - textFontSize(strokeWidth),
