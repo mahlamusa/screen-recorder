@@ -6,13 +6,15 @@ authors = ["you"]
 edition = "2021"
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "2.6", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon"] }
-tauri-plugin-shell = "2"
-tauri-plugin-dialog = "2"
-tauri-plugin-global-shortcut = "2.3.1"
+# Keep each Tauri crate on the same minor release as its npm package in
+# package.json (the Tauri CLI refuses to run when they differ)
+tauri = { version = "~2.12", features = ["tray-icon"] }
+tauri-plugin-shell = "~2.4"
+tauri-plugin-dialog = "~2.8"
+tauri-plugin-global-shortcut = "~2.3.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 libc = "0.2"
