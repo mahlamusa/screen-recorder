@@ -505,7 +505,7 @@ function VideoEditorWindow() {
       {/* Title bar */}
       <div data-tauri-drag-region className="flex items-center justify-between h-10 px-4 bg-black/40 border-b border-white/10 flex-shrink-0">
         <div className="flex items-center gap-2 min-w-0" data-tauri-drag-region>
-          <MaterialSymbol icon="movie_edit" className="text-primary text-lg" />
+          <MaterialSymbol icon="movie_edit" className="text-accent text-lg" />
           <span className="text-sm font-semibold" data-tauri-drag-region>Video Editor</span>
           {info && (
             <span className="text-xs text-slate-500 truncate" title={info.path} data-tauri-drag-region>
@@ -606,7 +606,7 @@ function VideoEditorWindow() {
                   value={speed}
                   onChange={(e) => setSpeed(Number(e.target.value))}
                   disabled={!!playbackError}
-                  className="h-8 appearance-none rounded-lg bg-transparent hover:bg-white/10 pl-2.5 pr-6 text-xs text-slate-300 outline-none focus:ring-2 focus:ring-primary/50 disabled:opacity-40"
+                  className="h-8 appearance-none rounded-lg bg-transparent hover:bg-white/10 pl-2.5 pr-6 text-xs text-slate-300 outline-none focus:ring-2 focus:ring-accent/50 disabled:opacity-40"
                 >
                   {SPEEDS.map((v) => <option key={v} value={v}>{v}×</option>)}
                 </select>
@@ -722,7 +722,7 @@ function VideoEditorWindow() {
                   <select
                     value={exportOpts.quality}
                     onChange={(e) => setExportOpts((o) => ({ ...o, quality: e.target.value }))}
-                    className="w-full h-9 appearance-none rounded-lg bg-slate-800 border border-slate-700 pl-3 pr-8 text-sm text-slate-100 outline-none focus:ring-2 focus:ring-primary/50"
+                    className="w-full h-9 appearance-none rounded-lg bg-slate-800 border border-slate-700 pl-3 pr-8 text-sm text-slate-100 outline-none focus:ring-2 focus:ring-accent/50"
                   >
                     {QUALITIES.map((q) => <option key={q.id} value={q.id}>{q.label}</option>)}
                   </select>
@@ -736,7 +736,7 @@ function VideoEditorWindow() {
                   <select
                     value={exportOpts.size}
                     onChange={(e) => setExportOpts((o) => ({ ...o, size: e.target.value }))}
-                    className="w-full h-9 appearance-none rounded-lg bg-slate-800 border border-slate-700 pl-3 pr-8 text-sm text-slate-100 outline-none focus:ring-2 focus:ring-primary/50"
+                    className="w-full h-9 appearance-none rounded-lg bg-slate-800 border border-slate-700 pl-3 pr-8 text-sm text-slate-100 outline-none focus:ring-2 focus:ring-accent/50"
                   >
                     {SIZES.map((z) => <option key={z.id} value={z.id}>{z.label}</option>)}
                   </select>
@@ -871,7 +871,7 @@ function Banner({ tone, icon, message, detail, hint, onDismiss, children }) {
     success: 'border-green-500/40 text-green-400',
     error: 'border-red-500/50 text-red-400',
     warning: 'border-yellow-500/50 text-yellow-400',
-    info: 'border-primary/50 text-blue-300',
+    info: 'border-accent/50 text-blue-300',
   }
   return (
     <div className={`flex items-start gap-2 p-3 rounded-lg bg-slate-900/90 border ${tones[tone]}`} role={tone === 'error' ? 'alert' : 'status'}>

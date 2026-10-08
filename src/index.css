@@ -12,6 +12,19 @@
   --color-surface-dark: #16162a;
 }
 
+/* Brand blue for text, icons, outlines and focus rings. #110df2 is
+   unreadable on the dark background (2:1), so dark surfaces use a lighter
+   tint (6.6:1). Fills (bg-primary with white text) keep the brand blue. */
+@theme inline {
+  --color-accent: var(--app-accent);
+}
+:root {
+  --app-accent: #110df2;
+}
+.dark {
+  --app-accent: #8f8dff;
+}
+
 .glass-panel {
   background: rgba(255, 255, 255, 0.03);
   backdrop-filter: blur(12px);

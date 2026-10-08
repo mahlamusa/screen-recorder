@@ -127,7 +127,7 @@ export function CaptureArea() {
           <label
             key={mode.id}
             className={`relative flex flex-col items-center justify-center gap-2 p-3 glass-panel rounded-lg cursor-pointer group hover:bg-primary/10 transition-all border-slate-800 ${
-              captureMode === mode.id ? 'border-primary' : ''
+              captureMode === mode.id ? 'border-accent' : ''
             }`}
           >
             <input
@@ -140,12 +140,12 @@ export function CaptureArea() {
             <MaterialSymbol
               icon={mode.icon}
               className={`text-2xl ${
-                captureMode === mode.id ? 'text-primary' : 'text-slate-400 group-hover:text-primary'
+                captureMode === mode.id ? 'text-accent' : 'text-slate-400 group-hover:text-accent'
               } transition-colors`}
             />
             <span className="text-xs font-medium">{mode.label}</span>
             {captureMode === mode.id && (
-              <div className="absolute inset-0 border-2 border-primary rounded-lg pointer-events-none"></div>
+              <div className="absolute inset-0 border-2 border-accent rounded-lg pointer-events-none"></div>
             )}
           </label>
         ))}
@@ -166,7 +166,7 @@ export function CaptureArea() {
               <button
                 type="button"
                 onClick={openPicker}
-                className="flex items-center gap-1.5 px-3 h-8 rounded-lg text-xs font-semibold text-primary hover:bg-primary/10 dark:text-blue-300"
+                className="flex items-center gap-1.5 px-3 h-8 rounded-lg text-xs font-semibold text-accent hover:bg-primary/10 dark:text-blue-300"
               >
                 <MaterialSymbol icon="swap_horiz" className="text-base" />
                 Change
@@ -176,7 +176,7 @@ export function CaptureArea() {
             <button
               type="button"
               onClick={openPicker}
-              className="w-full flex items-center justify-center gap-2 h-14 rounded-lg border-2 border-dashed border-slate-300 dark:border-slate-700 text-sm font-medium text-slate-600 dark:text-slate-300 hover:border-primary hover:text-primary transition-colors"
+              className="w-full flex items-center justify-center gap-2 h-14 rounded-lg border-2 border-dashed border-slate-300 dark:border-slate-700 text-sm font-medium text-slate-600 dark:text-slate-300 hover:border-accent hover:text-accent transition-colors"
             >
               <MaterialSymbol icon="select_window" className="text-xl" />
               Choose a window to capture

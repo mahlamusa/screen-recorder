@@ -163,7 +163,7 @@ export function WebcamOverlay() {
                   onClick={() => setWebcamShape(shape.id)}
                   className={`flex-1 size-9 rounded-md border flex items-center justify-center transition-colors ${
                     webcamShape === shape.id
-                      ? 'bg-primary border-primary/50 shadow-lg shadow-primary/20'
+                      ? 'bg-primary border-accent/50 shadow-lg shadow-primary/20'
                       : 'bg-slate-200 border-slate-300 dark:bg-slate-800 dark:border-slate-700 hover:bg-primary/20'
                   }`}
                 >
@@ -188,7 +188,7 @@ export function WebcamOverlay() {
               max="50"
               value={webcamSize}
               onChange={(e) => setWebcamSize(Number(e.target.value))}
-              className="w-full h-1.5 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-primary"
+              className="w-full h-1.5 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-accent"
             />
           </div>
 
@@ -204,7 +204,7 @@ export function WebcamOverlay() {
               max="100"
               value={webcamBorderOpacity}
               onChange={(e) => setWebcamBorderOpacity(Number(e.target.value))}
-              className="w-full h-1.5 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-primary"
+              className="w-full h-1.5 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-accent"
             />
           </div>
         </div>
@@ -221,7 +221,7 @@ export function WebcamOverlay() {
                   onClick={() => setWebcamPosition(pos.id)}
                   className={`size-9 rounded-md border flex items-center justify-center transition-colors ${
                     webcamPosition === pos.id
-                      ? 'bg-primary border-primary/50 shadow-lg shadow-primary/20'
+                      ? 'bg-primary border-accent/50 shadow-lg shadow-primary/20'
                       : 'bg-slate-200 border-slate-300 dark:bg-slate-800 dark:border-slate-700 hover:bg-primary/20'
                   }`}
                 >
@@ -243,7 +243,7 @@ export function WebcamOverlay() {
                   key={bc.color}
                   onClick={() => setWebcamBorderColor(bc.color)}
                   className={`size-7 rounded-full border-2 ${
-                    webcamBorderColor === bc.color ? 'border-white ring-2 ring-primary/20' : 'border-slate-700 hover:border-slate-500'
+                    webcamBorderColor === bc.color ? 'border-white ring-2 ring-accent/20' : 'border-slate-700 hover:border-slate-500'
                   } shadow-sm transition-colors`}
                   style={{ backgroundColor: bc.color }}
                   title={bc.name}

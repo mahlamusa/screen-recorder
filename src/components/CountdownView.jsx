@@ -74,8 +74,8 @@ export function CountdownView({ number, isStarting, onCancel }) {
                   <span className="text-[240px] font-black text-white leading-none tracking-tighter drop-shadow-[0_0_40px_rgba(17,13,242,0.4)]">
                     {number}
                   </span>
-                  <div className="absolute -inset-8 border-4 border-primary/30 rounded-full" />
-                  <div className="absolute -inset-16 border-2 border-primary/10 rounded-full" />
+                  <div className="absolute -inset-8 border-4 border-accent/30 rounded-full" />
+                  <div className="absolute -inset-16 border-2 border-accent/10 rounded-full" />
                 </motion.div>
               </AnimatePresence>
             </div>

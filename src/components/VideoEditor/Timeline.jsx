@@ -175,7 +175,7 @@ export function Timeline({
         {/* Selection */}
         {selection && (
           <div
-            className="absolute inset-y-0 bg-primary/25 border-y-2 border-primary"
+            className="absolute inset-y-0 bg-primary/25 border-y-2 border-accent"
             style={{ left: pct(selection.start), width: `calc(${pct(selection.end)} - ${pct(selection.start)})` }}
           >
             <Handle side="left" onPointerDown={begin('start')} />

@@ -58,7 +58,7 @@ export function VideoQuality() {
               <select
                 value={settings.video.resolution}
                 onChange={(e) => updateVideo('resolution', e.target.value)}
-                className="w-full bg-slate-200 dark:bg-slate-800 border-none rounded-lg p-3 pr-10 text-sm focus:ring-2 focus:ring-primary appearance-none cursor-pointer"
+                className="w-full bg-slate-200 dark:bg-slate-800 border-none rounded-lg p-3 pr-10 text-sm focus:ring-2 focus:ring-accent appearance-none cursor-pointer"
               >
                 {resolutions.map((opt) => (
                   <option key={opt.value} value={opt.value}>{opt.label}</option>
@@ -71,7 +71,7 @@ export function VideoQuality() {
               <select
                 value={settings.video.fps}
                 onChange={(e) => updateVideo('fps', Number(e.target.value))}
-                className="w-full bg-slate-200 dark:bg-slate-800 border-none rounded-lg p-3 pr-10 text-sm focus:ring-2 focus:ring-primary appearance-none cursor-pointer"
+                className="w-full bg-slate-200 dark:bg-slate-800 border-none rounded-lg p-3 pr-10 text-sm focus:ring-2 focus:ring-accent appearance-none cursor-pointer"
               >
                 {frameRates.map((opt) => (
                   <option key={opt.value} value={opt.value}>{opt.label}</option>
@@ -92,7 +92,7 @@ export function VideoQuality() {
               <select
                 value={settings.video.bitrate}
                 onChange={(e) => updateVideo('bitrate', Number(e.target.value))}
-                className="w-full bg-slate-200 dark:bg-slate-800 border-none rounded-lg p-3 pr-10 text-sm focus:ring-2 focus:ring-primary appearance-none cursor-pointer"
+                className="w-full bg-slate-200 dark:bg-slate-800 border-none rounded-lg p-3 pr-10 text-sm focus:ring-2 focus:ring-accent appearance-none cursor-pointer"
               >
                 {bitrates.map((opt) => (
                   <option key={opt.value} value={opt.value}>{opt.label}</option>
@@ -105,7 +105,7 @@ export function VideoQuality() {
               <select
                 value={settings.video.format}
                 onChange={(e) => updateVideo('format', e.target.value)}
-                className="w-full bg-slate-200 dark:bg-slate-800 border-none rounded-lg p-3 pr-10 text-sm focus:ring-2 focus:ring-primary appearance-none cursor-pointer"
+                className="w-full bg-slate-200 dark:bg-slate-800 border-none rounded-lg p-3 pr-10 text-sm focus:ring-2 focus:ring-accent appearance-none cursor-pointer"
               >
                 {formats.map((opt) => (
                   <option key={opt.value} value={opt.value}>{opt.label}</option>
@@ -126,7 +126,7 @@ export function VideoQuality() {
               value={settings.video.encoder}
               onChange={(e) => updateVideo('encoder', e.target.value)}
               disabled={settings.video.format !== 'mp4'}
-              className="disabled:opacity-50 disabled:cursor-not-allowed w-full bg-slate-200 dark:bg-slate-800 border-none rounded-lg p-3 pr-10 text-sm focus:ring-2 focus:ring-primary appearance-none cursor-pointer"
+              className="disabled:opacity-50 disabled:cursor-not-allowed w-full bg-slate-200 dark:bg-slate-800 border-none rounded-lg p-3 pr-10 text-sm focus:ring-2 focus:ring-accent appearance-none cursor-pointer"
             >
               {encoders.map((opt) => (
                 <option key={opt.value} value={opt.value}>{opt.label}</option>
@@ -141,10 +141,10 @@ export function VideoQuality() {
         </section>
 
         {/* Smart Optimization */}
-        <div className="flex items-start justify-between gap-4 p-4 rounded-xl bg-primary/5 border border-primary/20">
+        <div className="flex items-start justify-between gap-4 p-4 rounded-xl bg-primary/5 border border-accent/20">
           <div className="flex items-start gap-4">
             <div className="size-10 rounded-lg bg-primary/10 flex items-center justify-center flex-shrink-0">
-              <MaterialSymbol icon="auto_awesome" className="text-primary" />
+              <MaterialSymbol icon="auto_awesome" className="text-accent" />
             </div>
             <div>
               <h4 className="font-semibold text-sm">Smart Optimization</h4>

@@ -26,8 +26,8 @@ export function ScreenLayout({ screens, selectedId, onSelect, height = 112 }) {
               title={`${s.name} — ${s.width}×${s.height} at (${s.x}, ${s.y})`}
               className={`absolute flex flex-col items-center justify-center gap-0.5 rounded-md border-2 transition-colors overflow-hidden ${
                 selected
-                  ? 'border-primary bg-primary/15 text-slate-900 dark:text-white'
-                  : 'border-slate-300 bg-slate-100 text-slate-600 hover:border-primary/60 dark:border-slate-600 dark:bg-slate-800/60 dark:text-slate-300'
+                  ? 'border-accent bg-primary/15 text-slate-900 dark:text-white'
+                  : 'border-slate-300 bg-slate-100 text-slate-600 hover:border-accent/60 dark:border-slate-600 dark:bg-slate-800/60 dark:text-slate-300'
               }`}
               style={{
                 left: `${((s.x - minX) / w) * 100}%`,

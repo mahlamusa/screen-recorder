@@ -80,7 +80,7 @@ function TitleCard({ title, selection, autoFocus, onChange, onRemove, onSeek }) 
         onChange={(e) => onChange({ text: e.target.value })}
         placeholder="Type the caption"
         aria-label="Caption text"
-        className="w-full resize-none rounded-md bg-slate-900 border border-slate-700 px-2 py-1 text-xs text-slate-100 outline-none focus:ring-2 focus:ring-primary/50"
+        className="w-full resize-none rounded-md bg-slate-900 border border-slate-700 px-2 py-1 text-xs text-slate-100 outline-none focus:ring-2 focus:ring-accent/50"
       />
       {empty && <p className="text-[10px] text-yellow-400">Empty captions are not exported</p>}
       <div className="flex items-center gap-1 text-[11px]">

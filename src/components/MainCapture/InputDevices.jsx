@@ -22,9 +22,9 @@ export function MicLevelMeter({ deviceId }) {
   const { level, hasPermission, error } = useMicLevel(deviceId)
   if (!deviceId) return null
   return (
-    <div className="p-3 rounded-lg bg-primary/5 border border-primary/10 space-y-2">
+    <div className="p-3 rounded-lg bg-primary/5 border border-accent/10 space-y-2">
       <div className="flex items-center justify-between">
-        <span className="text-xs font-semibold text-primary uppercase">Mic Level</span>
+        <span className="text-xs font-semibold text-accent uppercase">Mic Level</span>
         {hasPermission && (
           <span className="text-xs font-mono text-slate-400">{level.toFixed(0)}dB</span>
         )}
@@ -57,7 +57,7 @@ export function InputDevices() {
     }
   }, [videoDevices, selectedVideoDevice, setSelectedVideoDevice])
 
-  const selectClass = 'w-full bg-white dark:bg-slate-800/40 border border-slate-300 dark:border-slate-700/50 rounded-lg h-10 px-3 text-sm appearance-none focus:ring-2 focus:ring-primary/50 outline-none transition-all'
+  const selectClass = 'w-full bg-white dark:bg-slate-800/40 border border-slate-300 dark:border-slate-700/50 rounded-lg h-10 px-3 text-sm appearance-none focus:ring-2 focus:ring-accent/50 outline-none transition-all'
 
   return (
     <section className="space-y-4">

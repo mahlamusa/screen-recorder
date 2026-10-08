@@ -22,10 +22,10 @@ export function Settings() {
   return (
     <div className="flex h-full overflow-hidden">
       {/* Sidebar */}
-      <aside className="w-64 border-r border-slate-200 dark:border-slate-800 flex flex-col bg-background-dark/50">
+      <aside className="w-64 border-r border-slate-200 dark:border-slate-800 flex flex-col bg-white dark:bg-background-dark/50">
         <div className="p-6">
-          <h1 className="text-xl font-bold tracking-tight text-primary">ScreenCapture</h1>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 uppercase tracking-widest font-semibold">
+          <h1 className="text-xl font-bold tracking-tight text-accent">ScreenCapture</h1>
+          <p className="text-xs text-slate-600 dark:text-slate-400 mt-1 uppercase tracking-widest font-semibold">
             Linux Tool v2.0
           </p>
         </div>
@@ -35,10 +35,11 @@ export function Settings() {
             <button
               key={page.id}
               onClick={() => setActivePage(page.id)}
-              className={`w-full flex items-center gap-3 px-4 py-3 rounded-lg transition-colors ${
+              aria-current={activePage === page.id ? 'page' : undefined}
+              className={`w-full flex items-center gap-3 px-4 py-3 rounded-lg transition-colors outline-none focus-visible:ring-2 focus-visible:ring-accent/60 ${
                 activePage === page.id
                   ? 'bg-primary text-white shadow-lg shadow-primary/20'
-                  : 'text-slate-600 dark:text-slate-400 hover:bg-slate-200 dark:hover:bg-slate-800'
+                  : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200'
               }`}
             >
               <MaterialSymbol icon={page.icon} />

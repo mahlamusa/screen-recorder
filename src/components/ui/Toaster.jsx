@@ -6,7 +6,7 @@ import { MaterialSymbol } from './MaterialSymbol'
 
 const STYLES = {
   success: { icon: 'check_circle', className: 'border-green-500/40 text-green-400' },
-  info:    { icon: 'info',         className: 'border-primary/50 text-blue-300' },
+  info:    { icon: 'info',         className: 'border-accent/50 text-blue-300' },
   warning: { icon: 'warning',      className: 'border-yellow-500/50 text-yellow-400' },
   error:   { icon: 'error',        className: 'border-red-500/50 text-red-400' },
 }

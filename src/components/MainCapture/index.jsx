@@ -87,7 +87,7 @@ export function MainCapture() {
             </button>
             <button
               onClick={handleHideToOverlay}
-              className="px-3 py-1.5 text-sm font-medium rounded bg-primary/20 text-primary hover:bg-primary/30 transition-colors"
+              className="px-3 py-1.5 text-sm font-medium rounded bg-primary/20 text-accent hover:bg-primary/30 transition-colors"
             >
               Hide
             </button>
@@ -198,7 +198,7 @@ export function MainCapture() {
                     onChange={(e) => persistQuickSetting('recording', 'countdownTimer', e.target.value)
                       .catch((err) => notifyError("Couldn't save the delay — it applies now but will reset on restart", err))}
                     title="Countdown before recording starts (also in Settings → General)"
-                    className="bg-white dark:bg-slate-800/40 border border-slate-300 dark:border-slate-700/50 rounded-lg h-10 px-3 pr-8 text-sm appearance-none focus:ring-2 focus:ring-primary/50 outline-none transition-all text-slate-600 dark:text-slate-300 cursor-pointer"
+                    className="bg-white dark:bg-slate-800/40 border border-slate-300 dark:border-slate-700/50 rounded-lg h-10 px-3 pr-8 text-sm appearance-none focus:ring-2 focus:ring-accent/50 outline-none transition-all text-slate-600 dark:text-slate-300 cursor-pointer"
                   >
                     {countdownOptions.map((opt) => (
                       <option key={opt.value} value={opt.value}>{opt.label}</option>

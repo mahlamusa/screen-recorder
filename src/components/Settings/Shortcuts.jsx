@@ -108,11 +108,11 @@ export function Shortcuts() {
         {shortcuts.map((shortcut) => (
           <div
             key={shortcut.id}
-            className="flex items-center justify-between p-5 rounded-xl bg-slate-200/50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-800 hover:border-primary/30 transition-colors"
+            className="flex items-center justify-between p-5 rounded-xl bg-slate-200/50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-800 hover:border-accent/30 transition-colors"
           >
             <div className="flex items-center gap-4 flex-1">
               <div className="size-12 rounded-lg bg-primary/10 flex items-center justify-center flex-shrink-0">
-                <MaterialSymbol icon={shortcut.icon} className="text-primary text-xl" />
+                <MaterialSymbol icon={shortcut.icon} className="text-accent text-xl" />
               </div>
               <div>
                 <h4 className="font-semibold">{shortcut.label}</h4>
@@ -123,7 +123,7 @@ export function Shortcuts() {
             <div className="flex items-center gap-3">
               <div className="flex gap-1.5">
                 {recordingShortcut === shortcut.id && (
-                  <span className="px-2.5 py-1.5 rounded-md bg-primary/20 text-primary text-sm font-semibold animate-pulse">
+                  <span className="px-2.5 py-1.5 rounded-md bg-primary/20 text-accent text-sm font-semibold animate-pulse">
                     Press keys…
                   </span>
                 )}
@@ -150,7 +150,7 @@ export function Shortcuts() {
                 <>
                   <button
                     onClick={() => { setRecordingShortcut(shortcut.id); setCaptureError(null) }}
-                    className="ml-4 px-4 py-2 text-sm font-medium text-slate-600 dark:text-slate-400 hover:text-primary dark:hover:text-primary transition-colors"
+                    className="ml-4 px-4 py-2 text-sm font-medium text-slate-600 dark:text-slate-400 hover:text-accent dark:hover:text-accent transition-colors"
                   >
                     Change
                   </button>
