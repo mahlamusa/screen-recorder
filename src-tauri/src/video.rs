@@ -33,9 +33,6 @@ pub struct VideoInfo {
     pub audio_format: Option<(u32, String)>,
 }
 
-/// Where a stream ends: its start plus the `duration` field, or else the
-/// `DURATION` tag Matroska/WebM use instead ("00:00:03.500000000"), which
-/// already is the end time (it includes the start offset).
 /// A video's picture size as shown: videos recorded rotated (phones) are
 /// turned upright when decoded, so their width and height swap.
 fn display_size(video: &serde_json::Value) -> (u32, u32) {
@@ -49,14 +46,24 @@ fn display_size(video: &serde_json::Value) -> (u32, u32) {
 }
 
 /// The length of a file with none in its header (written as a stream):
-/// the end of its last packet, read without decoding.
+/// the end of its last packet, read without decoding. Reading every packet
+/// of a long file takes seconds, so only the first stream is read and the
+/// result is kept for the file (as long as it isn't modified).
 fn packet_end(path: &str) -> Option<f64> {
+    use std::collections::HashMap;
+    use std::time::SystemTime;
+    static KNOWN: std::sync::OnceLock<Mutex<HashMap<(String, SystemTime), f64>>> = std::sync::OnceLock::new();
+    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
+    let key = (path.to_string(), modified);
+    if let Some(&end) = KNOWN.get_or_init(Default::default).lock().ok()?.get(&key) {
+        return Some(end);
+    }
     let out = Command::new("ffprobe")
-        .args(["-v", "error", "-show_entries", "packet=pts_time,duration_time", "-of", "csv=p=0", path])
+        .args(["-v", "error", "-select_streams", "0", "-show_entries", "packet=pts_time,duration_time", "-of", "csv=p=0", path])
         .stdin(Stdio::null())
         .output()
         .ok()?;
-    String::from_utf8_lossy(&out.stdout)
+    let end = String::from_utf8_lossy(&out.stdout)
         .lines()
         .filter_map(|line| {
             let mut parts = line.split(',');
@@ -65,9 +72,14 @@ fn packet_end(path: &str) -> Option<f64> {
             Some(pts + len)
         })
         .fold(None, |end: Option<f64>, t| Some(end.map_or(t, |e| e.max(t))))
-        .filter(|&end| end > 0.0)
+        .filter(|&end| end > 0.0)?;
+    KNOWN.get_or_init(Default::default).lock().ok()?.insert(key, end);
+    Some(end)
 }
 
+/// Where a stream ends: its start plus the `duration` field, or else the
+/// `DURATION` tag Matroska/WebM use instead ("00:00:03.500000000"), which
+/// already is the end time (it includes the start offset).
 fn stream_end(stream: &serde_json::Value) -> Option<f64> {
     let duration = stream["duration"].as_str().and_then(|v| v.parse::<f64>().ok());
     duration.map(|d| start_of(stream) + d).or_else(|| {

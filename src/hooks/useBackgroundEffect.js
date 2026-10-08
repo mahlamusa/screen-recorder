@@ -43,7 +43,8 @@ export function useBackgroundEffect(videoRef, canvasRef, background, active) {
   const wanted = background.mode !== 'off'
   const effectOn = active && wanted
 
-  // The model loads as soon as an effect is chosen (once per window)
+  // The model loads as soon as an effect is chosen (once per window). A
+  // failed load is tried again when the camera next starts.
   useEffect(() => {
     if (!wanted || segmenterRef.current) return
     let current = true
@@ -52,7 +53,7 @@ export function useBackgroundEffect(videoRef, canvasRef, background, active) {
       .then((segmenter) => { if (current) { segmenterRef.current = segmenter; setLoaded(true) } })
       .catch((err) => { if (current) setLoadError(`${err.message}. Restart the app; if it keeps failing, turn the background effect off.`) })
     return () => { current = false }
-  }, [wanted])
+  }, [wanted, active])
 
   // The background picture
   useEffect(() => {

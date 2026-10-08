@@ -121,6 +121,8 @@ function VideoEditorWindow() {
   const selectedAudio = selected?.kind === 'audio' ? audioClips.find((c) => c.id === selected.id) : null
   const selectedOverlay = selected?.kind === 'overlay' ? overlays.find((o) => o.id === selected.id) : null
   const mainTrack = tracks.find((t) => t.main) || { volume: 1, muted: false }
+  // Anything the export could play: the recording's sound or music on an audible track
+  const audible = !!info?.hasAudio || exportAudio(tracks, audioClips).length > 0
   const edited = info && clips.length > 0 && !isUnedited(clips, duration)
   // Empty captions are not exported, so they are not edits to lose
   const hasEdits = !!info && (edited || titles.some((t) => t.text.trim()) || audioClips.length > 0 || overlays.length > 0 || mainTrack.muted || mainTrack.volume !== 1)
@@ -1244,16 +1246,17 @@ function VideoEditorWindow() {
                 </span>
               </label>
 
-              <div className={`flex items-center justify-between text-xs ${!info.hasAudio || exportOpts.format === 'gif' ? 'opacity-50' : ''}`}>
+              <div className={`flex items-center justify-between text-xs ${!audible || exportOpts.format === 'gif' ? 'opacity-50' : ''}`}>
                 <span className="text-slate-300">
                   Remove audio
-                  {!info.hasAudio && <span className="block text-slate-500">This video has no audio</span>}
-                  {info.hasAudio && exportOpts.format === 'gif' && <span className="block text-slate-500">GIFs never have sound</span>}
+                  {!audible && <span className="block text-slate-500">No sound in the video or the audio tracks</span>}
+                  {audible && exportOpts.format === 'gif' && <span className="block text-slate-500">GIFs never have sound</span>}
+                  {audible && exportOpts.format !== 'gif' && exportOpts.removeAudio && <span className="block text-slate-500">The export is silent, music included</span>}
                 </span>
                 <Toggle
                   size="sm"
-                  checked={exportOpts.removeAudio || exportOpts.format === 'gif' || !info.hasAudio}
-                  disabled={!info.hasAudio || exportOpts.format === 'gif'}
+                  checked={exportOpts.removeAudio || exportOpts.format === 'gif' || !audible}
+                  disabled={!audible || exportOpts.format === 'gif'}
                   onChange={(on) => setExportOpts((o) => ({ ...o, removeAudio: on }))}
                 />
               </div>
