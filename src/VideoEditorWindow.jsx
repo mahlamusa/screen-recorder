@@ -10,9 +10,10 @@ import { useTauriEvent } from './hooks/useTauriEvent'
 import { hideWindow } from './utils/windows'
 import { explainError } from './utils/errors'
 import { notifyError, notifySuccess } from './utils/notify'
+import { clamp, fitInside, newTitle, formatBytesShort, formatTimecode, snapToFrame } from './utils/videoEdit'
 import {
-  clamp, cutRange, fitInside, newTitle, formatBytesShort, formatTimecode, fullVideo, isUnedited, keptDuration, nextPlayable, snapToFrame, trimTo,
-} from './utils/videoEdit'
+  clipEnd, closeGaps, contentLength, deleteClip, gaps, initialClips, isUnedited, keepRange, locate, removeRange, splitAt, timelineEnd,
+} from './utils/clips'
 
 const FORMATS = [
   { id: 'mp4', label: 'MP4', note: 'H.264 — plays everywhere' },
@@ -34,6 +35,8 @@ const SIZES = [
 ]
 const SPEEDS = [0.5, 1, 1.5, 2]
 const EXPORT_OPTS_KEY = 'videoEditor.exportOptions'
+const AUTO_CLOSE_KEY = 'videoEditor.autoCloseGaps'
+const readFlag = (key) => { try { return localStorage.getItem(key) === '1' } catch { return false } }
 
 // The last export format/quality is remembered per browser profile (a
 // convenience, so failures to read or write it are ignored)
@@ -78,7 +81,11 @@ function playbackProblem(video, info) {
 function VideoEditorWindow() {
   const videoRef = useRef(null)
   const [info, setInfo] = useState(null)
-  const [segments, setSegments] = useState([])
+  const [clips, setClips] = useState([])
+  const [selectedClip, setSelectedClip] = useState(null)
+  const [selectedTitle, setSelectedTitle] = useState(null)
+  const [tool, setTool] = useState('select') // select | move
+  const [autoClose, setAutoClose] = useState(() => readFlag(AUTO_CLOSE_KEY))
   const [history, setHistory] = useState({ past: [], future: [] })
   const [selection, setSelection] = useState(null)
   const [time, setTime] = useState(0)
@@ -102,11 +109,16 @@ function VideoEditorWindow() {
 
   const duration = info?.duration || 0
   const fps = info?.fps || 30
-  const edited = info && !isUnedited(segments, duration)
+  const edited = info && clips.length > 0 && !isUnedited(clips, duration)
   // Empty captions are not exported, so they are not edits to lose
   const hasEdits = !!info && (edited || titles.some((t) => t.text.trim()))
-  const unexported = hasEdits && exportedEdits !== JSON.stringify({ segments, titles })
-  const kept = keptDuration(segments)
+  const editsKey = JSON.stringify({ clips: clips.map(({ start, end, at }) => ({ start, end, at })), titles })
+  const unexported = hasEdits && exportedEdits !== editsKey
+  // The exported video ends where the last clip ends (captions past it are cut off)
+  const resultLength = timelineEnd(clips)
+  const gapList = gaps(clips)
+  const here = locate(clips, time) // what's under the playhead
+  const sourceTime = here.clip ? here.source : null
 
   const say = useCallback((message, tone = 'info') => {
     clearTimeout(flashTimer.current)
@@ -137,7 +149,9 @@ function VideoEditorWindow() {
 
   const load = useCallback((videoInfo) => {
     setInfo(videoInfo)
-    setSegments(fullVideo(videoInfo.duration))
+    setClips(initialClips(videoInfo.duration))
+    setSelectedClip(null)
+    setSelectedTitle(null)
     setHistory({ past: [], future: [] })
     setSelection(null)
     setZoom(1)
@@ -200,10 +214,10 @@ function VideoEditorWindow() {
 
   // Still-frame preview when the system can't play the video
   useEffect(() => {
-    if (!playbackError || !info) return
+    if (!playbackError || !info || sourceTime === null) return
     let current = true
     const handle = setTimeout(() => {
-      invoke('video_frame', { path: info.path, time, height: 540 })
+      invoke('video_frame', { path: info.path, time: sourceTime, height: 540 })
         .then((frame) => { if (current) { setStillFrame(frame); setStillFailed(false) } })
         // Keep showing the previous frame rather than an endless spinner
         .catch((err) => {
@@ -213,53 +227,94 @@ function VideoEditorWindow() {
         })
     }, 120)
     return () => { current = false; clearTimeout(handle) }
-  }, [playbackError, info, time])
+  }, [playbackError, info, sourceTime])
+
+  useEffect(() => {
+    try { localStorage.setItem(AUTO_CLOSE_KEY, autoClose ? '1' : '0') } catch { /* not essential */ }
+  }, [autoClose])
 
   // ── Edits (with undo) ───────────────────────────────────────────────────
-  const applyEdit = (next, message) => {
-    if (keptDuration(next) < 0.05) {
-      say('Nothing would be left of the video — select a smaller part to cut.', 'error')
-      return
+  /** Apply an edit to the clips: closes gaps when Auto close is on, keeps undo. */
+  const applyEdit = (next, message, { keepSelection = false } = {}) => {
+    if (contentLength(next) < 0.05) {
+      say('Nothing would be left of the video — keep at least part of a clip.', 'error')
+      return false
     }
-    setHistory((h) => ({ past: [...h.past, segments], future: [] }))
-    setSegments(next)
-    setSelection(null)
-    say(message)
+    const final = autoClose ? closeGaps(next) : next
+    setHistory((h) => ({ past: [...h.past, clips], future: [] }))
+    setClips(final)
+    if (!keepSelection) setSelection(null)
+    if (selectedClip && !final.some((c) => c.id === selectedClip)) setSelectedClip(null)
+    say(autoClose && gaps(next).length ? `${message} — gaps closed` : message)
+    return true
   }
 
-  const needSelection = () => {
-    if (selection && selection.end - selection.start >= 0.05) return true
-    say('Select a part first: move the playhead and press I (In) and O (Out), or Shift+drag on the timeline.', 'error')
-    return false
+  const hasSelection = selection && selection.end - selection.start >= 0.05
+
+  /** X / Cut: with a selection, cut it out; otherwise split the clip at the playhead. */
+  const cut = () => {
+    if (hasSelection) {
+      return applyEdit(removeRange(clips, selection.start, selection.end), `Cut ${formatTimecode(selection.end - selection.start)}`)
+    }
+    const next = splitAt(clips, time)
+    if (next === clips) {
+      return say(here.gap ? 'The playhead is in a gap — move it onto a clip to split it' : 'There is already a cut here', 'error')
+    }
+    applyEdit(next, `Split at ${formatTimecode(time)}`, { keepSelection: true })
   }
 
-  const cutSelection = () => {
-    if (!needSelection()) return
-    applyEdit(cutRange(segments, selection.start, selection.end), `Cut ${formatTimecode(selection.end - selection.start)}`)
+  /** Delete: the selected part, else the selected clip. */
+  const remove = () => {
+    if (hasSelection) return cut()
+    if (selectedTitle) return removeTitle(selectedTitle)
+    if (!selectedClip) return say('Click a clip to select it (or select a part), then delete', 'error')
+    if (applyEdit(deleteClip(clips, selectedClip), autoClose ? 'Clip deleted' : 'Clip deleted — the gap can be closed with Close gaps')) setSelectedClip(null)
   }
+
   const trimToSelection = () => {
-    if (!needSelection()) return
-    applyEdit(trimTo(segments, selection.start, selection.end), 'Trimmed to the selection')
+    if (!hasSelection) return say('Select a part first: press I (In) and O (Out), or Shift+drag on the timeline.', 'error')
+    applyEdit(keepRange(clips, selection.start, selection.end), 'Trimmed to the selection')
   }
+
+  const closeAllGaps = () => {
+    if (gapList.length === 0) return say('There are no gaps to close')
+    applyEdit(closeGaps(clips), `Closed ${gapList.length} gap${gapList.length === 1 ? '' : 's'}`)
+  }
+
+  const toggleAutoClose = () => {
+    const on = !autoClose
+    setAutoClose(on)
+    if (on && gapList.length) {
+      setHistory((h) => ({ past: [...h.past, clips], future: [] }))
+      setClips(closeGaps(clips))
+      say('Auto close gaps on — gaps closed, and future cuts close up automatically')
+    } else {
+      say(on ? 'Auto close gaps on — cuts and moves close up automatically' : 'Auto close gaps off — removing parts leaves gaps')
+    }
+  }
+
+  /** Clips changed by dragging on the timeline (trim, move, drop). */
+  const onTimelineEdit = (next, message) => applyEdit(next, message, { keepSelection: true })
+
   const undo = () => {
     if (history.past.length === 0) return say('Nothing to undo')
-    setHistory((h) => ({ past: h.past.slice(0, -1), future: [segments, ...h.future] }))
-    setSegments(history.past[history.past.length - 1])
+    setHistory((h) => ({ past: h.past.slice(0, -1), future: [clips, ...h.future] }))
+    setClips(history.past[history.past.length - 1])
     say('Undone')
   }
   const redo = () => {
     if (history.future.length === 0) return say('Nothing to redo')
-    setHistory((h) => ({ past: [...h.past, segments], future: h.future.slice(1) }))
-    setSegments(history.future[0])
+    setHistory((h) => ({ past: [...h.past, clips], future: h.future.slice(1) }))
+    setClips(history.future[0])
     say('Redone')
   }
   const resetEdits = () => {
     if (!edited) return say('No edits to reset')
-    applyEdit(fullVideo(duration), 'All edits removed')
+    applyEdit(initialClips(duration), 'All cuts and moves undone — the whole video is back')
   }
   const setIn = () => {
-    if (duration - time < 0.05) return say('The In point must be before the end of the video', 'error')
-    const end = selection && selection.end > time ? selection.end : duration
+    if (resultLength - time < 0.05) return say('The In point must be before the end', 'error')
+    const end = selection && selection.end > time ? selection.end : resultLength
     setSelection({ start: time, end })
     say(`In point set at ${formatTimecode(time)}`)
   }
@@ -269,53 +324,95 @@ function VideoEditorWindow() {
     setSelection({ start, end: time })
     say(`Out point set at ${formatTimecode(time)}`)
   }
-
-  // ── Playback ────────────────────────────────────────────────────────────
-  const seek = useCallback((t) => {
-    const clamped = clamp(t, 0, duration)
-    setTime(clamped)
-    const v = videoRef.current
-    if (v && !playbackError) v.currentTime = clamped
-  }, [duration, playbackError])
-
-  const togglePlay = () => {
-    const v = videoRef.current
-    if (playbackError) return say('Playback is unavailable on this system — see the message above the preview.', 'error')
-    if (!v) return
-    if (!v.paused) return v.pause()
-    // Start from a kept part (or the selection when looping)
-    let t = v.currentTime
-    if (loopSelection && selection && (t < selection.start || t >= selection.end - 0.02)) t = selection.start
-    const n = nextPlayable(segments, t >= duration - 0.02 ? 0 : t)
-    v.currentTime = n ?? (segments[0]?.start || 0)
-    v.play().catch((err) => say(`Could not play: ${err.message || err}`, 'error'))
+  const chooseTool = (next) => {
+    setTool(next)
+    say(next === 'move' ? 'Move tool — drag clips to move them; drop onto other clips to insert' : 'Select tool — click to move the playhead, click a clip to select it')
   }
 
-  // Skip removed parts and honour the loop while playing
+  // ── Playback ────────────────────────────────────────────────────────────
+  // The timeline is played by mapping its time to the source video: inside a
+  // clip the <video> plays the clip's part of the recording; in a gap the
+  // video is paused, the preview is black and the clock runs on its own.
+  const timeRef = useRef(0)
+  timeRef.current = time
+  const clipsRef = useRef(clips)
+  clipsRef.current = clips
+
+  /** Show the picture for timeline time t (paused). */
+  const showAt = useCallback((t) => {
+    const v = videoRef.current
+    const hit = locate(clipsRef.current, t)
+    if (v && !playbackError && hit.clip && Math.abs(v.currentTime - hit.source) > 0.001) v.currentTime = hit.source
+  }, [playbackError])
+
+  const seek = useCallback((t) => {
+    const clamped = clamp(t, 0, Math.max(resultLength, duration))
+    setTime(clamped)
+    showAt(clamped)
+  }, [resultLength, duration, showAt])
+
+  const stop = () => {
+    setPlaying(false)
+    videoRef.current?.pause()
+  }
+
+  const togglePlay = () => {
+    if (playbackError) return say('Playback is unavailable on this system — see the message above the preview.', 'error')
+    if (!videoRef.current) return
+    if (playing) return stop()
+    let t = time
+    if (loopSelection && hasSelection && (t < selection.start || t >= selection.end - 0.02)) t = selection.start
+    if (t >= resultLength - 0.02) t = 0
+    setTime(t)
+    showAt(t)
+    setPlaying(true)
+  }
+
+  // One step per animation frame while playing
   useEffect(() => {
     if (!playing) return
     let raf
-    const tick = () => {
+    let last = performance.now()
+    const tick = (now) => {
       const v = videoRef.current
       if (!v) return
-      const t = v.currentTime
-      if (loopSelection && selection && t >= selection.end) {
-        v.currentTime = selection.start
+      const dt = Math.min(0.25, (now - last) / 1000)
+      last = now
+      let t = timeRef.current
+      const end = resultLength
+      if (loopSelection && hasSelection && t >= selection.end) t = selection.start
+      const hit = locate(clipsRef.current, t)
+      if (hit.clip) {
+        // Jumped (new clip, reordered clips, loop): put the video there
+        if (Math.abs(v.currentTime - hit.source) > 0.3) v.currentTime = hit.source
+        if (v.paused) v.play().catch((err) => { say(`Could not play: ${err.message || err}`, 'error'); setPlaying(false) })
+        t = hit.clip.at + (v.currentTime - hit.clip.start)
+        // End of this clip: continue at the timeline position after it
+        if (v.currentTime >= hit.clip.end - 0.5 / fps) t = clipEnd(hit.clip) + 0.0005
       } else {
-        const n = nextPlayable(segments, t)
-        if (n === null) {
-          v.pause()
-          v.currentTime = segments[segments.length - 1]?.end ?? duration
-        } else if (n > t + 0.01) {
-          v.currentTime = n
-        }
+        if (!v.paused) v.pause()
+        t += dt * speed
       }
-      setTime(v.currentTime)
+      if (t >= end && !(loopSelection && hasSelection)) {
+        v.pause()
+        timeRef.current = end
+        setTime(end)
+        setPlaying(false)
+        return
+      }
+      timeRef.current = t
+      setTime(t)
       raf = requestAnimationFrame(tick)
     }
     raf = requestAnimationFrame(tick)
     return () => cancelAnimationFrame(raf)
-  }, [playing, segments, selection, loopSelection, duration])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [playing, selection, loopSelection, resultLength, speed, fps])
+
+  // After an edit, show the picture now under the (unchanged) playhead
+  useEffect(() => {
+    if (!playing) showAt(timeRef.current)
+  }, [clips, playing, showAt])
 
   const step = (seconds) => seek(snapToFrame(time + seconds, fps))
 
@@ -329,16 +426,22 @@ function VideoEditorWindow() {
 
   // ── Text overlays ───────────────────────────────────────────────────────
   const addTitle = () => {
-    const title = newTitle(selection, time, duration)
+    const title = newTitle(hasSelection ? selection : null, time, Math.max(resultLength, 3))
     setTitles((list) => [...list, title])
     setFocusTitle(title.id)
+    setSelectedTitle(title.id)
     if (!selection) setSelection({ start: title.start, end: title.end })
     say(`Caption added ${formatTimecode(title.start)} – ${formatTimecode(title.end)} — type its text on the right`)
   }
   const updateTitle = (id, patch) => setTitles((list) => list.map((t) => (t.id === id ? { ...t, ...patch } : t)))
   const removeTitle = (id) => {
     setTitles((list) => list.filter((t) => t.id !== id))
+    if (selectedTitle === id) setSelectedTitle(null)
     say('Caption removed')
+  }
+  const moveTitle = (id, range, message) => {
+    updateTitle(id, range)
+    say(`${message}: ${formatTimecode(range.start)} – ${formatTimecode(range.end)}`)
   }
 
   const toggleMute = () => {
@@ -350,7 +453,7 @@ function VideoEditorWindow() {
   const ext = exportOpts.format
   const exportVideo = async () => {
     if (!info || exporting) return
-    if (kept < 0.05) return say('Nothing is left to export', 'error')
+    if (contentLength(clips) < 0.05) return say('Nothing is left to export', 'error')
     let output
     try {
       output = await saveDialog({
@@ -388,7 +491,9 @@ function VideoEditorWindow() {
         job: {
           input: info.path,
           output,
-          segments,
+          // Timeline order and positions; gaps export as black and silence
+          segments: clips.map(({ start, end, at }) => ({ start, end, at })),
+          titlesOnTimeline: true,
           titles: titles.map(({ text, start, end, position, size }) => ({ text, start, end, position, size })),
           size: exportOpts.size,
           format: exportOpts.format,
@@ -396,8 +501,8 @@ function VideoEditorWindow() {
           removeAudio: exportOpts.removeAudio,
         },
       })
-      setExportedEdits(JSON.stringify({ segments, titles }))
-      setResult({ type: 'success', message: `Exported ${formatTimecode(kept)} to ${baseName(path)}`, path })
+      setExportedEdits(editsKey)
+      setResult({ type: 'success', message: `Exported ${formatTimecode(resultLength)} to ${baseName(path)}`, path })
       notifySuccess('Video exported', path)
       if (path === info.path) {
         // The original was replaced: reload it
@@ -474,11 +579,16 @@ function VideoEditorWindow() {
     if (k === 'j') return step(-5)
     if (k === 'l') return step(5)
     if (k === 'Home') { handled(); return seek(0) }
-    if (k === 'End') { handled(); return seek(duration) }
+    if (k === 'End') { handled(); return seek(resultLength) }
     if (k === 'i') return setIn()
     if (k === 'o') return setOut()
-    if (k === 'Delete' || k === 'Backspace' || k === 'x') { handled(); return cutSelection() }
+    if (k === 'x' || k === 's') { handled(); return cut() }
+    if (k === 'Delete' || k === 'Backspace') { handled(); return remove() }
     if (k === 't') return trimToSelection()
+    if (k === 'v') return chooseTool('select')
+    if (k === 'g') return chooseTool('move')
+    if (k === 'c') return closeAllGaps()
+    if (k === 'r') return toggleAutoClose()
     if (k === 'a') { handled(); return addTitle() }
     if (k === 'm') return toggleMute()
     if (k === '=' || k === '+') return zoomBy(2)
@@ -487,6 +597,7 @@ function VideoEditorWindow() {
     if (k === '>' || k === '<') return changeSpeed(k === '>' ? 1 : -1)
     if (k === 'Escape') {
       if (selection) return setSelection(null)
+      if (selectedClip || selectedTitle) { setSelectedClip(null); setSelectedTitle(null); return }
       return close()
     }
   }
@@ -498,6 +609,14 @@ function VideoEditorWindow() {
 
   const win = getCurrentWindow()
   const selectionLength = selection ? selection.end - selection.start : 0
+  const clipInfo = clips.find((c) => c.id === selectedClip)
+  const timelineStatus = selection
+    ? `Selection ${formatTimecode(selectionLength)} (${formatTimecode(selection.start)} – ${formatTimecode(selection.end)}) · X cuts it out, T keeps only it`
+    : clipInfo
+      ? `Clip ${formatTimecode(clipInfo.start)}–${formatTimecode(clipInfo.end)} of the recording · ${tool === 'select' ? 'drag its edges to trim, Del deletes it' : 'drag it to move'}`
+      : tool === 'move'
+        ? 'Move tool: drag a clip to move it — drop onto other clips to insert'
+        : `${clips.length} clip${clips.length === 1 ? '' : 's'}${gapList.length ? ` · ${gapList.length} gap${gapList.length === 1 ? '' : 's'}` : ''} · X splits at the playhead · Shift+drag selects`
 
   // ── Render ──────────────────────────────────────────────────────────────
   return (
@@ -552,16 +671,14 @@ function VideoEditorWindow() {
                   className="max-w-full max-h-full"
                   style={pictureFit}
                   onClick={togglePlay}
-                  onPlay={() => setPlaying(true)}
-                  onPause={() => setPlaying(false)}
-                  onEnded={() => setPlaying(false)}
-                  onTimeUpdate={(e) => !playing && setTime(e.currentTarget.currentTime)}
                   onError={(e) => setPlaybackError(playbackProblem(e.currentTarget, info))}
                 />
               )}
               {vertical && (
                 <div className="absolute pointer-events-none ring-1 ring-white/30" style={{ width: frameBox.width, height: frameBox.height }} title="The 9:16 frame of a vertical export" />
               )}
+              {/* Gaps play as black, like the export */}
+              {here.gap && <div className="absolute inset-0 bg-black pointer-events-none" />}
               <TitlePreview titles={titles} time={time} {...frameBox} frameW={frame.width} frameH={frame.height} />
               {!playing && !playbackError && (
                 <button
@@ -581,7 +698,7 @@ function VideoEditorWindow() {
             </div>
 
             {/* Transport */}
-            <div className="flex items-center gap-1">
+            <div className="flex items-center justify-center gap-1">
               <IconButton icon="skip_previous" title="Start (Home)" onClick={() => seek(0)} />
               <IconButton icon="replay_5" title="Back 5 s (J)" onClick={() => step(-5)} />
               <IconButton icon="chevron_left" title="Previous frame (←) · Shift: 1 s" onClick={() => step(-1 / fps)} />
@@ -590,87 +707,113 @@ function VideoEditorWindow() {
                 onClick={togglePlay}
                 disabled={!!playbackError}
                 title={playbackError ? 'Playback unavailable on this system' : playing ? 'Pause (Space)' : 'Play (Space)'}
-                className="size-10 rounded-full bg-primary hover:bg-primary/90 flex items-center justify-center disabled:opacity-40 disabled:cursor-not-allowed"
+                className="size-10 mx-1 rounded-full bg-primary hover:bg-primary/90 flex items-center justify-center disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 <MaterialSymbol icon={playing ? 'pause' : 'play_arrow'} className="text-2xl" />
               </button>
               <IconButton icon="chevron_right" title="Next frame (→) · Shift: 1 s" onClick={() => step(1 / fps)} />
               <IconButton icon="forward_5" title="Forward 5 s (L)" onClick={() => step(5)} />
-              <IconButton icon="skip_next" title="End (End)" onClick={() => seek(duration)} />
-              <span className="ml-3 font-mono text-sm tabular-nums">
-                {formatTimecode(time)} <span className="text-slate-500">/ {formatTimecode(duration)}</span>
+              <IconButton icon="skip_next" title="End (End)" onClick={() => seek(resultLength)} />
+            </div>
+
+            {/* Time · edit tools · playback options */}
+            <div className="flex items-center gap-4 flex-wrap">
+              <span className="font-mono text-sm tabular-nums whitespace-nowrap" title="Playhead / length of the result">
+                {formatTimecode(time)} <span className="text-slate-500">/ {formatTimecode(resultLength)}</span>
               </span>
-              <div className="flex-1" />
-              <label className="relative flex items-center" title="Playback speed (< / >) — the export is not affected">
-                <select
-                  value={speed}
-                  onChange={(e) => setSpeed(Number(e.target.value))}
-                  disabled={!!playbackError}
-                  className="h-8 appearance-none rounded-lg bg-transparent hover:bg-white/10 pl-2.5 pr-6 text-xs text-slate-300 outline-none focus:ring-2 focus:ring-accent/50 disabled:opacity-40"
-                >
-                  {SPEEDS.map((v) => <option key={v} value={v}>{v}×</option>)}
-                </select>
-                <MaterialSymbol icon="expand_more" className="absolute right-1 pointer-events-none text-slate-500 text-sm" />
-              </label>
-              <button
-                type="button"
-                onClick={() => setLoopSelection((l) => !l)}
-                title="Loop the selection while playing"
-                className={`flex items-center gap-1.5 px-2.5 h-8 rounded-lg text-xs ${loopSelection ? 'bg-primary/30 text-white' : 'text-slate-400 hover:bg-white/10'}`}
-              >
-                <MaterialSymbol icon="repeat" className="text-base" /> Loop selection
-              </button>
-              <IconButton icon={muted ? 'volume_off' : 'volume_up'} title={muted ? 'Unmute (M)' : 'Mute (M)'} onClick={toggleMute} disabled={!info.hasAudio} />
+
+              <div className="flex-1 flex justify-center">
+                <div className="flex items-center gap-0.5 rounded-xl bg-white/5 ring-1 ring-white/10 px-1.5 py-1" role="toolbar" aria-label="Edit tools">
+                  <ToolGroup>
+                    <EditButton icon="arrow_selector_tool" title="Select tool — click to move the playhead or select a clip, drag a selected clip's edges to trim" kbd="V" active={tool === 'select'} onClick={() => chooseTool('select')} />
+                    <EditButton icon="open_with" title="Move tool — drag a clip to move it; drop it onto other clips to insert" kbd="G" active={tool === 'move'} onClick={() => chooseTool('move')} />
+                  </ToolGroup>
+                  <ToolGroup>
+                    <EditButton icon="first_page" title="Set In point at the playhead" kbd="I" onClick={setIn} />
+                    <EditButton icon="last_page" title="Set Out point at the playhead" kbd="O" onClick={setOut} />
+                  </ToolGroup>
+                  <ToolGroup>
+                    <EditButton icon="content_cut" title={hasSelection ? 'Cut out the selection' : 'Split the clip at the playhead'} kbd="X" onClick={cut} />
+                    <EditButton icon="crop" title="Trim — keep only the selection" kbd="T" onClick={trimToSelection} disabled={!hasSelection} />
+                    <EditButton icon="delete" title="Delete the selected clip, caption or part" kbd="Del" onClick={remove} disabled={!hasSelection && !selectedClip && !selectedTitle} />
+                  </ToolGroup>
+                  <ToolGroup>
+                    <EditButton icon="format_align_left" title="Close gaps — move clips left to fill empty space" kbd="C" onClick={closeAllGaps} disabled={gapList.length === 0} />
+                    <EditButton icon="keyboard_double_arrow_left" title={`Auto close gaps: ${autoClose ? 'on' : 'off'} — cuts and moves close up automatically`} kbd="R" active={autoClose} onClick={toggleAutoClose} />
+                  </ToolGroup>
+                  <ToolGroup>
+                    <EditButton icon="undo" title="Undo" kbd="Ctrl+Z" onClick={undo} disabled={history.past.length === 0} />
+                    <EditButton icon="redo" title="Redo" kbd="Ctrl+Y" onClick={redo} disabled={history.future.length === 0} />
+                    <EditButton icon="restart_alt" title="Reset — undo all cuts and moves" onClick={resetEdits} disabled={!edited} />
+                  </ToolGroup>
+                  <ToolGroup last>
+                    <EditButton icon="title" title="Add text on the text track" kbd="A" onClick={addTitle} />
+                  </ToolGroup>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1">
+                <label className="relative flex items-center" title="Playback speed (< / >) — the export is not affected">
+                  <select
+                    value={speed}
+                    onChange={(e) => setSpeed(Number(e.target.value))}
+                    disabled={!!playbackError}
+                    className="h-8 appearance-none rounded-lg bg-transparent hover:bg-white/10 pl-2.5 pr-6 text-xs text-slate-300 outline-none focus:ring-2 focus:ring-accent/50 disabled:opacity-40"
+                  >
+                    {SPEEDS.map((v) => <option key={v} value={v}>{v}×</option>)}
+                  </select>
+                  <MaterialSymbol icon="expand_more" className="absolute right-1 pointer-events-none text-slate-500 text-sm" />
+                </label>
+                <EditButton icon="repeat" title="Loop the selection while playing" active={loopSelection} onClick={() => setLoopSelection((l) => !l)} />
+                <EditButton icon={muted ? 'volume_off' : 'volume_up'} title={muted ? 'Unmute' : 'Mute'} kbd="M" onClick={toggleMute} disabled={!info.hasAudio} />
+              </div>
             </div>
 
             <Timeline
-              duration={duration}
+              span={Math.max(duration, timelineEnd(clips))}
+              sourceDuration={duration}
               fps={fps}
               time={time}
-              segments={segments}
+              clips={clips}
               selection={selection}
+              selectedClip={selectedClip}
+              selectedTitle={selectedTitle}
+              tool={tool}
               thumbs={thumbs}
               titles={titles}
               zoom={zoom}
               maxZoom={maxZoom}
               playing={playing}
+              status={timelineStatus}
               onZoomChange={setZoom}
               onSeek={seek}
               onSelectionChange={setSelection}
+              onSelectClip={(id) => { setSelectedClip(id); if (id) setSelectedTitle(null) }}
+              onSelectTitle={(id) => { setSelectedTitle(id); setSelectedClip(null); setFocusTitle(null) }}
+              onClipsChange={onTimelineEdit}
+              onTitleChange={moveTitle}
             />
-
-            {/* Edit toolbar */}
-            <div className="flex items-center gap-2 flex-wrap">
-              <ToolButton icon="first_page" label="Set In" kbd="I" onClick={setIn} />
-              <ToolButton icon="last_page" label="Set Out" kbd="O" onClick={setOut} />
-              <span className="w-px h-6 bg-white/10 mx-1" />
-              <ToolButton icon="content_cut" label="Cut" kbd="Del" onClick={cutSelection} disabled={!selection} />
-              <ToolButton icon="crop" label="Trim" kbd="T" onClick={trimToSelection} disabled={!selection} />
-              <span className="w-px h-6 bg-white/10 mx-1" />
-              <ToolButton icon="undo" label="Undo" onClick={undo} disabled={history.past.length === 0} />
-              <ToolButton icon="redo" label="Redo" onClick={redo} disabled={history.future.length === 0} />
-              <ToolButton icon="restart_alt" label="Reset" onClick={resetEdits} disabled={!edited} />
-              <span className="w-px h-6 bg-white/10 mx-1" />
-              <ToolButton icon="title" label="Add text" kbd="A" onClick={addTitle} />
-              <div className="flex-1" />
-              <span className="text-xs text-slate-400">
-                {selection
-                  ? <>Selection <b className="text-slate-200">{formatTimecode(selectionLength)}</b> ({formatTimecode(selection.start)} – {formatTimecode(selection.end)})</>
-                  : 'Shift+drag on the timeline, or use I / O, to select'}
-              </span>
-            </div>
           </div>
 
           {/* ── Side panel: details + export ── */}
           <aside className="w-72 flex-shrink-0 border-l border-white/10 bg-slate-900/60 p-4 flex flex-col gap-4 overflow-y-auto">
             <section className="space-y-1.5">
               <h3 className="text-xs font-semibold uppercase tracking-widest text-slate-400">Result</h3>
-              <p className="text-2xl font-bold font-mono tabular-nums">{formatTimecode(kept)}</p>
+              <p className="text-2xl font-bold font-mono tabular-nums">{formatTimecode(resultLength)}</p>
               <p className="text-xs text-slate-400">
                 {edited
-                  ? `${segments.length} part${segments.length === 1 ? '' : 's'} kept · ${formatTimecode(duration - kept)} removed`
+                  ? `${clips.length} clip${clips.length === 1 ? '' : 's'} · ${formatTimecode(duration - contentLength(clips))} of the recording removed`
                   : 'No edits yet — the whole video'}
               </p>
+              {gapList.length > 0 && (
+                <p className="text-xs text-yellow-400 flex items-start gap-1">
+                  <MaterialSymbol icon="warning" className="text-sm" />
+                  <span>
+                    {gapList.length} gap{gapList.length === 1 ? '' : 's'} ({formatTimecode(gapList.reduce((sum, g) => sum + g.end - g.start, 0))}) will export as black.{' '}
+                    <button type="button" onClick={closeAllGaps} className="underline hover:text-yellow-300">Close gaps</button>
+                  </span>
+                </p>
+              )}
             </section>
 
             <section className="grid grid-cols-2 gap-x-3 gap-y-1 text-xs">
@@ -813,10 +956,13 @@ function VideoEditorWindow() {
               <ul className="mt-2 space-y-0.5">
                 <li><b>Space</b> play/pause · <b>← →</b> frame · <b>Shift+← →</b> 1 s</li>
                 <li><b>J / L</b> −/+ 5 s · <b>Home / End</b> start/end</li>
-                <li><b>I / O</b> set In/Out · <b>Del</b> cut · <b>T</b> trim</li>
+                <li><b>V</b> select tool · <b>G</b> move tool</li>
+                <li><b>X</b> split at playhead (or cut the selection)</li>
+                <li><b>I / O</b> set In/Out · <b>T</b> trim · <b>Del</b> delete clip</li>
+                <li><b>C</b> close gaps · <b>R</b> auto close gaps</li>
                 <li><b>Ctrl+Z / Ctrl+Y</b> undo/redo · <b>Ctrl+E</b> export</li>
                 <li><b>+ / −</b> zoom timeline · <b>0</b> fit · <b>Ctrl+wheel</b> zoom</li>
-                <li><b>&lt; / &gt;</b> playback speed · <b>M</b> mute</li>
+                <li><b>A</b> add text · <b>&lt; / &gt;</b> speed · <b>M</b> mute</li>
                 <li><b>Esc</b> clear selection / close</li>
               </ul>
             </details>
@@ -824,6 +970,34 @@ function VideoEditorWindow() {
         </div>
       )}
     </div>
+  )
+}
+
+/** A group of related edit buttons, separated from the next group. */
+function ToolGroup({ children, last = false }) {
+  return (
+    <div className={`flex items-center gap-0.5 ${last ? '' : 'pr-1.5 mr-1 border-r border-white/10'}`} role="group">
+      {children}
+    </div>
+  )
+}
+
+/** Square icon button for the edit toolbar; `active` shows a pressed state. */
+function EditButton({ icon, title, kbd, onClick, active = false, disabled = false }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={disabled}
+      title={kbd ? `${title} (${kbd})` : title}
+      aria-label={title}
+      aria-pressed={active || undefined}
+      className={`size-8 flex items-center justify-center rounded-lg transition-colors outline-none focus-visible:ring-2 focus-visible:ring-accent/60 disabled:opacity-30 disabled:cursor-not-allowed ${
+        active ? 'bg-primary text-white' : 'text-slate-300 hover:bg-white/10 hover:text-white disabled:hover:bg-transparent'
+      }`}
+    >
+      <MaterialSymbol icon={icon} className="text-xl" />
+    </button>
   )
 }
 
@@ -837,22 +1011,6 @@ function IconButton({ icon, title, onClick, disabled = false, danger = false }) 
       className={`size-8 flex items-center justify-center rounded-lg text-slate-400 transition-colors disabled:opacity-30 disabled:cursor-not-allowed ${danger ? 'hover:bg-red-500/20 hover:text-red-400' : 'hover:bg-white/10 hover:text-white'}`}
     >
       <MaterialSymbol icon={icon} className="text-xl" />
-    </button>
-  )
-}
-
-function ToolButton({ icon, label, kbd, onClick, disabled = false }) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      disabled={disabled}
-      title={kbd ? `${label} (${kbd})` : label}
-      className="flex items-center gap-1.5 h-8 px-2.5 rounded-lg text-xs font-medium text-slate-200 bg-white/5 hover:bg-white/10 disabled:opacity-35 disabled:cursor-not-allowed"
-    >
-      <MaterialSymbol icon={icon} className="text-base" />
-      {label}
-      {kbd && <kbd className="ml-0.5 px-1 rounded bg-black/40 text-[10px] text-slate-400 font-mono">{kbd}</kbd>}
     </button>
   )
 }

@@ -52,6 +52,41 @@ fn stream_end(stream: &serde_json::Value) -> Option<f64> {
 pub struct Segment {
     pub start: f64,
     pub end: f64,
+    /// Where the clip sits on the editor's timeline (seconds). Clips are
+    /// exported in timeline order; space between them becomes black and
+    /// silence. Without it, segments play back to back in source order.
+    #[serde(default)]
+    pub at: Option<f64>,
+}
+
+impl Segment {
+    /// Timeline position (set for every segment returned by clean_segments)
+    fn at(&self) -> f64 {
+        self.at.unwrap_or(0.0)
+    }
+    fn timeline_end(&self) -> f64 {
+        self.at() + self.end - self.start
+    }
+}
+
+/// A piece of the exported video, in order: a clip of the source, or a gap.
+enum Piece<'a> {
+    Clip(&'a Segment),
+    Gap(f64),
+}
+
+/// The clips and the gaps between them, in timeline order.
+fn pieces(segments: &[Segment]) -> Vec<Piece<'_>> {
+    let mut out = Vec::new();
+    let mut cursor = 0.0;
+    for s in segments {
+        if s.at() - cursor > 0.01 {
+            out.push(Piece::Gap(s.at() - cursor));
+        }
+        out.push(Piece::Clip(s));
+        cursor = s.timeline_end();
+    }
+    out
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -69,6 +104,9 @@ pub struct ExportJob {
     /// Text burned into the picture
     #[serde(default)]
     pub titles: Vec<Title>,
+    /// Caption times are timeline (output) times rather than source times
+    #[serde(default)]
+    pub titles_on_timeline: bool,
     /// original | 1080 | 720 | 480 (height, never upscaled) | vertical (1080×1920)
     #[serde(default = "original_size")]
     pub size: String,
@@ -94,11 +132,12 @@ pub struct Title {
 }
 
 /// Where the source range `start`–`end` ends up in the exported video,
-/// given the kept segments (sorted): one output range per kept piece.
+/// given the placed segments (from clean_segments): one output range per
+/// clip showing part of it. Mirrors timelineRanges in src/utils/clips.js.
 pub fn output_ranges(segments: &[Segment], start: f64, end: f64) -> Vec<(f64, f64)> {
-    let mut offset = 0.0;
     let mut out: Vec<(f64, f64)> = Vec::new();
     for s in segments {
+        let offset = s.at();
         let (a, b) = (start.max(s.start), end.min(s.end));
         if b - a > 0.001 {
             let range = (offset + a - s.start, offset + b - s.start);
@@ -108,7 +147,6 @@ pub fn output_ranges(segments: &[Segment], start: f64, end: f64) -> Vec<(f64, f6
                 _ => out.push(range),
             }
         }
-        offset += s.end - s.start;
     }
     out
 }
@@ -207,7 +245,11 @@ fn picture_filters(job: &ExportJob, info: &VideoInfo, segments: &[Segment], text
     let align = if drawtext_can_center() { ":text_align=C" } else { "" };
     let mut captions = Vec::new();
     for (title, file) in job.titles.iter().zip(text_files) {
-        let ranges = output_ranges(segments, title.start, title.end);
+        let ranges = if job.titles_on_timeline {
+            if title.end - title.start > 0.001 { vec![(title.start.max(0.0), title.end)] } else { vec![] }
+        } else {
+            output_ranges(segments, title.start, title.end)
+        };
         if title.text.trim().is_empty() || ranges.is_empty() {
             continue;
         }
@@ -407,15 +449,30 @@ pub fn thumbnails(path: &str, duration: f64, count: usize, height: u32) -> Resul
 }
 
 /// Validate and normalise the kept segments against the video length.
+/// Every returned segment has a timeline position (`at`); they are sorted
+/// by it and never overlap. Segments without positions are placed back to
+/// back in source order.
 pub fn clean_segments(segments: &[Segment], duration: f64) -> Result<Vec<Segment>> {
+    let placed = segments.iter().any(|s| s.at.is_some());
     let mut segs: Vec<Segment> = segments
         .iter()
-        .map(|s| Segment { start: s.start.max(0.0), end: s.end.min(duration) })
+        .map(|s| Segment { start: s.start.max(0.0), end: s.end.min(duration), at: s.at.map(|a| a.max(0.0)) })
         .filter(|s| s.end - s.start >= 0.05)
         .collect();
-    segs.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap());
+    if placed {
+        segs.sort_by(|a, b| a.at().partial_cmp(&b.at()).unwrap());
+    } else {
+        segs.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap());
+    }
     if segs.is_empty() {
         return Err("Nothing is left to export — every part of the video has been cut".into());
+    }
+    // Resolve positions: missing ones follow the previous clip; overlaps move right
+    let mut cursor = 0.0;
+    for s in &mut segs {
+        let at = if placed { s.at.unwrap_or(cursor).max(cursor) } else { cursor };
+        s.at = Some(at);
+        cursor = s.timeline_end();
     }
     Ok(segs)
 }
@@ -423,44 +480,65 @@ pub fn clean_segments(segments: &[Segment], duration: f64) -> Result<Vec<Segment
 /// ffmpeg arguments that export the kept segments joined together.
 pub fn export_args(job: &ExportJob, info: &VideoInfo, segments: &[Segment], text_files: &[PathBuf], output: &str) -> Result<Vec<String>> {
     let audio = info.has_audio && !job.remove_audio && job.format != "gif";
-    let n = segments.len();
+    let pieces = pieces(segments);
+    let n = pieces.len();
+    let clips = segments.len();
     let mut args: Vec<String> = ["-y", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1"]
         .iter()
         .map(|s| s.to_string())
         .collect();
+    let silence = |len: &str| -> Vec<String> {
+        let (rate, layout) = info.audio_format.clone().unwrap_or((48000, "stereo".into()));
+        vec!["-f".into(), "lavfi".into(), "-t".into(), len.into(), "-i".into(), format!("anullsrc=r={}:cl={}", rate, layout)]
+    };
     // One input per kept part, opened with a seek, so ffmpeg decodes only
     // what is kept (trimming a long recording no longer decodes all of it).
     // Seeking an input that is re-encoded is frame-accurate. With many
     // parts, one decoder thread each keeps memory use bounded.
     let mut filter = String::new();
     let mut input = 0;
-    for (i, s) in segments.iter().enumerate() {
-        let len = format!("{:.3}", s.end - s.start);
-        if n > 4 {
-            args.extend(["-threads".into(), "1".into()]);
-        }
-        args.extend(["-ss".into(), format!("{:.3}", s.start), "-t".into(), len.clone(), "-i".into(), job.input.clone()]);
-        // Seeking keeps each stream's offset from the start of the file, so
-        // reset the video to 0 and pad back any delay it had (a video that
-        // starts late), keeping it in step with the audio
-        let delay = (info.video_delay - s.start).max(0.0);
-        let pad = if delay > 0.001 { format!(",tpad=start_duration={:.3}:start_mode=clone", delay) } else { String::new() };
-        filter.push_str(&format!("[{}:v]setpts=PTS-STARTPTS{},trim=duration={}[v{}];", input, pad, len, i));
-        if audio {
-            if info.audio_end.is_some_and(|end| s.start >= end - 0.05) {
-                // No sound left in this part (the audio stopped early): an
-                // empty audio input would drop the sound from the whole
-                // export, so use silence of the same length
-                args.extend(["-f".into(), "lavfi".into(), "-t".into(), len, "-i".into(), {
-                    let (rate, layout) = info.audio_format.clone().unwrap_or((48000, "stereo".into()));
-                    format!("anullsrc=r={}:cl={}", rate, layout)
-                }]);
-                input += 1;
-                filter.push_str(&format!("[{}:a]anull[a{}];", input, i));
-            } else {
-                // Keep the audio's offset from the video (recordings often
-                // start the sound a little late): pad the gap with silence
-                filter.push_str(&format!("[{}:a]aresample=async=1:first_pts=0[a{}];", input, i));
+    for (i, piece) in pieces.iter().enumerate() {
+        match piece {
+            Piece::Gap(gap) => {
+                // Empty timeline space: black picture (and silence)
+                let len = format!("{:.3}", gap);
+                args.extend(["-f".into(), "lavfi".into(), "-t".into(), len.clone(), "-i".into(), format!(
+                    "color=c=black:s={}x{}:r={}",
+                    info.width.max(2), info.height.max(2), (info.fps * 1000.0).round() / 1000.0
+                )]);
+                filter.push_str(&format!("[{}:v]setpts=PTS-STARTPTS,setsar=1[v{}];", input, i));
+                if audio {
+                    args.extend(silence(&len));
+                    input += 1;
+                    filter.push_str(&format!("[{}:a]anull[a{}];", input, i));
+                }
+            }
+            Piece::Clip(s) => {
+                let len = format!("{:.3}", s.end - s.start);
+                if clips > 4 {
+                    args.extend(["-threads".into(), "1".into()]);
+                }
+                args.extend(["-ss".into(), format!("{:.3}", s.start), "-t".into(), len.clone(), "-i".into(), job.input.clone()]);
+                // Seeking keeps each stream's offset from the start of the file, so
+                // reset the video to 0 and pad back any delay it had (a video that
+                // starts late), keeping it in step with the audio
+                let delay = (info.video_delay - s.start).max(0.0);
+                let pad = if delay > 0.001 { format!(",tpad=start_duration={:.3}:start_mode=clone", delay) } else { String::new() };
+                filter.push_str(&format!("[{}:v]setpts=PTS-STARTPTS{},trim=duration={},setsar=1[v{}];", input, pad, len, i));
+                if audio {
+                    if info.audio_end.is_some_and(|end| s.start >= end - 0.05) {
+                        // No sound left in this part (the audio stopped early): an
+                        // empty audio input would drop the sound from the whole
+                        // export, so use silence of the same length
+                        args.extend(silence(&len));
+                        input += 1;
+                        filter.push_str(&format!("[{}:a]anull[a{}];", input, i));
+                    } else {
+                        // Keep the audio's offset from the video (recordings often
+                        // start the sound a little late): pad the gap with silence
+                        filter.push_str(&format!("[{}:a]aresample=async=1:first_pts=0[a{}];", input, i));
+                    }
+                }
             }
         }
         input += 1;
@@ -591,7 +669,7 @@ pub fn run_export(
     let _running = RunningExport(state);
     let info = probe(&job.input)?;
     let segments = clean_segments(&job.segments, info.duration)?;
-    let total: f64 = segments.iter().map(|s| s.end - s.start).sum();
+    let total: f64 = segments.last().map(|s| s.timeline_end()).unwrap_or(0.0);
     if let Some(parent) = Path::new(&job.output).parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("Could not create {}: {}", parent.display(), e))?;
     }
@@ -732,12 +810,22 @@ mod tests {
     #[test]
     fn segments_are_clamped_sorted_and_must_leave_something() {
         let segs = clean_segments(
-            &[Segment { start: 4.0, end: 99.0 }, Segment { start: -1.0, end: 1.0 }, Segment { start: 2.0, end: 2.01 }],
+            &[Segment { start: 4.0, end: 99.0, at: None }, Segment { start: -1.0, end: 1.0, at: None }, Segment { start: 2.0, end: 2.01, at: None }],
             6.0,
         )
         .unwrap();
-        assert_eq!(segs, vec![Segment { start: 0.0, end: 1.0 }, Segment { start: 4.0, end: 6.0 }]);
+        // Without positions: source order, back to back
+        assert_eq!(segs, vec![Segment { start: 0.0, end: 1.0, at: Some(0.0) }, Segment { start: 4.0, end: 6.0, at: Some(1.0) }]);
         assert!(clean_segments(&[], 6.0).unwrap_err().contains("Nothing is left"));
+        // With positions: timeline order (reordered clips stay reordered), gaps kept, overlaps pushed right
+        let placed = clean_segments(
+            &[Segment { start: 0.0, end: 2.0, at: Some(5.0) }, Segment { start: 3.0, end: 6.0, at: Some(0.0) }, Segment { start: 1.0, end: 2.0, at: Some(6.0) }],
+            6.0,
+        )
+        .unwrap();
+        assert_eq!(placed.iter().map(|s| (s.start, s.at())).collect::<Vec<_>>(), vec![(3.0, 0.0), (0.0, 5.0), (1.0, 7.0)]);
+        let gaps: Vec<f64> = pieces(&placed).iter().filter_map(|p| if let Piece::Gap(g) = p { Some(*g) } else { None }).collect();
+        assert_eq!(gaps, vec![2.0]);
     }
 
     /// Leading silence (seconds) in a file's audio
@@ -779,11 +867,11 @@ mod tests {
         };
 
         // Trimming only the end keeps the late start: the sound must not move earlier
-        let out = export(vec![Segment { start: 0.0, end: 3.0 }], "start.mp4");
+        let out = export(vec![Segment { start: 0.0, end: 3.0, at: None }], "start.mp4");
         assert!((leading_silence(&out) - 0.5).abs() < 0.1, "sound moved: {}", leading_silence(&out));
 
         // A part with no sound left (after 3.5 s) still gets an audio track
-        let out = export(vec![Segment { start: 1.0, end: 2.0 }, Segment { start: 4.0, end: 5.0 }], "gap.mp4");
+        let out = export(vec![Segment { start: 1.0, end: 2.0, at: None }, Segment { start: 4.0, end: 5.0, at: None }], "gap.mp4");
         let info = probe(&out).unwrap();
         assert!(info.has_audio);
         assert!((info.audio_end.unwrap() - 2.0).abs() < 0.15, "audio ends at {:?}", info.audio_end);
@@ -818,7 +906,7 @@ mod tests {
         assert!(status.success());
         for format in ["mp4", "webm"] {
             let output = dir.join(format!("pcm6-out.{}", format)).to_string_lossy().to_string();
-            let job = ExportJob { input: pcm.clone(), output: output.clone(), segments: vec![Segment { start: 0.5, end: 1.0 }, Segment { start: 3.0, end: 3.5 }], format: format.into(), quality: "small".into(), remove_audio: false, ..Default::default() };
+            let job = ExportJob { input: pcm.clone(), output: output.clone(), segments: vec![Segment { start: 0.5, end: 1.0, at: None }, Segment { start: 3.0, end: 3.5, at: None }], format: format.into(), quality: "small".into(), remove_audio: false, ..Default::default() };
             run_export(&job, &state, |_| {}).unwrap_or_else(|e| panic!("{}: {}", format, e));
             assert!(probe(&output).unwrap().has_audio);
         }
@@ -833,7 +921,7 @@ mod tests {
         assert!(status.success());
         assert!(probe(&late_video).unwrap().video_delay > 0.4);
         let output = dir.join("late-video-out.mp4").to_string_lossy().to_string();
-        let job = ExportJob { input: late_video.clone(), output: output.clone(), segments: vec![Segment { start: 0.0, end: 3.0 }], format: "mp4".into(), quality: "small".into(), remove_audio: false, ..Default::default() };
+        let job = ExportJob { input: late_video.clone(), output: output.clone(), segments: vec![Segment { start: 0.0, end: 3.0, at: None }], format: "mp4".into(), quality: "small".into(), remove_audio: false, ..Default::default() };
         run_export(&job, &state, |_| {}).unwrap();
         let right = mean_abs_diff(&gray(&output, 1.6), &gray(&late_video, 1.6));
         let shifted = mean_abs_diff(&gray(&output, 1.6), &gray(&late_video, 2.1));
@@ -843,7 +931,7 @@ mod tests {
         // Cancelling before ffmpeg has started still cancels
         state.lock().unwrap().running = false;
         let output = dir.join("cancelled.mp4").to_string_lossy().to_string();
-        let job = ExportJob { input: input.clone(), output: output.clone(), segments: vec![Segment { start: 0.0, end: 6.0 }], format: "webm".into(), quality: "high".into(), remove_audio: false, ..Default::default() };
+        let job = ExportJob { input: input.clone(), output: output.clone(), segments: vec![Segment { start: 0.0, end: 6.0, at: None }], format: "webm".into(), quality: "high".into(), remove_audio: false, ..Default::default() };
         std::thread::scope(|scope| {
             let run = scope.spawn(|| run_export(&job, &state, |_| {}));
             while !state.lock().unwrap().running && !run.is_finished() {
@@ -854,6 +942,43 @@ mod tests {
         });
         assert!(!Path::new(&output).exists() && !temp_output(&output).exists());
         assert!(!cancel(&state), "nothing left running");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exports_reordered_clips_and_gaps() {
+        if !ffmpeg_available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("lc-video-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let input = make_test_video(&dir, true);
+        let state = Mutex::new(ExportState::default());
+        for format in ["mp4", "webm"] {
+            let output = dir.join(format!("order.{}", format)).to_string_lossy().to_string();
+            // 4–6 s first, then a 1 s gap, then 0–2 s: 5 s in all
+            let job = ExportJob {
+                input: input.clone(),
+                output: output.clone(),
+                segments: vec![Segment { start: 0.0, end: 2.0, at: Some(3.0) }, Segment { start: 4.0, end: 6.0, at: Some(0.0) }],
+                format: format.into(),
+                quality: "small".into(),
+                ..Default::default()
+            };
+            run_export(&job, &state, |_| {}).unwrap_or_else(|e| panic!("{}: {}", format, e));
+            let info = probe(&output).unwrap();
+            assert!((info.duration - 5.0).abs() < 0.2, "{} duration {}", format, info.duration);
+            assert!(info.has_audio);
+            // Output 0.5 s shows source 4.5 s (the clip moved to the front)
+            let moved = mean_abs_diff(&gray(&output, 0.5), &gray(&input, 4.5));
+            let unmoved = mean_abs_diff(&gray(&output, 0.5), &gray(&input, 0.5));
+            assert!(moved < unmoved / 3.0, "{}: reordered clip not first ({} vs {})", format, moved, unmoved);
+            // The gap (2–3 s) is black
+            assert!(gray(&output, 2.5).iter().all(|&p| p < 20), "{}: gap is not black", format);
+            // Output 3.5 s shows source 0.5 s
+            assert!(mean_abs_diff(&gray(&output, 3.5), &gray(&input, 0.5)) < 6.0, "{}: second clip wrong", format);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -894,7 +1019,7 @@ mod tests {
 
     #[test]
     fn titles_follow_the_cuts() {
-        let segs = [Segment { start: 0.0, end: 2.0 }, Segment { start: 5.0, end: 8.0 }];
+        let segs = clean_segments(&[Segment { start: 0.0, end: 2.0, at: None }, Segment { start: 5.0, end: 8.0, at: None }], 10.0).unwrap();
         // Spans the cut: one continuous output range
         assert_eq!(output_ranges(&segs, 1.0, 6.0), vec![(1.0, 3.0)]);
         // Inside the second part: shifted by the 3 s that were removed
@@ -902,9 +1027,12 @@ mod tests {
         // Entirely in the removed part: not shown at all
         assert!(output_ranges(&segs, 2.5, 4.5).is_empty());
         // Two separate pieces stay separate
-        let segs = [Segment { start: 0.0, end: 1.0 }, Segment { start: 2.0, end: 3.0 }, Segment { start: 4.0, end: 5.0 }];
+        let segs = clean_segments(&[Segment { start: 0.0, end: 1.0, at: None }, Segment { start: 2.0, end: 3.0, at: None }, Segment { start: 4.0, end: 5.0, at: None }], 10.0).unwrap();
         assert_eq!(output_ranges(&segs, 0.5, 2.5), vec![(0.5, 1.5)]);
         assert_eq!(output_ranges(&segs, 0.5, 4.5).len(), 1);
+        // A moved clip takes its captions with it
+        let moved = clean_segments(&[Segment { start: 4.0, end: 6.0, at: Some(0.0) }, Segment { start: 0.0, end: 4.0, at: Some(3.0) }], 10.0).unwrap();
+        assert_eq!(output_ranges(&moved, 3.0, 5.0), vec![(0.0, 1.0), (6.0, 7.0)]);
     }
 
     #[test]
@@ -922,7 +1050,7 @@ mod tests {
             let job = ExportJob {
                 input: input.clone(),
                 output: output.clone(),
-                segments: vec![Segment { start: 0.0, end: 2.0 }, Segment { start: 4.0, end: 6.0 }],
+                segments: vec![Segment { start: 0.0, end: 2.0, at: None }, Segment { start: 4.0, end: 6.0, at: None }],
                 format: format.into(),
                 quality: "small".into(),
                 titles,
@@ -952,7 +1080,7 @@ mod tests {
         assert_eq!((info.width, info.height), (320, 240), "upscaled");
         let vertical = probe(&export("vertical.mp4", "mp4", "vertical", vec![])).unwrap();
         assert_eq!((vertical.width, vertical.height), (1080, 1920));
-        let bad = ExportJob { input: input.clone(), output: dir.join("x.mp4").to_string_lossy().to_string(), segments: vec![Segment { start: 0.0, end: 1.0 }], format: "mp4".into(), quality: "small".into(), size: "huge".into(), ..Default::default() };
+        let bad = ExportJob { input: input.clone(), output: dir.join("x.mp4").to_string_lossy().to_string(), segments: vec![Segment { start: 0.0, end: 1.0, at: None }], format: "mp4".into(), quality: "small".into(), size: "huge".into(), ..Default::default() };
         assert!(run_export(&bad, &state, |_| {}).unwrap_err().contains("Unsupported output size"));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -976,7 +1104,7 @@ mod tests {
                 input: input.clone(),
                 output: output.clone(),
                 // keep 0–1.5 s and 3–4 s → 2.5 s
-                segments: vec![Segment { start: 0.0, end: 1.5 }, Segment { start: 3.0, end: 4.0 }],
+                segments: vec![Segment { start: 0.0, end: 1.5, at: None }, Segment { start: 3.0, end: 4.0, at: None }],
                 format: format.into(),
                 quality: "medium".into(),
                 remove_audio,
@@ -1001,7 +1129,7 @@ mod tests {
         let job = ExportJob {
             input: input.clone(),
             output: input.clone(),
-            segments: vec![Segment { start: 1.0, end: 3.0 }],
+            segments: vec![Segment { start: 1.0, end: 3.0, at: None }],
             format: "mp4".into(),
             quality: "small".into(),
             remove_audio: false,
