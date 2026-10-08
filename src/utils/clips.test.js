@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   closeGaps, contentLength, deleteClip, gaps, initialClips, isUnedited, keepRange, locate, moveClip, removeRange,
-  snap, snapPoints, splitAt, timelineEnd, timelineRanges, trimClip,
+  snap, snapPoints, splitAt, timelineEnd, trimClip,
 } from './clips'
 
 // Clips without ids, for comparing layouts
@@ -79,12 +79,6 @@ describe('clip timeline', () => {
     expect(moveClip(clips, 'a', 5).clips.map((x) => x.id)).toEqual(['b', 'c', 'a'])
     // never before 0
     expect(moveClip([c(0, 2, 5, 'a')], 'a', -3).at).toBe(0)
-  })
-
-  it('maps source ranges (captions) onto the timeline, following moved clips', () => {
-    const clips = [c(4, 6, 0, 'x'), c(0, 4, 2, 'y')] // second half moved first
-    expect(timelineRanges(clips, 3, 5)).toEqual([{ start: 0, end: 1 }, { start: 5, end: 6 }])
-    expect(timelineRanges(closeGaps(splitAt(initialClips(10), 5)), 4, 6)).toEqual([{ start: 4, end: 6 }]) // joins across a split
   })
 
   it('locates timeline time in a clip or a gap', () => {

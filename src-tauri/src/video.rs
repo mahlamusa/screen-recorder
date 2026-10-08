@@ -101,12 +101,9 @@ pub struct ExportJob {
     pub quality: String,
     #[serde(default)]
     pub remove_audio: bool,
-    /// Text burned into the picture
+    /// Captions burned into the picture (timeline times)
     #[serde(default)]
     pub titles: Vec<Title>,
-    /// Caption times are timeline (output) times rather than source times
-    #[serde(default)]
-    pub titles_on_timeline: bool,
     /// Music and other sounds on the audio tracks
     #[serde(default)]
     pub audio_clips: Vec<AudioClip>,
@@ -226,164 +223,112 @@ pub fn probe_media(path: &str) -> Result<MediaInfo> {
     })
 }
 
-/// A caption shown over the source time range `start`–`end` (the parts of
-/// it that survive the cuts).
-#[derive(Debug, Clone, Deserialize)]
+/// A caption, drawn by the editor as a PNG for the output frame (so the
+/// export looks exactly like the preview), shown from `start` to `end`
+/// (timeline seconds) with an animation in and out.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Title {
-    pub text: String,
+    /// The PNG, as a data: URL or plain base64
+    pub image: String,
     pub start: f64,
     pub end: f64,
-    /// top | center | bottom
+    /// Where the image's centre goes, in pixels of the output frame
+    pub x: f64,
+    pub y: f64,
+    /// none | fade | slide-up | slide-down | slide-left | slide-right | pop | reveal
     #[serde(default)]
-    pub position: String,
-    /// small | medium | large
+    pub anim_in: String,
     #[serde(default)]
-    pub size: String,
+    pub anim_out: String,
+    /// Seconds each animation takes (at most half the caption's length)
+    #[serde(default)]
+    pub anim_duration: f64,
 }
 
-/// Where the source range `start`–`end` ends up in the exported video,
-/// given the placed segments (from clean_segments): one output range per
-/// clip showing part of it. Mirrors timelineRanges in src/utils/clips.js.
-pub fn output_ranges(segments: &[Segment], start: f64, end: f64) -> Vec<(f64, f64)> {
-    let mut out: Vec<(f64, f64)> = Vec::new();
-    for s in segments {
-        let offset = s.at();
-        let (a, b) = (start.max(s.start), end.min(s.end));
-        if b - a > 0.001 {
-            let range = (offset + a - s.start, offset + b - s.start);
-            // Pieces that touch across a cut become one range
-            match out.last_mut() {
-                Some(last) if (range.0 - last.1).abs() < 0.001 => last.1 = range.1,
-                _ => out.push(range),
-            }
-        }
-    }
-    out
-}
-
-/// Caption font size as a fraction of the frame height (as in the preview).
-fn caption_scale(size: &str) -> f64 {
-    match size {
-        "small" => 0.045,
-        "large" => 0.09,
-        _ => 0.065,
-    }
-}
-
-/// How many characters fit on one caption line: drawtext never wraps, so
-/// captions are wrapped to 90% of the frame width (average glyph ≈ 0.55 em).
-/// Kept in step with captionMaxChars in src/utils/videoEdit.js.
-pub fn caption_max_chars(frame_w: u32, frame_h: u32, size: &str) -> usize {
-    let glyph = 0.55 * frame_h as f64 * caption_scale(size);
-    ((0.9 * frame_w as f64 / glyph).floor() as usize).max(8)
-}
-
-/// Word-wrap `text` to `max` characters per line, keeping the user's line
-/// breaks and splitting words that are longer than a line.
-/// Kept in step with wrapCaption in src/utils/videoEdit.js.
-pub fn wrap_text(text: &str, max: usize) -> String {
-    let mut lines: Vec<String> = Vec::new();
-    for paragraph in text.trim().lines() {
-        let mut line = String::new();
-        for word in paragraph.split_whitespace() {
-            let mut word: Vec<char> = word.chars().collect();
-            while word.len() > max {
-                if !line.is_empty() {
-                    lines.push(std::mem::take(&mut line));
-                }
-                lines.push(word.drain(..max).collect());
-            }
-            let word: String = word.into_iter().collect();
-            if word.is_empty() {
-                continue;
-            }
-            if !line.is_empty() && line.chars().count() + 1 + word.chars().count() > max {
-                lines.push(std::mem::take(&mut line));
-            }
-            if !line.is_empty() {
-                line.push(' ');
-            }
-            line.push_str(&word);
-        }
-        lines.push(line);
-    }
-    lines.join("\n")
-}
-
-/// The frame captions are drawn on: the source picture, or the 9:16 frame
-/// for vertical exports (captions sit on the frame, not the letterboxed video).
-fn caption_frame(job: &ExportJob, info: &VideoInfo) -> (u32, u32) {
-    if job.size == "vertical" { (1080, 1920) } else { (info.width.max(1), info.height.max(1)) }
-}
-
-/// Each caption's text as drawn: wrapped to fit the frame.
-fn caption_texts(job: &ExportJob, info: &VideoInfo) -> Vec<String> {
-    let (w, h) = caption_frame(job, info);
-    job.titles.iter().map(|t| wrap_text(&t.text, caption_max_chars(w, h, &t.size))).collect()
-}
-
-/// drawtext can centre each line of a multi-line caption from ffmpeg 6.1;
-/// older builds draw them left-aligned rather than fail.
-fn drawtext_can_center() -> bool {
-    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SUPPORTED.get_or_init(|| {
-        Command::new("ffmpeg")
-            .args(["-hide_banner", "-h", "filter=drawtext"])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).contains("text_align"))
-            .unwrap_or(false)
-    })
-}
-
-/// A path inside a quoted filter option: the filtergraph parser removes
-/// the quotes, then drawtext splits options at ':' and unescapes '\'.
-fn filter_path(path: &Path) -> Result<String> {
-    let path = path.to_string_lossy();
-    if path.contains('\'') {
-        return Err(format!("The temporary text file path is unusable: {}", path));
-    }
-    Ok(format!("'{}'", path.replace('\\', "\\\\").replace(':', "\\:")))
-}
-
-/// Filters applied to the joined video before encoding: the output size
-/// and the captions. `text_files` holds each caption's (wrapped) text:
-/// drawtext reads it from a file, so no character needs escaping.
-fn picture_filters(job: &ExportJob, info: &VideoInfo, segments: &[Segment], text_files: &[PathBuf]) -> Result<Vec<String>> {
-    let (_, frame_h) = caption_frame(job, info);
-    // Padding and line spacing take whole pixels, not expressions
-    let unit = |fraction: f64| ((frame_h as f64 * fraction).round() as u32).max(1);
-    let align = if drawtext_can_center() { ":text_align=C" } else { "" };
-    let mut captions = Vec::new();
-    for (title, file) in job.titles.iter().zip(text_files) {
-        let ranges = if job.titles_on_timeline {
-            if title.end - title.start > 0.001 { vec![(title.start.max(0.0), title.end)] } else { vec![] }
-        } else {
-            output_ranges(segments, title.start, title.end)
-        };
-        if title.text.trim().is_empty() || ranges.is_empty() {
-            continue;
-        }
-        let enable = ranges.iter().map(|(a, b)| format!("between(t,{:.3},{:.3})", a, b)).collect::<Vec<_>>().join("+");
-        let y = match title.position.as_str() { "top" => "h*0.06", "center" => "(h-text_h)/2", _ => "h*0.94-text_h" };
-        captions.push(format!(
-            "drawtext=textfile={}:expansion=none{}:fontcolor=white:fontsize=h*{}:x=(w-text_w)/2:y={}:box=1:boxcolor=black@0.55:boxborderw={}:line_spacing={}:enable='{}'",
-            filter_path(file)?, align, caption_scale(&title.size), y, unit(0.012), unit(0.01), enable
-        ));
-    }
-    let size = match job.size.as_str() {
+/// The output size filter: none (original), a smaller height, or the
+/// video centred on a 1080×1920 frame (vertical).
+fn size_filter(job: &ExportJob) -> Result<Option<String>> {
+    Ok(match job.size.as_str() {
         "original" | "" => None,
         "1080" | "720" | "480" => Some(format!("scale=-2:'min({},ih)':flags=lanczos", job.size)),
         "vertical" => Some(
             "scale=1080:1920:force_original_aspect_ratio=decrease:flags=lanczos,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1".into(),
         ),
         other => return Err(format!("Unsupported output size: {}", other)),
-    };
-    // Vertical: captions go on the 9:16 frame, so draw them after padding;
-    // otherwise draw them at full size, then scale
-    Ok(match (job.size.as_str(), size) {
-        ("vertical", Some(size)) => std::iter::once(size).chain(captions).collect(),
-        (_, size) => captions.into_iter().chain(size).collect(),
     })
+}
+
+const ANIMATIONS: [&str; 8] = ["none", "fade", "slide-up", "slide-down", "slide-left", "slide-right", "pop", "reveal"];
+
+/// The filters for one caption: the chain applied to its (looped) image,
+/// and the overlay that places it on the picture. Animations mirror
+/// animationAt in src/utils/textStyle.js: `p` goes 0→1 over the animation
+/// (in) and 1→0 (out); slides move by 10% (sideways) or 8% (up/down) of
+/// the frame with an ease-out, pop grows from half size, reveal wipes
+/// left to right, and all but reveal fade.
+pub fn caption_filters(title: &Title) -> (String, String) {
+    let (start, end) = (title.start.max(0.0), title.end);
+    let d = title.anim_duration.min((end - start) / 2.0).max(0.0);
+    let kind = |k: &str| if d > 0.001 && ANIMATIONS.contains(&k) { k.to_string() } else { "none".to_string() };
+    // Progress of the animation in and out at time `t` (an expression variable)
+    let progress = |t: &str, out: bool| {
+        if out { format!("clip(({:.3}-{})/{:.3},0,1)", end, t, d) } else { format!("clip(({}-{:.3})/{:.3},0,1)", t, start, d) }
+    };
+    let parts = [(kind(&title.anim_in), false), (kind(&title.anim_out), true)];
+    let mut chain = format!("setpts=PTS-STARTPTS+{:.3}/TB,format=rgba", start);
+    let (mut dx, mut dy, mut scale, mut reveal) = (String::new(), String::new(), Vec::new(), Vec::new());
+    for (k, out) in &parts {
+        let rest = format!("pow(1-{},3)", progress("t", *out)); // 1 - ease-out
+        match k.as_str() {
+            "slide-up" => dy.push_str(&format!("+0.08*main_h*{}", rest)),
+            "slide-down" => dy.push_str(&format!("-0.08*main_h*{}", rest)),
+            "slide-left" => dx.push_str(&format!("+0.1*main_w*{}", rest)),
+            "slide-right" => dx.push_str(&format!("-0.1*main_w*{}", rest)),
+            "pop" => scale.push(format!("(1-0.5*{})", rest)),
+            // geq calls the time T
+            "reveal" => reveal.push(progress("T", *out)),
+            _ => {}
+        }
+    }
+    if !reveal.is_empty() {
+        let shown = reveal.iter().fold(String::from("1"), |acc, r| format!("min({},{})", acc, r));
+        chain.push_str(&format!(",geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*lte(X,W*{})'", shown));
+    }
+    if !scale.is_empty() {
+        let s = scale.join("*");
+        chain.push_str(&format!(",scale=w='max(1,iw*{s})':h='max(1,ih*{s})':eval=frame"));
+    }
+    let fades = |k: &str| !matches!(k, "none" | "reveal");
+    if fades(&parts[0].0) {
+        chain.push_str(&format!(",fade=t=in:st={:.3}:d={:.3}:alpha=1", start, d));
+    }
+    if fades(&parts[1].0) {
+        chain.push_str(&format!(",fade=t=out:st={:.3}:d={:.3}:alpha=1", end - d, d));
+    }
+    let overlay = format!(
+        "overlay=x='{:.1}-overlay_w/2{}':y='{:.1}-overlay_h/2{}':eval=frame:eof_action=pass",
+        title.x, dx, title.y, dy
+    );
+    (chain, overlay)
+}
+
+/// Decode a caption's PNG (a data: URL or plain base64).
+fn caption_png(title: &Title) -> Result<Vec<u8>> {
+    use base64::Engine;
+    let data = title.image.split_once("base64,").map(|(_, d)| d).unwrap_or(&title.image);
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(data.trim())
+        .map_err(|e| format!("A caption's picture is damaged ({}) — edit the caption and try again", e))?;
+    if !png.starts_with(b"\x89PNG") {
+        return Err("A caption's picture is not a PNG — edit the caption and try again".into());
+    }
+    Ok(png)
+}
+
+/// The captions that are exported: shown for some time, with a picture.
+fn shown_titles(job: &ExportJob) -> Vec<&Title> {
+    job.titles.iter().filter(|t| t.end - t.start.max(0.0) > 0.01 && !t.image.is_empty()).collect()
 }
 
 /// The running export (at most one), so it can be cancelled.
@@ -588,7 +533,7 @@ pub fn clean_segments(segments: &[Segment], duration: f64) -> Result<Vec<Segment
 }
 
 /// ffmpeg arguments that export the kept segments joined together.
-pub fn export_args(job: &ExportJob, info: &VideoInfo, segments: &[Segment], text_files: &[PathBuf], output: &str) -> Result<Vec<String>> {
+pub fn export_args(job: &ExportJob, info: &VideoInfo, segments: &[Segment], caption_files: &[PathBuf], output: &str) -> Result<Vec<String>> {
     let audio = info.has_audio && !job.remove_audio && job.format != "gif";
     let pieces = pieces(segments);
     let n = pieces.len();
@@ -705,8 +650,30 @@ pub fn export_args(job: &ExportJob, info: &VideoInfo, segments: &[Segment], text
     }
     // From here on, "audio" means the export has a sound track
     let audio = audio || !music.is_empty();
-    let picture = picture_filters(job, info, segments, text_files)?;
-    filter.push_str(&format!(";[vj]{}[vc]", if picture.is_empty() { "null".to_string() } else { picture.join(",") }));
+    // Picture: the output size and the captions. Captions are drawn for the
+    // output frame: on the 9:16 frame for vertical exports (so after
+    // padding), otherwise at the video's size (so before scaling)
+    let size = size_filter(job)?;
+    let vertical = job.size == "vertical";
+    let mut picture = String::from("[vj]");
+    if let (true, Some(size)) = (vertical, &size) {
+        filter.push_str(&format!(";[vj]{}[vf]", size));
+        picture = "[vf]".into();
+    }
+    let fps = format!("{:.3}", (info.fps * 1000.0).round() / 1000.0);
+    for (k, (title, file)) in shown_titles(job).into_iter().zip(caption_files).enumerate() {
+        // The image, repeated for as long as the caption is shown
+        let len = format!("{:.3}", title.end - title.start.max(0.0));
+        args.extend(["-loop".into(), "1".into(), "-framerate".into(), fps.clone(), "-t".into(), len, "-i".into(), file.to_string_lossy().to_string()]);
+        let (chain, overlay) = caption_filters(title);
+        filter.push_str(&format!(";[{}:v]{}[t{}];{}[t{}]{}[o{}]", input, chain, k, picture, k, overlay, k));
+        picture = format!("[o{}]", k);
+        input += 1;
+    }
+    match (vertical, size) {
+        (false, Some(size)) => filter.push_str(&format!(";{}{}[vc]", picture, size)),
+        _ => filter.push_str(&format!(";{}null[vc]", picture)),
+    }
 
     match job.format.as_str() {
         "gif" => {
@@ -758,29 +725,29 @@ pub fn export_args(job: &ExportJob, info: &VideoInfo, segments: &[Segment], text
     Ok(args)
 }
 
-/// Each title's text in its own file for drawtext, removed when dropped.
+/// Each caption's picture in its own file for ffmpeg, removed when dropped.
 struct TitleFiles {
     dir: Option<PathBuf>,
     paths: Vec<PathBuf>,
 }
 
 impl TitleFiles {
-    /// Write each text to its own file in a new private directory under
+    /// Write each picture to its own file in a new private directory under
     /// `base`. The name is random and the directory must not exist yet, so
     /// another user can't plant it (or symlinks in it) beforehand.
-    fn write(base: &Path, texts: &[String]) -> Result<Self> {
+    fn write(base: &Path, images: &[Vec<u8>]) -> Result<Self> {
         use std::os::unix::fs::DirBuilderExt;
-        if texts.is_empty() {
+        if images.is_empty() {
             return Ok(Self { dir: None, paths: Vec::new() });
         }
-        let fail = |e: std::io::Error| format!("Could not prepare the text overlays: {}", e);
+        let fail = |e: std::io::Error| format!("Could not prepare the captions: {}", e);
         let dir = base.join(format!("linux-capture-titles-{}", crate::media_server::random_token().map_err(fail)?));
         std::fs::DirBuilder::new().mode(0o700).create(&dir).map_err(fail)?;
         // Owned before writing, so a failure part-way still cleans up
         let mut files = Self { dir: Some(dir.clone()), paths: Vec::new() };
-        for (i, text) in texts.iter().enumerate() {
-            let path = dir.join(format!("{}.txt", i));
-            std::fs::write(&path, text).map_err(fail)?;
+        for (i, image) in images.iter().enumerate() {
+            let path = dir.join(format!("{}.png", i));
+            std::fs::write(&path, image).map_err(fail)?;
             files.paths.push(path);
         }
         Ok(files)
@@ -827,8 +794,9 @@ pub fn run_export(
     }
     let tmp = temp_output(&job.output);
     // ffmpeg picks the muxer from the extension; ".exporting" has none
-    let texts = TitleFiles::write(&std::env::temp_dir(), &caption_texts(job, &info))?;
-    let mut args = export_args(job, &info, &segments, &texts.paths, &tmp.to_string_lossy())?;
+    let pngs = shown_titles(job).into_iter().map(caption_png).collect::<Result<Vec<_>>>()?;
+    let captions = TitleFiles::write(&std::env::temp_dir(), &pngs)?;
+    let mut args = export_args(job, &info, &segments, &captions.paths, &tmp.to_string_lossy())?;
     let muxer = match job.format.as_str() { "gif" => "gif", "webm" => "webm", _ => "mp4" };
     let out = args.pop().unwrap();
     args.extend(["-f".into(), muxer.into(), out]);
@@ -1186,32 +1154,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn captions_wrap_to_the_frame() {
-        assert_eq!(wrap_text("one two three four", 9), "one two\nthree\nfour");
-        assert_eq!(wrap_text("  keep\nmy   breaks ", 20), "keep\nmy breaks");
-        assert_eq!(wrap_text("abcdefghijkl x", 5), "abcde\nfghij\nkl x");
-        // A 1280×720 frame fits ~50 medium characters; a vertical frame fewer
-        assert_eq!(caption_max_chars(1280, 720, "medium"), 44);
-        assert!(caption_max_chars(1080, 1920, "medium") < 20);
-        assert_eq!(caption_max_chars(100, 1000, "large"), 8);
+    /// A w×h PNG of one colour, as a data: URL like the editor sends.
+    fn png_data_url(dir: &Path, w: u32, h: u32) -> String {
+        use base64::Engine;
+        let path = dir.join(format!("caption-{}x{}.png", w, h));
+        let status = Command::new("ffmpeg")
+            .args(["-loglevel", "error", "-y", "-f", "lavfi", "-i", &format!("color=white:s={}x{}", w, h), "-frames:v", "1"])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(std::fs::read(&path).unwrap()))
     }
 
     #[test]
-    fn caption_files_work_from_any_temp_folder() {
-        if !ffmpeg_available() {
-            return;
-        }
-        // ':' and '\' in the path must not break the filter
+    fn caption_animations_become_filters() {
+        let title = |a: &str, b: &str| Title { image: String::new(), start: 1.0, end: 3.0, x: 100.0, y: 50.0, anim_in: a.into(), anim_out: b.into(), anim_duration: 0.5 };
+        let (chain, overlay) = caption_filters(&title("none", "none"));
+        assert_eq!(chain, "setpts=PTS-STARTPTS+1.000/TB,format=rgba");
+        assert_eq!(overlay, "overlay=x='100.0-overlay_w/2':y='50.0-overlay_h/2':eval=frame:eof_action=pass");
+        let (chain, _) = caption_filters(&title("fade", "fade"));
+        assert!(chain.ends_with(",fade=t=in:st=1.000:d=0.500:alpha=1,fade=t=out:st=2.500:d=0.500:alpha=1"), "{}", chain);
+        let (chain, overlay) = caption_filters(&title("slide-up", "slide-left"));
+        assert!(overlay.contains("y='50.0-overlay_h/2+0.08*main_h*pow(1-clip((t-1.000)/0.500,0,1),3)'"), "{}", overlay);
+        assert!(overlay.contains("+0.1*main_w*pow(1-clip((3.000-t)/0.500,0,1),3)"), "{}", overlay);
+        assert!(chain.contains("fade=t=in") && chain.contains("fade=t=out"));
+        let (chain, _) = caption_filters(&title("pop", "reveal"));
+        assert!(chain.contains(",scale=w='max(1,iw*(1-0.5*pow(1-clip((t-1.000)/0.500,0,1),3)))'"), "{}", chain);
+        assert!(chain.contains("lte(X,W*min(1,clip((3.000-T)/0.500,0,1)))"), "{}", chain);
+        assert!(!chain.contains("fade=t=out"), "reveal doesn't fade");
+        // Unknown animations and zero durations are ignored
+        let (chain, _) = caption_filters(&Title { anim_duration: 0.0, ..title("pop", "fade") });
+        assert_eq!(chain, "setpts=PTS-STARTPTS+1.000/TB,format=rgba");
+        let (chain, _) = caption_filters(&title("spin';x", "none"));
+        assert_eq!(chain, "setpts=PTS-STARTPTS+1.000/TB,format=rgba");
+        // A short caption gets shorter animations (half its length at most)
+        let (chain, _) = caption_filters(&Title { end: 1.4, ..title("fade", "none") });
+        assert!(chain.contains("d=0.200"), "{}", chain);
+    }
+
+    #[test]
+    fn caption_pictures_are_checked_and_cleaned_up() {
+        let bad = Title { image: "data:image/png;base64,@@@".into(), ..Default::default() };
+        assert!(caption_png(&bad).unwrap_err().contains("damaged"));
+        let not_png = Title { image: "aGVsbG8=".into(), ..Default::default() };
+        assert!(caption_png(&not_png).unwrap_err().contains("not a PNG"));
         let base = std::env::temp_dir().join(format!("lc a:b\\c,d;e-{}", std::process::id()));
         std::fs::create_dir_all(&base).unwrap();
-        let files = TitleFiles::write(&base, &["Hello".to_string()]).unwrap();
-        let filter = format!("drawtext=textfile={}:expansion=none", filter_path(&files.paths[0]).unwrap());
-        let out = Command::new("ffmpeg")
-            .args(["-loglevel", "error", "-f", "lavfi", "-i", "color=black:s=160x90:d=0.1", "-vf", &filter, "-frames:v", "1", "-f", "null", "-"])
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let files = TitleFiles::write(&base, &[b"\x89PNG".to_vec()]).unwrap();
         // The directory is private and removed with the files
         use std::os::unix::fs::PermissionsExt;
         let dir = files.dir.clone().unwrap();
@@ -1219,24 +1209,6 @@ mod tests {
         drop(files);
         assert!(!dir.exists());
         std::fs::remove_dir_all(&base).ok();
-    }
-
-    #[test]
-    fn titles_follow_the_cuts() {
-        let segs = clean_segments(&[Segment { start: 0.0, end: 2.0, at: None }, Segment { start: 5.0, end: 8.0, at: None }], 10.0).unwrap();
-        // Spans the cut: one continuous output range
-        assert_eq!(output_ranges(&segs, 1.0, 6.0), vec![(1.0, 3.0)]);
-        // Inside the second part: shifted by the 3 s that were removed
-        assert_eq!(output_ranges(&segs, 6.0, 7.0), vec![(3.0, 4.0)]);
-        // Entirely in the removed part: not shown at all
-        assert!(output_ranges(&segs, 2.5, 4.5).is_empty());
-        // Two separate pieces stay separate
-        let segs = clean_segments(&[Segment { start: 0.0, end: 1.0, at: None }, Segment { start: 2.0, end: 3.0, at: None }, Segment { start: 4.0, end: 5.0, at: None }], 10.0).unwrap();
-        assert_eq!(output_ranges(&segs, 0.5, 2.5), vec![(0.5, 1.5)]);
-        assert_eq!(output_ranges(&segs, 0.5, 4.5).len(), 1);
-        // A moved clip takes its captions with it
-        let moved = clean_segments(&[Segment { start: 4.0, end: 6.0, at: Some(0.0) }, Segment { start: 0.0, end: 4.0, at: Some(3.0) }], 10.0).unwrap();
-        assert_eq!(output_ranges(&moved, 3.0, 5.0), vec![(0.0, 1.0), (6.0, 7.0)]);
     }
 
     #[test]
@@ -1264,19 +1236,25 @@ mod tests {
             run_export(&job, &state, |_| {}).unwrap_or_else(|e| panic!("{}: {}", name, e));
             output
         };
-        // Characters that would break a filter if passed inline
-        let tricky = "It's 100% done: a\\b; [x], 'quoted'";
-        let title = |position: &str| Title { text: tricky.into(), start: 0.5, end: 1.5, position: position.into(), size: "large".into() };
+        // A white box, centred on the frame, from 0.5 s to 1.5 s, popping in
+        let image = png_data_url(&dir, 120, 60);
+        let title = |anim: &str| Title { image: image.clone(), start: 0.5, end: 1.5, x: 160.0, y: 120.0, anim_in: anim.into(), anim_out: "fade".into(), anim_duration: 0.4 };
         let plain = export("plain.mp4", "mp4", "original", vec![]);
-        let titled = export("titled.mp4", "mp4", "original", vec![title("top")]);
-        // The text is in the picture while it is shown, and gone after
-        assert!(mean_abs_diff(&gray(&titled, 1.0), &gray(&plain, 1.0)) > 2.0, "no text burned in");
-        assert!(mean_abs_diff(&gray(&titled, 3.0), &gray(&plain, 3.0)) < 1.0, "text shown too long");
-        // Every format accepts the overlay; the text files are cleaned up
-        export("titled.gif", "gif", "original", vec![title("center")]);
-        export("titled.webm", "webm", "original", vec![title("bottom")]);
+        let titled = export("titled.mp4", "mp4", "original", vec![title("pop")]);
+        // The caption is in the picture while it is shown, and gone after
+        let shown = mean_abs_diff(&gray(&titled, 1.0), &gray(&plain, 1.0));
+        assert!(shown > 2.0, "no caption burned in");
+        assert!(mean_abs_diff(&gray(&titled, 0.3), &gray(&plain, 0.3)) < 1.0, "caption shown too early");
+        assert!(mean_abs_diff(&gray(&titled, 3.0), &gray(&plain, 3.0)) < 1.0, "caption shown too long");
+        // Half-way through popping in, it is smaller and fainter
+        let popping = mean_abs_diff(&gray(&titled, 0.62), &gray(&plain, 0.62));
+        assert!(popping > 0.1 && popping < shown * 0.8, "not animated: {} vs {}", popping, shown);
+        // Every format and animation works; the pictures are cleaned up
+        export("titled.gif", "gif", "original", vec![title("reveal")]);
+        export("titled.webm", "webm", "original", vec![title("slide-left"), title("slide-up")]);
+        export("vertical-titled.mp4", "mp4", "vertical", vec![title("fade")]);
         let leftovers = || std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("linux-capture-titles-")).count();
-        assert_eq!(leftovers(), 0, "caption text files left behind");
+        assert_eq!(leftovers(), 0, "caption pictures left behind");
 
         // Size presets keep the aspect ratio and never upscale; vertical pads to 9:16
         let small = export("small.mp4", "mp4", "1080", vec![]);

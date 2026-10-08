@@ -49,25 +49,6 @@ export function locate(clips, t) {
   return { gap: true, next: list.find((c) => c.at > t - EPS) || null }
 }
 
-/**
- * Where the source range [start, end) appears on the timeline: one range
- * per clip showing part of it, merged where they touch. Mirrors
- * output_ranges in src-tauri/src/video.rs (used for captions).
- */
-export function timelineRanges(clips, start, end) {
-  const out = []
-  for (const c of sorted(clips)) {
-    const a = Math.max(start, c.start)
-    const b = Math.min(end, c.end)
-    if (b - a <= EPS) continue
-    const range = { start: c.at + a - c.start, end: c.at + b - c.start }
-    const last = out[out.length - 1]
-    if (last && Math.abs(range.start - last.end) < EPS) last.end = range.end
-    else out.push(range)
-  }
-  return out
-}
-
 /** Pack the clips to the left, keeping their order (no gaps). */
 export function closeGaps(clips) {
   let cursor = 0

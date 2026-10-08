@@ -7,6 +7,7 @@ import { Toggle } from './components/ui/Toggle'
 import { Timeline } from './components/VideoEditor/Timeline'
 import { TitlePreview, TitlesPanel } from './components/VideoEditor/TextOverlays'
 import { addTrack, audioEnd, defaultTracks, exportAudio, fadeGain, newAudioClip, removeTrack } from './utils/tracks'
+import { exportTitles } from './utils/textStyle'
 import { useTauriEvent } from './hooks/useTauriEvent'
 import { hideWindow } from './utils/windows'
 import { explainError } from './utils/errors'
@@ -609,7 +610,8 @@ function VideoEditorWindow() {
           titlesOnTimeline: true,
           audioClips: exportAudio(tracks, audioClips),
           videoVolume: mainTrack.muted ? 0 : mainTrack.volume,
-          titles: titles.map(({ text, start, end, position, size }) => ({ text, start, end, position, size })),
+          // Each caption as a picture for the output frame, like the preview
+          titles: exportTitles(titles, frame.width, frame.height),
           size: exportOpts.size,
           format: exportOpts.format,
           quality: exportOpts.quality,
@@ -798,7 +800,16 @@ function VideoEditorWindow() {
               ))}
               {/* Gaps play as black, like the export */}
               {here.gap && <div className="absolute inset-0 bg-black pointer-events-none" />}
-              <TitlePreview titles={titles} time={time} {...frameBox} frameW={frame.width} frameH={frame.height} />
+              <TitlePreview
+                titles={titles}
+                time={time}
+                {...frameBox}
+                frameW={frame.width}
+                frameH={frame.height}
+                selectedId={selectedTitle}
+                onSelect={(id) => { setSelected({ kind: 'title', id }); setFocusTitle(null) }}
+                onMove={(id, pos, done) => (done ? say('Caption moved') : updateTitle(id, pos))}
+              />
               {!playing && !playbackError && (
                 <button
                   type="button"
@@ -921,7 +932,7 @@ function VideoEditorWindow() {
           </div>
 
           {/* ── Side panel: details + export ── */}
-          <aside className="w-72 flex-shrink-0 border-l border-white/10 bg-slate-900/60 p-4 flex flex-col gap-4 overflow-y-auto">
+          <aside className="w-80 flex-shrink-0 border-l border-white/10 bg-slate-900/60 p-4 flex flex-col gap-4 overflow-y-auto">
             <section className="space-y-1.5">
               <h3 className="text-xs font-semibold uppercase tracking-widest text-slate-400">Result</h3>
               <p className="text-2xl font-bold font-mono tabular-nums">{formatTimecode(resultLength)}</p>
@@ -1014,7 +1025,9 @@ function VideoEditorWindow() {
               <TitlesPanel
                 titles={titles}
                 selection={selection}
+                selectedId={selectedTitle}
                 focusId={focusTitle}
+                onSelect={(id) => { setSelected({ kind: 'title', id }); setFocusTitle(null) }}
                 onChange={updateTitle}
                 onRemove={removeTitle}
                 onSeek={seek}
