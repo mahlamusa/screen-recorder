@@ -4,7 +4,7 @@ import { open as openUrl } from '@tauri-apps/plugin-shell'
 import { MaterialSymbol } from '../ui/MaterialSymbol'
 import { explainErrorShort } from '../../utils/errors'
 
-const REPO_URL = 'https://github.com/conflated-solutions/screen-recorder'
+const REPO_URL = 'https://github.com/mahlamusa/screen-recorder'
 
 export function About() {
   const [version, setVersion] = useState(null)
@@ -149,7 +149,7 @@ export function About() {
             <div>
               <h4 className="font-semibold">License</h4>
               <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-                Linux Capture is released under the MIT License. You are free to use, modify, and distribute this software.
+                ScreenCapture (formerly Linux Capture) is released under the GNU General Public License v3.0. You are free to use, modify, and distribute this software under the terms of the license.
               </p>
             </div>
           </div>
