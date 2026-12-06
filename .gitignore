@@ -31,3 +31,9 @@ yarn-error.log*
 
 # Rust build artifacts at project root
 *.rlib
+
+# Local specifications (kept out of the repo)
+.specs/
+
+# Agent skill scratch
+.tmp/
