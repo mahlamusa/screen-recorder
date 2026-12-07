@@ -122,13 +122,26 @@
         "depends": [
           "ffmpeg",
           "libayatana-appindicator3-1"
-        ]
+        ],
+        "files": {
+          "/usr/share/linux-capture/print-screen-setup.sh": "bundle/linux/print-screen-setup.sh",
+          "/usr/share/applications/linux-capture-screenshot.desktop": "bundle/linux/linux-capture-screenshot.desktop"
+        },
+        "postInstallScript": "bundle/linux/deb-postinst",
+        "preRemoveScript": "bundle/linux/deb-prerm",
+        "postRemoveScript": "bundle/linux/deb-postrm"
       },
       "rpm": {
         "depends": [
           "ffmpeg",
           "libappindicator-gtk3"
-        ]
+        ],
+        "files": {
+          "/usr/share/linux-capture/print-screen-setup.sh": "bundle/linux/print-screen-setup.sh",
+          "/usr/share/applications/linux-capture-screenshot.desktop": "bundle/linux/linux-capture-screenshot.desktop"
+        },
+        "postInstallScript": "bundle/linux/rpm-postinstall",
+        "preRemoveScript": "bundle/linux/rpm-preremove"
       }
     }
   }

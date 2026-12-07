@@ -24,6 +24,21 @@
 - **Encoder choice** — software (libx264) and hardware (VAAPI / NVENC; AMF & QSV planned for Windows)
 - **Pause/resume** — segment-based recording merged into a single file on stop
 
+## Screenshots
+
+| | |
+|---|---|
+| ![Main window — screenshot mode](screenshots/01-main-screenshot.png) | ![Main window — screen recording](screenshots/02-main-recording.png) |
+| Screenshot capture with window/screen/region selection and webcam overlay | Screen recording with delay picker, audio sources and overlay controls |
+| ![Settings — General](screenshots/03-settings-general.png) | ![Settings — Video Quality](screenshots/04-settings-video-quality.png) |
+| General recording preferences and shortcuts summary | Resolution, frame rate, bitrate, format and hardware encoder |
+| ![Settings — Shortcuts](screenshots/05-settings-shortcuts.png) | ![Settings — Storage](screenshots/06-settings-storage.png) |
+| Rebindable global keyboard shortcuts | Save location, auto-save and disk space management |
+| ![Settings — Audio](screenshots/07-settings-audio.png) | ![Settings — About](screenshots/08-settings-about.png) |
+| System audio, microphone and boost controls | Version, license and update checks |
+| ![Region selector](screenshots/09-region-selector.png) | ![Screenshot editor](screenshots/10-screenshot-editor.png) |
+| Drag-to-select capture region on any monitor | Annotate screenshots with pen, shapes, text and highlights |
+
 ## Tech Stack
 
 | Layer | Technology |
@@ -58,9 +73,51 @@ npm run tauri dev
 # Production frontend build
 npm run build
 
-# Full desktop bundle (.deb / .rpm / AppImage)
-npm run tauri build
+# Full desktop bundle (.deb / .rpm / AppImage), collected into ./releases/
+npm run release
 ```
+
+Raw bundler output also stays under `src-tauri/target/release/bundle/`; the
+installable artifacts are copied to the gitignored `releases/` folder.
+
+### Print Screen as the screenshot key (optional)
+
+The packages ship a standalone helper, `print-screen-setup.sh`, that binds the
+**Print** key to `linux-capture --screenshot` (launching the app if needed) —
+the desktop's own screenshot shortcuts keep working via their modifier
+combinations.
+
+- **.deb** — an install-time option: terminal installs ask whether Print
+  Screen should open Linux Capture (off by default; unattended/GUI installs
+  are never prompted). To opt in non-interactively, run after installing:
+  ```bash
+  sh /usr/share/linux-capture/print-screen-setup.sh install
+  ```
+- **.rpm** — the post-install message points to the same opt-in.
+- **AppImage / running from source** — run the helper yourself:
+  ```bash
+  sh src-tauri/bundle/linux/print-screen-setup.sh install   # undo: ... remove
+  ```
+
+GNOME, Cinnamon and XFCE are configured automatically; the previous binding
+is restored on package removal (or with `... remove`). KDE Plasma and other
+desktops get exact manual steps printed instead. While the app is running,
+its own rebindable global shortcuts (Settings → Shortcuts) work independently
+of this system keybinding.
+
+### Release tooling
+
+Standalone scripts extracted from the Windows-support release pipeline
+([#9](https://github.com/mahlamusa/screen-recorder/issues/9)) — usable locally
+and in CI:
+
+```bash
+scripts/check-version.sh [vX.Y.Z]   # manifests must agree (and match the tag)
+scripts/fetch-ffmpeg.sh [--check]   # pinned Windows ffmpeg + SHA256 verify
+```
+
+`fetch-ffmpeg.sh` downloads the build pinned in `src-tauri/windows/ffmpeg.*`,
+verifies its SHA256 and extracts `ffmpeg.exe`/`ffprobe.exe` for NSIS bundling.
 
 ## Testing
 
@@ -83,7 +140,7 @@ src-tauri/            Rust backend (Tauri commands, ffmpeg recorder, X11/window
                       management, media server, video editor engine)
 stitch/               UI design references
 docs/                 Project docs (incl. naming due diligence)
-scripts/              Setup and integration-test scripts
+scripts/              Setup, integration-test and release-tooling scripts
 .specs/               Local specifications (gitignored; Windows spec lives here)
 ```
 

@@ -9,6 +9,7 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "setup": "bash scripts/install-deps.sh",
+    "release": "bash scripts/build-release.sh",
     "test": "vitest run"
   },
   "dependencies": {

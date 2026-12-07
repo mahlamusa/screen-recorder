@@ -1,0 +1,11 @@
+#!/bin/sh
+# postrm: configuration cleanup only (dpkg has already removed the package
+# files by this point — binding undo lives in prerm).
+
+set -e
+
+if [ "${1:-}" = "purge" ]; then
+    rm -rf /var/lib/linux-capture
+fi
+
+exit 0

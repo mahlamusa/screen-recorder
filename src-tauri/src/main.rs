@@ -2030,12 +2030,59 @@ fn shutdown_recording(app: &AppHandle) {
     }
 }
 
+// ── External triggers (CLI args / second instance) ───────────────────────────
+//
+// The desktop Print Screen keybinding installed by the .deb/.rpm launches
+// `linux-capture --screenshot`. A trigger can arrive before the webview has
+// loaded (fresh launch) or while it runs (single-instance forward), so it is
+// queued here; the frontend picks it up via `consume_external_trigger` and
+// also reacts to the `external_trigger` event for late arrivals.
+#[derive(Default)]
+struct ExternalTrigger(Mutex<Option<String>>);
+
+fn queue_external_trigger(trigger: &str, app: &AppHandle) {
+    if let Some(state) = app.try_state::<ExternalTrigger>() {
+        if let Ok(mut pending) = state.0.lock() {
+            *pending = Some(trigger.to_string());
+        }
+    }
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.emit("external_trigger", trigger);
+    }
+}
+
+#[tauri::command]
+fn consume_external_trigger(state: State<'_, ExternalTrigger>) -> Option<String> {
+    state.0.lock().ok().and_then(|mut pending| pending.take())
+}
+
+/// Trigger named by a CLI argument, e.g. `--screenshot`.
+fn cli_trigger(arg: &str) -> Option<&'static str> {
+    match arg {
+        "--screenshot" => Some("screenshot"),
+        _ => None,
+    }
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        // A keybinding press while the app already runs forwards to the
+        // running instance instead of starting a second one.
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            if let Some(trigger) = argv.iter().find_map(|a| cli_trigger(a)) {
+                queue_external_trigger(trigger, app);
+            }
+        }))
         .setup(|app| {
+            app.manage(ExternalTrigger::default());
+            // Fresh launch from the Print Screen keybinding: queue it for the
+            // frontend (the webview may not have finished loading yet).
+            if let Some(trigger) = std::env::args().skip(1).find_map(|a| cli_trigger(&a)) {
+                queue_external_trigger(trigger, app.handle());
+            }
             app.manage(Mutex::new(RecordingState::default()));
             #[cfg(target_os = "linux")]
             for window in app.webview_windows().values() {
@@ -2073,6 +2120,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            consume_external_trigger,
             take_screenshot,
             take_screenshot_region,
             take_screenshot_window,

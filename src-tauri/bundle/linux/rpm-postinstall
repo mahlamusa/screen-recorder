@@ -1,0 +1,10 @@
+# rpm %post — non-interactive. Point the user at the opt-in helper instead of
+# asking questions (GUI package managers run scriptlets without a terminal).
+if [ "$1" = "1" ]; then
+    echo ""
+    echo "Optional: make the Print Screen key open Linux Capture by running,"
+    echo "as your desktop user:"
+    echo "  sh /usr/share/linux-capture/print-screen-setup.sh install"
+    echo "Undo later with: .../print-screen-setup.sh remove"
+fi
+exit 0
