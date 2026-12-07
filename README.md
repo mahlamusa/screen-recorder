@@ -62,6 +62,45 @@ npm run build
 npm run tauri build
 ```
 
+### Print Screen as the screenshot key (optional)
+
+The packages ship a standalone helper, `print-screen-setup.sh`, that binds the
+**Print** key to `linux-capture --screenshot` (launching the app if needed) —
+the desktop's own screenshot shortcuts keep working via their modifier
+combinations.
+
+- **.deb** — an install-time option: terminal installs ask whether Print
+  Screen should open Linux Capture (off by default; unattended/GUI installs
+  are never prompted). To opt in non-interactively, run after installing:
+  ```bash
+  sh /usr/share/linux-capture/print-screen-setup.sh install
+  ```
+- **.rpm** — the post-install message points to the same opt-in.
+- **AppImage / running from source** — run the helper yourself:
+  ```bash
+  sh src-tauri/bundle/linux/print-screen-setup.sh install   # undo: ... remove
+  ```
+
+GNOME, Cinnamon and XFCE are configured automatically; the previous binding
+is restored on package removal (or with `... remove`). KDE Plasma and other
+desktops get exact manual steps printed instead. While the app is running,
+its own rebindable global shortcuts (Settings → Shortcuts) work independently
+of this system keybinding.
+
+### Release tooling
+
+Standalone scripts extracted from the Windows-support release pipeline
+([#9](https://github.com/mahlamusa/screen-recorder/issues/9)) — usable locally
+and in CI:
+
+```bash
+scripts/check-version.sh [vX.Y.Z]   # manifests must agree (and match the tag)
+scripts/fetch-ffmpeg.sh [--check]   # pinned Windows ffmpeg + SHA256 verify
+```
+
+`fetch-ffmpeg.sh` downloads the build pinned in `src-tauri/windows/ffmpeg.*`,
+verifies its SHA256 and extracts `ffmpeg.exe`/`ffprobe.exe` for NSIS bundling.
+
 ## Testing
 
 ```bash
@@ -83,7 +122,7 @@ src-tauri/            Rust backend (Tauri commands, ffmpeg recorder, X11/window
                       management, media server, video editor engine)
 stitch/               UI design references
 docs/                 Project docs (incl. naming due diligence)
-scripts/              Setup and integration-test scripts
+scripts/              Setup, integration-test and release-tooling scripts
 .specs/               Local specifications (gitignored; Windows spec lives here)
 ```
 

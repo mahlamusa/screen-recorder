@@ -1,0 +1,8 @@
+# rpm %preun — restore the Print Screen binding while package files still
+# exist (the per-user helper is shipped in /usr/share/linux-capture/).
+if [ "$1" = "0" ]; then
+    if [ -f /usr/share/linux-capture/print-screen-setup.sh ]; then
+        sh /usr/share/linux-capture/print-screen-setup.sh remove-sessions || true
+    fi
+fi
+exit 0

@@ -1,0 +1,45 @@
+#!/bin/sh
+# postinst: offer to bind Print Screen to Linux Capture on fresh installs.
+# Interactive terminal installs ask; unattended/GUI installs get a pointer to
+# the standalone helper, which is also the way to opt in later.
+
+set -e
+
+SETUP=/usr/share/linux-capture/print-screen-setup.sh
+STATE_DIR=/var/lib/linux-capture
+STATE_FILE=$STATE_DIR/print-screen-enabled
+
+apply_for_sessions() {
+    [ -f "$SETUP" ] || return 0
+    sh "$SETUP" apply-sessions || true
+}
+
+if [ "${1:-}" = "configure" ] && [ -z "${2:-}" ] && [ -t 0 ] && [ -t 1 ]; then
+    # Fresh install on a terminal: ask once. Default No — Print Screen stays
+    # with the desktop unless the user explicitly opts in.
+    printf 'Bind the Print Screen key to open Linux Capture? [y/N] '
+    ans=""
+    read -r ans || ans=""
+    case "$ans" in
+        y|Y|yes|YES)
+            mkdir -p "$STATE_DIR" 2>/dev/null || true
+            touch "$STATE_FILE" 2>/dev/null || true
+            apply_for_sessions
+            ;;
+        *)
+            echo "Skipped. To enable later, run as your desktop user:"
+            echo "  sh $SETUP install"
+            ;;
+    esac
+elif [ "${1:-}" = "configure" ] && [ -z "${2:-}" ]; then
+    # Unattended/GUI install: no prompt, just tell the user how to opt in.
+    echo "Optional: make the Print Screen key open Linux Capture by running,"
+    echo "as your desktop user: sh $SETUP install"
+elif [ "${1:-}" = "configure" ]; then
+    # Upgrade: keep an earlier opt-in working (e.g. for new login sessions)
+    if [ -f "$STATE_FILE" ]; then
+        apply_for_sessions
+    fi
+fi
+
+exit 0

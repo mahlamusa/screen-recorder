@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Linux Capture — Screenshot
+Comment=Take a screenshot with Linux Capture
+Exec=/usr/bin/linux-capture --screenshot
+Icon=linux-capture
+Terminal=false
+NoDisplay=true
+Categories=Utility;
+StartupNotify=false
