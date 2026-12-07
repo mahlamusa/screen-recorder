@@ -5,6 +5,7 @@ node_modules/
 dist/
 src-tauri/target/
 src-tauri/gen/
+releases/
 
 # Lock files (optional - uncomment if you don't want to commit them)
 # package-lock.json

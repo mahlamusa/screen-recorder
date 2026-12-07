@@ -58,9 +58,12 @@ npm run tauri dev
 # Production frontend build
 npm run build
 
-# Full desktop bundle (.deb / .rpm / AppImage)
-npm run tauri build
+# Full desktop bundle (.deb / .rpm / AppImage), collected into ./releases/
+npm run release
 ```
+
+Raw bundler output also stays under `src-tauri/target/release/bundle/`; the
+installable artifacts are copied to the gitignored `releases/` folder.
 
 ### Print Screen as the screenshot key (optional)
 
