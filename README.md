@@ -24,6 +24,21 @@
 - **Encoder choice** — software (libx264) and hardware (VAAPI / NVENC; AMF & QSV planned for Windows)
 - **Pause/resume** — segment-based recording merged into a single file on stop
 
+## Screenshots
+
+| | |
+|---|---|
+| ![Main window — screenshot mode](screenshots/01-main-screenshot.png) | ![Main window — screen recording](screenshots/02-main-recording.png) |
+| Screenshot capture with window/screen/region selection and webcam overlay | Screen recording with delay picker, audio sources and overlay controls |
+| ![Settings — General](screenshots/03-settings-general.png) | ![Settings — Video Quality](screenshots/04-settings-video-quality.png) |
+| General recording preferences and shortcuts summary | Resolution, frame rate, bitrate, format and hardware encoder |
+| ![Settings — Shortcuts](screenshots/05-settings-shortcuts.png) | ![Settings — Storage](screenshots/06-settings-storage.png) |
+| Rebindable global keyboard shortcuts | Save location, auto-save and disk space management |
+| ![Settings — Audio](screenshots/07-settings-audio.png) | ![Settings — About](screenshots/08-settings-about.png) |
+| System audio, microphone and boost controls | Version, license and update checks |
+| ![Region selector](screenshots/09-region-selector.png) | ![Screenshot editor](screenshots/10-screenshot-editor.png) |
+| Drag-to-select capture region on any monitor | Annotate screenshots with pen, shapes, text and highlights |
+
 ## Tech Stack
 
 | Layer | Technology |
